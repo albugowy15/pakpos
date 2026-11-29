@@ -1,5 +1,16 @@
 # Memory allocation audit
 
+> [!NOTE]
+> **GPUI rewrite note.** The core Rust library optimizations documented below
+> (`CollectionSession`, immutable `Arc<Request>` sharing, streaming JSON validation,
+> cURL/response/HTTP/SQLite zero-copy improvements) and the
+> `tests/allocation_regressions.rs` regression test remain active in the current GPUI
+> codebase. The GTK/GObject UI sections below (`GTK lists`, `GTK ownership`,
+> `Collection-switch follow-up`, `GObject ownership review`, and `Native text-selection
+> retention on GTK 4.24.1`), along with the ignored GTK tests and
+> `examples/gtk_selection_lifetime.c`, are preserved as historical records from the
+> superseded GTK4 frontend and no longer exist in the repository.
+
 Date: 2026-09-19. Baseline: `98f4781`. Scope: every production Rust module,
 including application state, collections, HTTP, response processing, cURL,
 SQLite, runtime effects, and GTK adapters. This is a source audit with targeted
@@ -233,3 +244,21 @@ This audit does not claim that the application is free of all native-library lea
 
 No new dependencies, schema migrations, or storage-format changes were introduced.
 The earlier RSS baseline is not replaced by these allocation-traffic measurements.
+
+## Post-GPUI status
+
+After Pakpos replaced the GTK4/libadwaita/GtkSourceView UI layer with Wayland-only GPUI
+(`gpui-kit`):
+
+- Core Rust allocation protections (`Arc<Request>` sharing in `src/session.rs`, lazy
+  loading and clean-inactive eviction, streaming validation, cURL/response/SQLite copy
+  avoidance) remain unchanged and verified by `cargo test --test allocation_regressions`.
+- UI entity lifecycles are now owned by GPUI's `App` context (`Entity<WorkspaceStore>`
+  and `src/views/`), using `WeakEntity` in async closures plus owned `Subscription` and
+  `Task<()>` handles rather than GObject weak references and GLib timeout sources.
+- `examples/gtk_selection_lifetime.c` and the ignored GTK widget/GObject lifetime tests
+  were removed along with `src/ui/`; UI behavior is now tested headlessly via
+  `#[gpui_kit::test]` in `src/views/tests.rs`.
+- Editor text capture still materializes owned Rust strings from `gpui-kit` `EditorState`
+  / `InputState`, and JSON response pretty-printing / sidebar search notes above still
+  apply. Fresh GPUI release RSS measurements remain pending.

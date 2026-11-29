@@ -1,5 +1,12 @@
 # Memory baseline
 
+> [!NOTE]
+> **Historical pre-GPUI baseline.** This document records the first RSS baseline of the
+> superseded GTK4 implementation (2026-09-07). Pakpos has since migrated to Wayland-only
+> GPUI (`gpui-kit`); fresh GPUI release-build RSS measurements for idle, everyday use,
+> 1 GiB transfers, and repeated-request scenarios remain pending per
+> [`PRODUCT.md`](../PRODUCT.md).
+
 This is the first measurement of the GTK implementation. It is an engineering
 baseline, not the complete release memory report required by `PRODUCT.md`.
 

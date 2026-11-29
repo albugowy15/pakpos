@@ -6,30 +6,40 @@ All notable changes to this project will be documented in this file.
 
 ### Documentation
 
-- Specify embedded SQLite as the native collection store and Postman v2.1 JSON as
-  an explicit import/export format.
+- Update architecture, product, development, storage, and contributor documentation for
+  the Linux Wayland-only GPUI (`gpui-kit`) architecture, embedded SQLite storage, and
+  Postman v2.1 import/export.
 
 ### Features
 
+- Rewrite the desktop frontend and state coordination layer from GTK4/libadwaita/GtkSourceView
+  to idiomatic Linux Wayland-only GPUI (`gpui-kit` with `component`, `assets`, and `syntect`,
+  omitting `x11`) backed by `Entity<WorkspaceStore>` and modular GPUI `Render` views.
 - Add embedded SQLite collection storage with transactional incremental saves,
-  schema migration, lazy request loading, and Linux user-data permissions.
-- Add a GTK collection picker and creation dialog, request-name search, and contextual
-  request actions for creating, renaming, duplicating, deleting, and copying as cURL.
-- Autosave collection request edits and contextual mutations; remove the explicit
-  collection Save action and dirty-change prompts.
+  lazy request loading, per-request latest eligible response persistence, and Linux
+  user-data permissions.
+- Add a header collection picker and creation dialog, Enter/blur request-name search,
+  stacked/side-by-side resizable panes, and contextual request actions for creating,
+  renaming, duplicating, deleting, and copying as cURL.
+- Autosave collection request edits on focus loss and discrete/contextual mutations
+  immediately, with flush-on-close and no explicit Save action.
 - Consolidate editable, persisted, and send-time request data into one `Request`
   model, validated once at the network boundary before execution.
-- Classify JSON, text, HTML, attachment, binary, and missing-content-type responses.
-- Decode common declared text charsets and expose raw JSON alongside formatted JSON.
-- Stream binary and oversized text responses into safe, collision-free Downloads files.
+- Classify JSON, XML, text, HTML, attachment, binary, and missing-content-type responses,
+  decode supported declared text charsets, pretty-print valid JSON, and indent single-line HTML.
+- Stream binary, attachment, and oversized (>5 MiB) text responses into safe,
+  collision-free Downloads files.
 - Import Postman Collection v2.1 files as flat native collections and export supported
-  requests at the Postman collection root.
-- Use GtkSourceView 5 with an adaptive light/dark JSON theme, bracket matching,
-  indentation, smart backspace, and native undo/redo while retaining Pakpos pair
-  completion.
+  requests at the Postman collection root via native XDG Desktop Portal file pickers.
+- Provide `syntect`-highlighted request and response `Editor` views with system light/dark
+  theme sync, line numbers, 2-space soft tabs, single-undoable-edit JSON/XML formatting,
+  language-aware code folding, and response `Ctrl+F` search with automatic fold reveal.
 
 ### Testing
 
+- Add headless `#[gpui_kit::test]` UI integration tests covering collection/request CRUD,
+  all six body modes, formatting undo/redo, code folding, response `Ctrl+F` search,
+  cURL import/export, request cancellation, flush-on-close, and live loopback HTTP execution.
 - Add Postman v2.1 fixture import, official-schema validation, supported-field
   round-trip, and local-server wire-equivalence coverage.
 

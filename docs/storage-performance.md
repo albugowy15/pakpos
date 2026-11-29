@@ -57,6 +57,6 @@ the transaction, collection/request upserts, replacement of the edited request's
 headers and multipart rows, and commit. No statement iterates over or rewrites the
 other 999 request bodies.
 
-These numbers measure the headless storage adapter, not the full GTK application's
+These numbers measure the headless storage adapter, not the full desktop application's
 RSS. They satisfy the storage-specific measurement requirement but do not replace the
 separate release memory scenarios for the complete application.
