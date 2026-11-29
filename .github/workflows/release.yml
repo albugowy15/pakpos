@@ -46,10 +46,10 @@ jobs:
             exit 1
           fi
 
-      - name: Install GTK and libadwaita development files
+      - name: Install Wayland and GPUI build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libgtk-4-dev libadwaita-1-dev libgtksourceview-5-dev pkg-config
+          sudo apt-get install -y libwayland-dev libxkbcommon-dev libfontconfig1-dev libfreetype-dev pkg-config
 
       - name: Cache dependencies
         uses: Swatinem/rust-cache@v2
