@@ -1,27 +1,34 @@
 # Pakpos product specification
 
 Status: Approved for implementation on 2026-09-07. The native SQLite storage
-direction was approved on 2026-09-09. Implementation is underway; progress below
-was updated on 2026-09-20.
+direction was approved on 2026-09-09. The UI stack transitioned from GTK4/libadwaita
+to GPUI (`gpui-kit`, Linux Wayland-only) on 2026-11-27.
 
 ## Implementation progress
 
 The core HTTP workflow, multipart uploads, response classification/downloads, cURL
-sharing, JSON source editing, autosaved flat SQLite collections, and Postman v2.1
-import/export are implemented.
-Collection UI includes creation and selection, request search, and request creation,
-duplication, renaming, and confirmed deletion. Request details load on selection;
-clean inactive details are released while unsaved edits are retained.
+sharing, JSON/XML/plain-text source editing, autosaved flat SQLite collections, and
+Postman v2.1 import/export are implemented on top of GPUI (`gpui-kit` with
+`component`, `assets`, and `syntect` features). Collection UI includes creation and
+selection, request search, and request creation, duplication, renaming, and confirmed
+deletion. Request details load on selection; clean inactive details are released while
+unsaved edits are retained.
 
-The application state/action/effect layer is separated from GTK and runtime I/O.
-The latest allocation work shares immutable request payloads across save snapshots,
-reduces validation/export/response copies, consumes no-op autosave flags, and breaks
-GTK ownership cycles. Measurements and remaining costs are recorded in the
-[allocation audit](docs/memory-allocation-audit.md).
+Domain models, `CollectionSession`, SQLite storage, HTTP networking, response
+classification, cURL/Postman conversion, and body formatting remain GPUI-independent in
+`src/lib.rs`. The desktop shell uses an idiomatic GPUI architecture: `Entity<WorkspaceStore>`
+coordinates collections, requests, responses, and background tasks, while modular
+`Render` view entities in `src/views/` observe the store and emit user actions.
+Allocation work shares immutable `Arc<Request>` payloads across save snapshots and
+reduces validation/export/response copies. Measurements and historical allocation notes
+are recorded in the [allocation audit](docs/memory-allocation-audit.md).
 
-The GtkSourceView JSON and XML editors load their installed language specifications
-for syntax highlighting and provide line numbers, an adaptive style scheme, native
-indentation, and undo/redo. Pakpos does not add custom completion or key handling.
+Request and response code editors use `gpui-kit`'s `Editor` with `syntect` syntax
+highlighting, line numbers, 2-space soft tabs, single-step undoable formatting,
+language-aware code folding (JSON objects/arrays, XML/HTML tags, CSS/JS blocks, and
+plain-text indentation, via gutter chevrons, inline fold badges, context menus, and
+`Ctrl+Alt+Left`/`Right` shortcuts), response `Ctrl+F` search with automatic fold reveal,
+and system light/dark theme synchronization.
 
 Postman interoperability coverage uses a representative v2.1 fixture and a vendored
 copy of the official schema. It verifies folder flattening, supported-field round
@@ -29,29 +36,25 @@ trips, ignored Postman-only behavior, export schema validity, and equivalent JSO
 and multipart requests against a local HTTP server before and after export.
 
 The opt-in storage performance harness measures isolated release-mode operations
-against 100 collections and a 1,000-request collection. Three initial runs record
-stable statement counts, timings, and peak RSS in
+against 100 collections and a 1,000-request collection. Initial runs record stable
+statement counts, timings, and peak RSS in
 [storage performance verification](docs/storage-performance.md).
 
-The GTK interface was verified at 900 × 600 with native light and dark themes.
-Keyboard navigation and shortcuts were exercised, custom dialogs now support Escape,
-and user-facing controls have explicit accessible names covered by the display test.
-Results are recorded in [GTK interface verification](docs/gtk-verification.md).
+Headless UI integration tests run via `#[gpui_kit::test]` (`gpui-kit/test-support`)
+without requiring X11 or a display server, covering collection/request CRUD persistence,
+all six body modes, single-undoable-edit formatting, language-aware code folding,
+response `Ctrl+F` search with automatic fold reveal, cURL import/export, and live
+loopback HTTP request/response display and SQLite persistence.
 
-Validation at this revision: formatting and strict all-target/all-feature Clippy
-passed; 83 headless unit tests, one allocation regression test, and three Postman
-interoperability tests passed. The default suite skips one display-dependent GTK
-widget-lifetime test; the allocation audit records a separate successful display
-run. This coverage does not complete all acceptance criteria below.
-
-Remaining initial-release work:
+Remaining release work:
 
 - Import a representative export into the Postman desktop application and verify
   its requests against the local server; automated fixture, schema, and Pakpos
   round-trip coverage is complete.
-- Measure current release-build peak and settled RSS for idle, everyday use,
-  1 GiB transfers, and repeated requests. The historical idle baseline and Rust
-  allocation measurements are partial evidence, not release-budget verification.
+- Measure GPUI release-build peak and settled RSS for idle, everyday use,
+  1 GiB transfers, and repeated requests against the budgets below.
+- Perform a manual Wayland desktop pass covering light/dark appearance switching,
+  XDG Desktop Portal file pickers, keyboard navigation, and 900 × 600 layout checks.
 
 ## Purpose
 
@@ -64,7 +67,7 @@ creating an account or connecting to a hosted service.
 The owner reports Postman consuming almost 2 GB of memory in their workflow. This
 is motivation from their experience, not a measured universal Postman baseline.
 Pakpos should make everyday API testing practical with a small memory footprint
-through a native Rust/GTK application. Minimalism applies to resource consumption
+through a native Rust and GPUI application. Minimalism applies to resource consumption
 as well as the visible feature set; a small-looking UI alone does not meet this goal.
 
 Keep the initial release focused on this workflow. Do not add features simply
@@ -74,20 +77,23 @@ it does not require invoking the curl executable.
 ## Required technology and project direction
 
 - Use Rust, edition 2024, and continue the existing Cargo project.
-- Use GTK4 through gtk-rs for the desktop UI. GTK supersedes the older Iced guidance
-  in the repository instructions. Do not introduce Iced or a web-based UI.
+- Use GPUI via `gpui-kit` (Linux Wayland-only, with `component`, `assets`, and `syntect`
+  features) for the desktop UI. GPUI supersedes the earlier GTK4/libadwaita and Iced
+  guidance. Do not introduce a web-based UI or re-introduce X11/GTK dependencies.
 - Use embedded SQLite as Pakpos's native collection store. SQLite runs in-process;
   do not introduce a database server or one file per request. Postman JSON is an
   interchange format, not Pakpos's working storage format.
 - Run as a native Linux desktop application. Do not embed Electron, Chromium, a
   WebView, or a browser-based editor, including for JSON editing or HTML responses.
-- Use libadwaita's native Adwaita styling and the system light/dark preference.
-  Do not introduce a custom theme. Adjust spacing, sizing, and typography where useful.
-- The project now separates domain models, application state, GTK adapters, runtime
-  effects, and SQLite storage. Inspect the actual tree before further implementation
-  and preserve unrelated user changes; do not reconstruct removed code automatically.
-- Pakpos supports Linux desktop only. Follow Linux and XDG conventions directly;
-  do not add Windows or macOS compatibility branches or packaging.
+- Use `gpui-kit`'s native styling and synchronize automatically with the system
+  light/dark appearance (`Theme::sync_system_appearance`). Adjust spacing, sizing, and
+  typography where useful.
+- The project separates GPUI-independent domain models, session logic, HTTP/response
+  adapters, and SQLite storage (`src/lib.rs`) from the GPUI application model
+  (`src/store.rs`) and composable views (`src/views/`).
+- Pakpos supports Linux Wayland desktop only. Follow Linux and XDG conventions directly
+  (including XDG Desktop Portal file pickers); do not add Windows or macOS compatibility
+  branches or packaging.
 
 The concrete defaults below resolve unspecified behavior for the initial implementation.
 They can be changed through owner review; agents should otherwise implement them consistently.
@@ -95,7 +101,7 @@ They can be changed through owner review; agents should otherwise implement them
 ## Memory efficiency requirements
 
 Treat memory usage as a release criterion, not an optimization deferred until after
-feature completion. Native GTK is an architectural choice supporting this goal;
+feature completion. Native GPUI rendering is an architectural choice supporting this goal;
 agents must measure the resulting application rather than assume it is lightweight.
 
 The following are the initial engineering budgets. They were not measurements of
@@ -108,11 +114,11 @@ the scaffold that preceded implementation:
 | Streaming a 1 GiB binary download or multipart file upload | At most 50 MiB additional peak resident memory above the same session's pre-transfer baseline |
 
 Measure a release build on a documented Linux reference environment. Record the
-distribution, desktop session, GTK version, hardware, build revision, fixtures, and
-measurement tool. Sample resident memory (RSS) throughout each scenario and include
-any application-owned child processes; do not substitute executable size or virtual
-address space for resident memory. Report peak and settled usage across at least
-three runs. These are absolute Pakpos targets and do not require installing Postman
+distribution, Wayland compositor/desktop session, GPU/Vulkan driver, hardware, build
+revision, fixtures, and measurement tool. Sample resident memory (RSS) throughout each
+scenario and include any application-owned child processes; do not substitute executable
+size or virtual address space for resident memory. Report peak and settled usage across at
+least three runs. These are absolute Pakpos targets and do not require installing Postman
 or reproducing the owner's reported usage.
 
 Implementation constraints:
@@ -120,7 +126,7 @@ Implementation constraints:
 - Stream file uploads and downloads with bounded buffers; do not load entire files
   into memory. Increasing transfer size must not cause proportional memory growth.
 - Enforce the response preview limit before building a full string, JSON parse tree,
-  or GTK text buffer. Avoid retaining redundant raw, formatted, and widget copies
+  or editor text buffer. Avoid retaining redundant raw, formatted, and widget copies
   where possible, and release temporary parsing/formatting allocations promptly.
 - Persist at most the latest eligible response for each request in SQLite so
   switching requests restores its response without retaining response bodies in an
@@ -222,9 +228,9 @@ allowed, including arrays and scalar values. Send the editor's UTF-8 text unchan
 do not reformat it when sending. Add `Content-Type: application/json` unless the user
 supplies an enabled Content-Type header.
 
-The JSON editor uses GtkSourceView's installed JSON language specification for
-syntax highlighting. It shows line numbers and keeps GtkSourceView's native
-indentation, but adds no Pakpos-specific completion, pair deletion, or key handling.
+The JSON editor uses `gpui-kit`'s `Editor` with `syntect` JSON syntax highlighting.
+It shows line numbers, uses 2-space soft-tab indentation, supports language-aware code
+folding, and adds no Pakpos-specific completion or pair-deletion handling.
 Pasting or loading JSON preserves the supplied text.
 An icon button at the editor's bottom-right formats JSON on demand using the
 editor's indentation width. Formatting changes only whitespace outside strings,
@@ -232,8 +238,8 @@ preserving key order, duplicate keys, and numeric and string spellings. It is on
 undoable edit and requests autosave. Invalid JSON stays unchanged and displays
 the parse error. The button is disabled for an empty body.
 
-**XML:** Provide the same multiline GtkSourceView editing experience using its
-installed XML language specification. Preserve and send the UTF-8 source unchanged
+**XML:** Provide the same multiline `gpui-kit` `Editor` experience using `syntect`
+XML syntax highlighting and tag-aware code folding. Preserve and send the UTF-8 source unchanged
 with `Content-Type: application/xml` unless the user supplies an enabled
 Content-Type header. Do not require well-formed XML before sending.
 Provide the same small format icon at the editor's bottom-right. Formatting
@@ -258,8 +264,9 @@ if a manually enabled Content-Type conflicts with generated multipart framing;
 do not silently send an invalid boundary. Include file names and use an appropriate
 MIME type when known, otherwise `application/octet-stream`.
 
-**Plain Text:** Provide a multiline GtkSourceView editor with a monospace,
-theme-aware presentation, line numbers, indentation settings, and undo/redo support.
+**Plain Text:** Provide a multiline `gpui-kit` `Editor` with a monospace,
+theme-aware presentation, line numbers, 2-space soft-tab indentation,
+indentation-based code folding, and undo/redo support.
 Do not apply JSON syntax validation or a JSON language definition. Send
 the UTF-8 source unchanged with `Content-Type: text/plain` unless overridden.
 The format button detects JSON or XML and uses the corresponding formatter.
@@ -367,7 +374,7 @@ Define the actions consistently:
   a Create Collection button that remains disabled while the trimmed name is empty.
   A successful confirmation creates the collection in the native database and makes
   it the active collection immediately.
-- **Open collection:** Select a saved collection from the sidebar collection
+- **Open collection:** Select a saved collection from the header collection
   dropdown. Do not interpret this action as opening a Postman JSON file.
 - **Import Postman collection:** Parse and validate an external v2.1 JSON file, then
   commit it atomically as a new native collection. Never modify the source file as a
@@ -420,7 +427,7 @@ help, restrict native storage permissions where possible, and never log those va
 - Index the relationships and ordering fields used to list collections, build a
   collection request list, and fetch an active request. Avoid unbounded application caches;
   rely on bounded SQLite behavior and measured queries.
-- Keep database work off the GTK main thread. A large collection, import, export,
+- Keep database work off the GPUI foreground thread. A large collection, import, export,
   initialization, or durability sync must not freeze the interface.
 - Add storage benchmarks or instrumentation for listing 100 collections, opening a
   1,000-request collection, selecting requests, and saving one edited request. Record
@@ -469,47 +476,55 @@ compatibility with every Postman feature.
   Send control as a compact drop-down menu.
 - Place a request-name search input above the request list. Apply its filter only
   when the user presses Enter or the input loses focus; do not add a submit button.
-- Do not show persistent Add, Duplicate, Remove, or request-name input controls.
-  Right-clicking empty request-list space offers **New HTTP Request**, creating a
+- Do not show persistent Duplicate, Remove, or request-name input controls.
+  A compact `+` button beside the search bar (along with `Ctrl+Shift+N` and
+  right-clicking empty request-list space) offers **New HTTP Request**, creating a
   request named `HTTP Request` with method GET. Right-clicking a request offers
-  **Duplicate**, **Delete**, **Rename**, and **Copy as Curl**. Delete requires
+  **Duplicate**, **Delete**, **Rename**, and **Copy as cURL**. Delete requires
   confirmation, and Rename uses a focused dialog rather than a persistent input.
 - Request area: method selector, URL entry, and Send/Cancel control on one row;
   Headers and Body sections below. Body mode controls expose only relevant inputs.
-- Response area: Body and Headers views, empty states, and download results when
-  applicable. Show errors as overlay toasts.
+- Response area: Body and Headers views, empty states, `Ctrl+F` search, code folding
+  on the body, and download results when applicable. Show errors as overlay toasts.
 - Use resizable panes and scrollable editors instead of a dense dashboard. The UI
   should remain usable at approximately 900 × 600 without clipping core controls.
-- Use standard GTK widgets, labels, focus behavior, file dialogs, and libadwaita styling.
-  Monospace text is appropriate for URLs, bodies, and header values.
+- Use standard `gpui-kit` components, labels, focus behavior, XDG Desktop Portal file
+  dialogs, and system light/dark theme styling. Monospace text is appropriate for URLs,
+  bodies, and header values.
 - Ensure keyboard access, accessible control labels, visible focus, and messages
-  that do not rely on color alone. Support Ctrl+Enter to send and Ctrl+O to focus the
-  native collection dropdown when no modal dialog is active.
+  that do not rely on color alone. Support `Ctrl+Enter` to send, `Ctrl+O` to focus the
+  header collection dropdown, `Ctrl+N` / `Ctrl+Shift+N` to create collections/requests,
+  `Ctrl+F` to search the response viewer, and `Ctrl+Alt+Left`/`Right` (plus `Shift` for
+  all) to fold/unfold editor sections when no modal dialog is active.
 
 ## Guidance for implementation agents
 
 After product approval, inspect the repository and implement in small coherent steps.
 Separate request/collection models, HTTP execution, response classification and
-downloads, native SQLite persistence, Postman conversion, and GTK UI. Keep models,
-database initialization, persistence operations, and conversion logic testable without
-a display server. Prefer mature, focused Rust libraries for HTTP and embedded SQLite;
-use direct APIs rather than building shell command strings. Select dependencies
-deliberately and record native build prerequisites in the implementation README.
+downloads, native SQLite persistence, Postman conversion, `WorkspaceStore` (`src/store.rs`),
+and GPUI views (`src/views/`). Keep models, database initialization, persistence
+operations, and conversion logic testable without a display server, and test UI
+workflows headlessly with `#[gpui_kit::test]`. Prefer mature, focused Rust libraries
+for HTTP and embedded SQLite; use direct APIs rather than building shell command strings.
+Select dependencies deliberately and record native build prerequisites in the
+implementation README.
 
-Keep network and SQLite/file work off the GTK main thread. Update widgets on that
-thread and associate results with their originating request so stale results cannot
-replace another request's response. Follow gtk-rs guidance on the
-[main event loop](https://gtk-rs.org/gtk4-rs/stable/latest/book/main_event_loop.html).
-Avoid panics for user input, HTTP failures, and filesystem failures.
+Keep network and SQLite/file work off the GPUI foreground thread (SQLite/file work on
+`cx.background_executor().spawn(...)`, HTTP transfers on a dedicated `"pakpos-http"`
+worker thread bridged back via `tokio::sync::oneshot`). Update GPUI entities on the
+foreground thread and associate results with their originating request so stale results
+cannot replace another request's response. Hold owned `Task<()>` and `Subscription`
+handles on owning entities so teardown cleans up automatically. Avoid panics for user
+input, HTTP failures, and filesystem failures.
 
 Suggested sequence:
 
-1. GTK shell, models, method/URL editor, and basic request/response flow.
+1. GPUI shell, models, method/URL editor, and basic request/response flow.
 2. Header and body editing, multipart upload, cancellation, and error states.
 3. Response classification, bounded previews, and automatic downloads.
 4. Collection editing, native SQLite persistence, and Postman import/export.
 5. Interoperability fixtures, integration checks, memory profiling against the budgets,
-   accessibility pass, and build docs. Measure memory from the first working GTK shell
+   accessibility pass, and build docs. Measure memory from the first working GPUI shell
    onward so regressions are caught while each feature is introduced.
 
 Do not add deferred features or start implementation until the owner approves this
@@ -523,8 +538,9 @@ The initial release is complete when the following are demonstrated:
   headers, and body. HEAD correctly displays no response body.
 - Manual Authorization headers reach the server unchanged; disabled headers do not.
 - JSON scalars/objects/arrays send correctly; malformed JSON is reported before send.
-- JSON editing uses the installed GtkSourceView JSON language for highlighting,
-  shows line numbers, and does not install custom completion or indentation handling.
+- JSON editing uses `syntect` JSON highlighting in `gpui-kit`'s `Editor`, shows line
+  numbers and 2-space soft tabs, supports code folding, and does not install custom
+  completion or pair-deletion handling.
 - Multipart text, repeated names, and file bytes arrive correctly; missing files and
   Content-Type conflicts give actionable errors.
 - JSON, text, HTML source, malformed JSON, empty responses, 4xx/5xx, binary responses,
@@ -547,17 +563,18 @@ The initial release is complete when the following are demonstrated:
 - Postman-only behavior is ignored on import, unsupported methods are skipped, and
   unsupported body modes become empty bodies. Invalid imports preserve current work.
 - Collection listing and request selection follow the lazy-loading and storage
-  performance requirements without blocking the GTK main thread.
-- Native GTK light/dark appearance and keyboard navigation remain usable without
-  custom color styling.
+  performance requirements without blocking the GPUI foreground thread.
+- System light/dark appearance sync (`Theme::sync_system_appearance`) and keyboard
+  navigation remain usable across all panes and dialogs.
 - Release-build memory measurements meet the documented idle, everyday-use, and
   large-transfer budgets. Repeated requests demonstrate stable memory reuse without
   accumulating responses or tasks. Record results and investigate regressions.
 
 Use focused unit tests for models, database initialization and transactions, Postman
 conversion, classification, and filename handling; use a temporary SQLite database
-for persistence tests and a local HTTP server for integration tests without depending
-on public APIs.
-Run `cargo fmt -- --check`, `cargo clippy -- -D warnings`, and `cargo test` once code
-exists. Include manual GTK and actual Postman import checks; schema validation alone
-does not prove interoperability. Report any unverified acceptance criteria explicitly.
+for persistence tests, a local HTTP server for integration tests without depending
+on public APIs, and `#[gpui_kit::test]` for headless UI integration tests.
+Run `cargo fmt --all -- --check`, `cargo clippy --all-targets --all-features -- -D warnings`,
+`cargo test`, and `cargo build --release`. Include a manual Wayland desktop pass and
+actual Postman desktop import checks; schema validation alone does not prove
+interoperability. Report any unverified acceptance criteria explicitly.

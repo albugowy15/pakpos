@@ -1,104 +1,117 @@
 # Pakpos architecture
 
-Pakpos separates application decisions from GTK and external I/O. The dependency
-direction is:
+Pakpos separates GPUI-independent domain and persistence logic (`src/lib.rs`) from its
+Wayland-native GPUI desktop shell (`src/main.rs`, `src/store.rs`, `src/views/`). The
+dependency direction is:
 
 ```text
-GTK views -> application actions/state -> effects -> runtime adapters
-                         |                            |
-                         v                            v
-                    domain models              SQLite / HTTP
+GPUI views (`src/views/*`)
+  |  observes / subscribes / calls commands
+  v
+WorkspaceStore GPUI Model (`src/store.rs`)
+  |  spawns owned background Task<()> handles
+  +----------------------+----------------------+
+  |                      |                      |
+  v                      v                      v
+Domain & Session      HTTP (`src/net.rs`)   SQLite (`src/storage/`)
+(`src/models.rs`,     + `src/response.rs`   + `src/postman.rs`
+ `src/session.rs`,
+ `src/curl.rs`)
 ```
 
-Shared compile-time defaults live in `src/config.rs`, including request and
-preview limits, supported methods, SQLite lock waits, editor settings, and UI
-timer intervals. Adapters import those values rather than repeating literals.
+Shared compile-time defaults live in `src/config.rs`, including request and preview
+limits, supported methods, SQLite lock waits, and editor tab/indent settings. Adapters
+import those values rather than repeating literals.
 
-## Application layer
+## Headless library target (`src/lib.rs`)
 
-`src/app` is GTK-independent. `AppState::update` accepts typed `Action` values,
-updates request and collection state, and returns an `Update` containing an optional
-external `Effect` that must run. Each action currently emits at most one effect, so
-this boundary does not allocate a one-element vector. `CollectionSession` owns the open collection aggregate,
-including lazy request details, selection, dirty tracking, deletion tracking, save
-snapshots, and reconciliation after a successful save. Request details are immutable
-`Arc<Request>` values shared by the current state, saved baseline, duplicates, and
-in-flight snapshots. Capturing a changed editor replaces the request; it never
-mutates a snapshot being saved. Unchanged captures reuse the current allocation,
-and reverting an edit reuses the saved baseline. Clean inactive request details
-are released on navigation and save completion; pending edits survive until saved.
-Collections contain a flat list of requests without folder relationships. Request
-metadata, including methods and list positions, remains available to the sidebar.
+All domain models, persistence, network execution, response decoding, interchange
+parsers, and formatting live in the library target with zero GPUI dependency:
 
-Application state must not import GTK, SQLite, Tokio, threads, channels, or concrete
-network executors. Add behavior here when it decides what Pakpos should do rather
-than how a widget should look.
+- `models.rs` and `collections.rs` define the single editable/persistable `Request` and
+  collection metadata types.
+- `session.rs` (`CollectionSession`) owns the open collection aggregate: lazy request
+  details, selection, dirty tracking, deletion tracking, save snapshots, and
+  reconciliation after a successful save. Request details are immutable `Arc<Request>`
+  values shared across current state, saved baselines, duplicates, and in-flight
+  snapshots. Clean inactive request details are evicted on navigation and save
+  completion; unsaved edits survive until committed.
+- `storage/` owns the transactional embedded SQLite repository (`save_collection` is
+  the atomic persistence boundary).
+- `net.rs` and `response.rs` execute Reqwest HTTP transfers with Rustls, 30-second
+  timeouts, oneshot cancellation, bounded 5 MiB text previews, and streaming downloads.
+- `curl.rs`, `postman.rs`, `body_format.rs`, and `html_format.rs` provide pure
+  conversions, lossless JSON/XML formatting, and single-line HTML indentation.
 
-## UI layer
+## Application model (`src/store.rs`)
 
-`src/ui` is a GTK adapter:
+`WorkspaceStore` is an App-owned GPUI model entity (`Entity<WorkspaceStore>`):
 
-- `mod.rs` builds the libadwaita application window and toolbar view and
-  translates top-level user events.
-- `editor.rs` creates editor widgets and converts between widgets and `Request`.
-- `sidebar.rs` builds and renders collection navigation.
-- `dialogs.rs` owns modal GTK interactions.
-- `flow.rs` dispatches actions/effects and applies their results to views.
-- `toast.rs` adapts libadwaita's toast overlay for transient, dismissible notifications.
+- Views read state from `Entity<WorkspaceStore>`, observe it via `cx.observe`, and
+  react to typed `WorkspaceEvent` notifications via `cx.subscribe_in`.
+- All blocking and network work runs off the GPUI foreground thread and is awaited by
+  owned `Task<()>` handles stored on the entity (`collection_op`, `in_flight`). Dropping
+  the store automatically cancels pending work.
+- Serialized collection operations (`collection_op`) run SQLite and Postman file I/O on
+  `cx.background_executor().spawn(...)` to prevent overlapping loads, saves, imports, and
+  exports, while `PendingTransition` queues save-before-navigate, save-before-send,
+  save-before-import/export, and flush-on-close transitions. Every SQLite task opens a
+  short-lived `CollectionStore` on its worker thread; no `rusqlite::Connection` crosses
+  threads.
+- HTTP execution spawns a short-lived `"pakpos-http"` worker thread running a
+  current-thread Tokio runtime (so slow transfers never tie up GPUI's background task
+  pool), bridges completion via a `tokio::sync::oneshot` channel into an owned GPUI
+  `Task<()>`, and cancels promptly via a Tokio `oneshot` cancellation channel.
+- `StoreTarget::Default` opens the XDG SQLite database in production; `StoreTarget::Path`
+  lets headless tests target isolated temporary databases.
 
-The UI may retain GTK-only flags needed to suppress signal feedback while rendering.
-It must not open storage, execute HTTP requests, create Tokio runtimes, or spawn
-worker threads. Large editor and response bodies should not be copied on every
-keystroke or included in a whole-application view model. Editor and sidebar widget
-handles live in `Rc` aggregates; persistent callbacks use weak references when a
-strong reference would point back to their owner. Per-request context menus are
-created on demand and unparented when closed. Selecting a lazy request updates its
-existing sidebar row instead of rebuilding the list. The autosave flag is consumed
-before capturing the editor, including when there are no pending changes.
+## GPUI views (`src/views/`)
 
-Each window owns a `WindowResources` aggregate through its disposal handler.
-It keeps application state, widget handles, the toast presenter, and the CSS
-registration alive. Signals, file/clipboard callbacks, effect completions, and
-deferred UI work use weak references with explicit fallback return values where
-needed. Disposing the window drops its resources and removes its autosave source
-and display CSS provider. Toast owners dismiss their current native notification
-on drop; folding owners cancel their outstanding sources on drop. Style-manager
-handlers are disconnected when the target buffer is disposed. The response widget
-aggregate explicitly owns its search context.
-The source buffer deliberately owns folding state through one signal handler;
-folding state holds weak references back to the buffer and view.
+`src/views/` composes the window out of focused GPUI `Render` entities built on
+`gpui-kit` (Wayland-only, with `component`, `assets`, and `syntect` features):
 
-SQLite stores at most one eligible response per request UUID. HTTP workers replace
-that row after completion, and request selection loads it on demand without retaining
-an application-level response cache. Foreign-key cascades delete response metadata,
-headers, notices, and text with the owning request. Downloads and file-backed previews
-are never persisted.
-
-## Effects and runtime
-
-`Effect` contains plain domain values describing external work. `EffectRunner` is
-the imperative boundary that performs SQLite and HTTP work away from the GTK main
-thread, owns request cancellation senders, and delivers typed `EffectOutput` values
-back to the UI thread.
-
-New external operations should be added as effects rather than called directly from
-GTK callbacks. Operation completion must be fed back through an application action
-before rendering; request IDs and collection serialization prevent stale or
-overlapping operations from changing current state.
+- `workspace.rs` (`WorkspaceView`): root layout (`h_resizable` / `v_resizable`), GPUI
+  action handlers (`Ctrl+Enter`, `Ctrl+O`, `Ctrl+N`, `Ctrl+Shift+N`), system light/dark
+  theme sync (`observe_window_appearance` -> `Theme::sync_system_appearance`), and
+  flush-on-close hooks (`on_window_should_close` and `TitleBar::on_close_window`).
+- `header.rs` (`HeaderBarView`): `TitleBar` with collection dropdown menu, centered
+  UUID-keyed collection `Select`, and stacked/side-by-side layout toggle.
+- `sidebar.rs` (`SidebarView`): Enter/blur-only request search `Input`, `+` button,
+  scrollable request list with method badges, row and empty-space context menus, and
+  bottom status line.
+- `request_pane.rs` (`RequestPaneView`): method `Select`, monospace URL `Input`, Send
+  `DropdownButton` (Copy/Paste cURL) or Cancel button, Headers/Body `TabBar`, dynamic
+  header/form/multipart rows, and `syntect`-highlighted JSON/XML/Plain Text `Editor`
+  views with language-aware code folding and a single-undoable-edit Format button
+  (`EditorState::replace_all`).
+- `response_pane.rs` (`ResponsePaneView`): Response/Headers `TabBar`, status/elapsed/size
+  summary suffix, Find (`Ctrl+F`) and Copy actions, and read-only searchable `Editor`
+  views with `syntect` highlighting, language-aware body code folding, and automatic
+  unfolding of collapsed sections containing active search matches.
+- `folding.rs`: language-aware `FoldRange` extraction (JSON `{}`/`[]`, XML/HTML tags,
+  CSS/JS blocks, plain-text indentation), `FoldSync` candidate synchronization, inline
+  `⋯` fold placeholders, fold actions (`Ctrl+Alt+Left`/`Right` and `+Shift`), and editor
+  context menus.
+- `dialogs.rs`: modal `Dialog` (Create Collection, Rename Request), `AlertDialog`
+  (Delete confirmation), and Linux XDG Desktop Portal pickers (`prompt_for_paths`,
+  `prompt_for_new_path`).
 
 ## Storage
 
 `src/storage` remains one transactional collection repository. Its modules separate
 the public SQLite store, schema initialization, errors, and tests. Do not split headers,
 bodies, and nodes into independently committed repositories: `save_collection` is
-the atomic persistence boundary.
+the atomic persistence boundary. SQLite stores at most one eligible response per request
+UUID (empty or in-memory text only; never downloads or file-backed previews).
 
 ## Verification rules
 
-Application state transitions and collection behavior should have headless unit
-tests. Storage tests use temporary SQLite databases. GTK modules should remain thin
-enough that their important behavior is exercised through application and domain
-tests rather than requiring a display server.
+Domain logic, session transitions, storage transactions, Postman interoperability, and
+allocation regressions have fast headless tests in `src/` and `tests/`. End-to-end GPUI
+view workflows run headlessly via `#[gpui_kit::test]` (`gpui-kit/test-support`) in
+`src/views/tests.rs` without requiring a display server or X11. Release builds should
+also verify via `ldd target/release/pakpos` that no GTK or X11 libraries are linked.
 
-See [the allocation audit](memory-allocation-audit.md) for measured allocation traffic,
+See [`ARCHITECTURE.md`](../ARCHITECTURE.md) for the complete technical map and
+[the allocation audit](memory-allocation-audit.md) for measured allocation traffic,
 remaining costs, and regression checks.

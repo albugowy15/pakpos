@@ -1,6 +1,6 @@
 # Pakpos
 
-Pakpos is a native Linux desktop app for testing HTTP APIs, built with Rust, GTK4, and libadwaita. Compose a request, send it, inspect the response, and save it in a local collection. All without an account, cloud storage, or a browser runtime.
+Pakpos is a native Linux Wayland desktop app for testing HTTP APIs, built with Rust and GPUI (`gpui-kit`). Compose a request, send it, inspect the response, and save it in a local collection. All without an account, cloud storage, or a browser runtime.
 
 ![Pakpos request editor](https://res.cloudinary.com/bughowi-assets/image/upload/v1790502451/pakpos-demo-1.png)
 ![Pakpos response viewer](https://res.cloudinary.com/bughowi-assets/image/upload/v1790502451/pakpos-demo-2.png)
@@ -9,23 +9,23 @@ Pakpos is a native Linux desktop app for testing HTTP APIs, built with Rust, GTK
 
 Pakpos exists to make everyday API testing practical on Linux with a small memory footprint. I started Pakpos after Postman used almost 2 GB of memory during my workflow. That experience motivated me to build a focused, native client with the convenience of a graphical cURL-style workflow.
 
-Low memory use is a core design goal. Pakpos uses native widgets, streams large transfers, limits response previews, and loads saved request details only when needed. It keeps the focus on composing, sending, inspecting, and saving requests.
+Low memory use is a core design goal. Pakpos uses GPU-accelerated native GPUI views without a web runtime, streams large transfers, limits response previews, and loads saved request details only when needed. It keeps the focus on composing, sending, inspecting, and saving requests.
 
 ## Installation
 
 ### Install a release
 
-Release binaries support **x86_64 Linux** and require **GTK 4.10 or newer**, **libadwaita 1.4 or newer**, and **GtkSourceView 5**. Rust is only needed when building from source. Install the runtime libraries through your distribution's package manager:
+Release binaries support **x86_64 Linux on Wayland** and require a Wayland compositor, Vulkan/GPU graphics driver, `libwayland-client`, `libxkbcommon`, `fontconfig`, `freetype`, and `xdg-desktop-portal` (for native file pickers). Rust is only needed when building from source. Install the runtime libraries through your distribution's package manager:
 
 ```sh
 # Arch Linux
-sudo pacman -S --needed gtk4 libadwaita gtksourceview5
+sudo pacman -S --needed wayland libxkbcommon fontconfig freetype2 xdg-desktop-portal
 
-# Debian / Ubuntu (with GTK 4.10+ and libadwaita 1.4+ available)
-sudo apt install libgtk-4-1 libadwaita-1-0 libgtksourceview-5-0
+# Debian / Ubuntu
+sudo apt install libwayland-client0 libxkbcommon0 libfontconfig1 libfreetype6 xdg-desktop-portal
 
 # Fedora
-sudo dnf install gtk4 libadwaita gtksourceview5
+sudo dnf install wayland libxkbcommon fontconfig freetype xdg-desktop-portal
 ```
 
 Then install the latest stable release:
@@ -49,17 +49,17 @@ For a custom location, set `PAKPOS_INSTALL_DIR` for the executable and `PAKPOS_D
 
 ### Build from source
 
-Install the latest stable Rust toolchain using `rustup` by following the [official Rust installation guide](https://rust-lang.org/tools/install). This includes Cargo and supports Rust 2024. Then install the native build dependencies for your distribution:
+Install the latest stable Rust toolchain using `rustup` by following the [official Rust installation guide](https://rust-lang.org/tools/install). This includes Cargo and supports Rust 2024. Then install the native Wayland build dependencies for your distribution:
 
 ```sh
 # Arch Linux
-sudo pacman -S --needed base-devel gtk4 libadwaita gtksourceview5 pkgconf
+sudo pacman -S --needed base-devel wayland libxkbcommon fontconfig freetype2 pkgconf
 
-# Debian / Ubuntu (with GTK 4.10+ and libadwaita 1.4+ available)
-sudo apt install build-essential libgtk-4-dev libadwaita-1-dev libgtksourceview-5-dev pkg-config
+# Debian / Ubuntu
+sudo apt install build-essential libwayland-dev libxkbcommon-dev libfontconfig1-dev libfreetype-dev pkg-config
 
 # Fedora
-sudo dnf install gcc gtk4-devel libadwaita-devel gtksourceview5-devel pkgconf-pkg-config
+sudo dnf install gcc wayland-devel libxkbcommon-devel fontconfig-devel freetype-devel pkgconf-pkg-config
 ```
 
 Clone the repository, then build and launch Pakpos:
@@ -76,21 +76,30 @@ cargo run --release
 
 Send GET, POST, PUT, PATCH, DELETE, and HEAD requests over HTTP or HTTPS, with query parameters edited directly in the URL. Headers preserve their order and repeated names, and each row can be enabled or disabled. Test authenticated APIs by entering authorization headers, cookies, or API keys yourself.
 
-Choose no body, JSON, XML, plain text, URL-encoded forms, or multipart form-data. Form fields support ordered, repeated names and individual enable/disable controls. Multipart requests accept text and files through a native file picker, infer file media types, and stream uploads with bounded memory use. Body modes provide default content types when needed.
+Choose no body, JSON, XML, plain text, URL-encoded forms, or multipart form-data. Form fields support ordered, repeated names and individual enable/disable controls. Multipart requests accept text and files through the native XDG Desktop Portal file picker, infer file media types, and stream uploads with bounded memory use. Body modes provide default content types when needed.
 
 Pakpos validates URLs, headers, JSON, and upload files before sending. Cancel an in-flight request at any time; requests time out after 30 seconds. HTTPS certificates are verified, and requests use no automatic redirects or retries. Validation and transport errors appear in dismissible notifications.
 
 ### Native editing and layout
 
-Request editors provide line numbers, indentation, bracket matching, and undo/redo, with syntax highlighting for JSON and XML. Format JSON or XML with the editor's format button; plain-text mode can detect either format. Sending preserves the editor's text. The libadwaita interface and editor colors follow your system light or dark preference, and request and response panels can be stacked or shown side by side.
+Request editors provide line numbers, 2-space soft-tab indentation, undo/redo, and `syntect` syntax highlighting for JSON and XML. Format JSON or XML with the editor's format button; plain-text mode can detect either format. Formatting is recorded as a single undoable edit, and sending preserves the editor's text. The GPUI interface and editor colors follow your system light or dark preference, and request and response panels can be stacked or shown side by side with resizable panes.
 
-Collapse and expand sections in request editors and the response viewer using gutter arrows, context menus, or `Ctrl+Alt+Left` / `Ctrl+Alt+Right`. Add `Shift` to collapse or expand all sections. Folding follows JSON and XML/HTML structure or plain-text indentation; editing expands folded sections. Send requests with `Ctrl+Enter`.
+Collapse and expand sections in request editors and the response viewer using gutter chevrons, inline `⋯` fold badges, context menus, or `Ctrl+Alt+Left` / `Ctrl+Alt+Right` (add `Shift` to collapse or expand all sections). Folding follows JSON objects/arrays, XML/HTML tags, CSS/JavaScript blocks, and plain-text indentation while preserving the full source text.
+
+Keyboard shortcuts:
+
+- `Ctrl+Enter`: send the current request
+- `Ctrl+O`: focus the active collection picker
+- `Ctrl+N`: create a new collection
+- `Ctrl+Shift+N`: create a new HTTP request
+- `Ctrl+F`: find text in the response viewer (`Enter` / `Shift+Enter` to move between matches, `Escape` to close)
+- `Ctrl+Alt+Left` / `Ctrl+Alt+Right`: collapse or expand the current section (`Ctrl+Alt+Shift+Left` / `Ctrl+Alt+Shift+Right` for all sections)
 
 ### Response inspection and downloads
 
-Inspect the HTTP status, elapsed time, body size, response headers, and a body preview of up to 5 MiB. JSON responses are pretty-printed; XML, plain text, and HTML are shown as source with highlighting where supported. Single-line HTML is indented while preserving scripts, styles, and preformatted text. Supported text charsets are decoded, with notices for decoding problems.
+Inspect the HTTP status, elapsed time, body size, response headers, and a body preview of up to 5 MiB. JSON responses are pretty-printed; XML, plain text, HTML, CSS, and JavaScript are shown as source with `syntect` syntax highlighting where supported. Single-line HTML is indented while preserving scripts, styles, and preformatted text. Supported text charsets are decoded, with notices for decoding problems.
 
-Find text in the response with `Ctrl+F`, move between matches with `Enter` and `Shift+Enter`, and close search with `Escape`. Attachments, binary responses, and text exceeding the preview limit stream to your configured Downloads directory without silently overwriting existing files.
+Find text in the response body or headers with `Ctrl+F` (or the search button in the response tab bar), automatically expanding folded sections when navigating to hidden matches. Attachments, binary responses, and text exceeding the preview limit stream to your configured Downloads directory without silently overwriting existing files.
 
 ### Local collections
 
@@ -106,9 +115,9 @@ Import and export Postman Collection v2.1 files for supported request fields. Im
 
 ## Contributing
 
-Bug reports, documentation improvements, and focused code changes are welcome. For a bug report, include your Linux distribution, Pakpos version, steps to reproduce, and the behavior you expected.
+Bug reports, documentation improvements, and focused code changes are welcome. For a bug report, include your Linux distribution, Wayland compositor, Pakpos version, steps to reproduce, and the behavior you expected.
 
-Follow the source-build instructions above, then read the [development guide](docs/development.md), [architecture](docs/architecture.md), and [storage design](docs/storage.md). Keep application logic independent of GTK and route HTTP and storage work through the action/effect layer. Add focused tests for behavior changes and keep commits single-purpose, with subjects such as `fix: handle invalid response charset`.
+Follow the source-build instructions above, then read the [architecture map](ARCHITECTURE.md) (or short [architecture summary](docs/architecture.md)), [development guide](docs/development.md), and [storage design](docs/storage.md). Keep library modules in `src/lib.rs` independent of GPUI and route async SQLite, file, and HTTP work off the UI thread through `WorkspaceStore`. Add focused tests for behavior changes — `cargo test` runs the entire library, storage, Postman, allocation, and headless GPUI UI suite without requiring a display server or X11. Keep commits single-purpose, with subjects such as `fix: handle invalid response charset`.
 
 Before opening a pull request, run:
 
@@ -119,4 +128,4 @@ cargo test
 cargo build --release
 ```
 
-Describe the user-facing change and the checks you ran. Include screenshots for GTK UI changes, and call out schema changes or new system dependencies. The [development guide](docs/development.md#verification) explains the optional test that requires a display server; maintainers can use the [release guide](RELEASE.md) when publishing a version.
+Describe the user-facing change and the checks you ran. Include screenshots for UI changes, and call out schema changes or new system dependencies. Maintainers can use the [release guide](RELEASE.md) when publishing a version.

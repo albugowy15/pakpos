@@ -32,6 +32,12 @@ cargo test --locked
 cargo build --locked --release
 ```
 
+Verify that the Linux release binary remains Wayland-only and links no GTK or X11 libraries (the command should return no matches):
+
+```sh
+ldd target/release/pakpos | grep -E 'gtk|adwaita|gtksource|libX11|libxcb|xkbcommon-x11'
+```
+
 The generated changelog depends on Conventional Commit subjects such as `feat:`, `fix:`, and `docs:`. To preview the next release notes when `git-cliff` is installed, replace `vX.Y.Z` with the version selected above:
 
 ```sh

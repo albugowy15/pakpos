@@ -91,7 +91,8 @@ does not expose an explicit Save action.
 - Internal pending-change state clears only after a successful commit.
 - A failed commit leaves the previous database state intact and keeps the edits in
   memory for retry after a later edit or collection transition.
-- Database work and durability synchronization run off the GTK main thread.
+- Database work and durability synchronization run off the GPUI foreground thread (on
+  `cx.background_executor()`).
 
 Configure foreign-key enforcement for every connection. Select journal, synchronous,
 and busy-timeout settings deliberately and test multiple Pakpos processes accessing
