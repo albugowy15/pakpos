@@ -7,8 +7,8 @@
 //! [`Arc`] values to share large bodies without copying them.
 //!
 //! Clean inactive details are evicted to bound memory; dirty inactive details are
-//! retained until a save succeeds. This module contains no GTK or persistence
-//! code—the UI captures values into it and the storage adapter consumes its
+//! retained until a save succeeds. This module contains no UI or persistence
+//! code—the GPUI workspace model updates it and the storage adapter consumes its
 //! change snapshots.
 
 use std::{collections::HashMap, sync::Arc};

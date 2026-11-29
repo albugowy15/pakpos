@@ -1,0 +1,2514 @@
+//! Unit and headless GPUI integration tests for Pakpos views and helpers.
+
+use std::{
+    cell::RefCell,
+    fs,
+    io::{Read as _, Write as _},
+    net::TcpListener,
+    os::unix::fs::PermissionsExt as _,
+    path::{Path, PathBuf},
+    rc::Rc,
+    sync::mpsc,
+    thread,
+    time::Duration,
+};
+
+use gpui_kit::{
+    AnyWindowHandle, AppContext as _, Bounds, Entity, Focusable as _, TestAppContext, WindowBounds,
+    WindowOptions,
+    component::{
+        WindowExt as _,
+        input::{FoldRange, Position, Redo, RopeExt as _, Search, Undo},
+    },
+    px, size,
+    test::{TestAppContextExt as _, TestWindowExt as _},
+};
+use pakpos::{
+    collections::{CollectionRequest, CollectionSummary},
+    models::{FormField, HeaderRow, Method, MultipartField, Request, RequestBody},
+    storage::CollectionStore,
+};
+use uuid::Uuid;
+
+use super::{
+    FocusCollections, FoldAll, FoldSection, NewCollection, NewRequest, UnfoldAll, UnfoldSection,
+    WorkspaceView, matches_request_search, register_keybindings,
+    request_pane::{BodyMode, RequestPaneEvent},
+    response_language_for_content_type, response_mime_type, sanitize_export_filename,
+};
+use crate::store::{PendingTransition, StoreTarget, WorkspaceEvent, WorkspaceStore};
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new() -> Self {
+        let path = std::env::temp_dir().join(format!("pakpos-ui-test-{}", Uuid::new_v4()));
+        fs::create_dir_all(&path).expect("create temp test dir");
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn open_test_workspace(
+    cx: &mut TestAppContext,
+) -> (TempDir, PathBuf, AnyWindowHandle, Entity<WorkspaceView>) {
+    open_test_workspace_with_seed(cx, |store| {
+        store
+            .save_collection(&CollectionSummary::new("Personal"), &[], &[], &[])
+            .expect("seed default Personal collection");
+    })
+}
+
+fn open_test_workspace_with_seed(
+    cx: &mut TestAppContext,
+    seed: impl FnOnce(&mut CollectionStore),
+) -> (TempDir, PathBuf, AnyWindowHandle, Entity<WorkspaceView>) {
+    cx.background_executor.allow_parking();
+    let dir = TempDir::new();
+    let db_path = dir.path().join("pakpos.sqlite3");
+    {
+        let mut store = CollectionStore::open(&db_path).expect("seed test sqlite db");
+        seed(&mut store);
+    }
+    let target = StoreTarget::Path(db_path.clone());
+
+    let (window, workspace) = cx.update(|cx| {
+        gpui_kit::init(cx);
+        register_keybindings(cx);
+        let bounds = Bounds::centered(None, size(px(1000.), px(700.)), cx);
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            ..Default::default()
+        };
+        gpui_kit::open_window(options, cx, |window, cx| {
+            window.activate_window();
+            let store = cx.new(|_| WorkspaceStore::new(target));
+            cx.new(|cx| WorkspaceView::new(store, window, cx))
+        })
+        .expect("open headless test window")
+    });
+
+    cx.run_until_parked();
+    (dir, db_path, window, workspace)
+}
+
+/// Polls GPUI and real wall-clock time until `predicate` returns `true` or
+/// `timeout` elapses. Unlike `TestAppContextExt::wait_for` (which advances
+/// GPUI's simulated test clock), this waits safely for real OS loopback HTTP
+/// threads without racing the simulated clock.
+fn wait_for_real(
+    cx: &mut TestAppContext,
+    window: AnyWindowHandle,
+    timeout: Duration,
+    mut predicate: impl FnMut(&mut gpui_kit::Window, &mut gpui_kit::App) -> bool,
+) {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        cx.run_until_parked();
+        let ready = cx
+            .update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                predicate(window, cx)
+            })
+            .expect("test window closed while waiting");
+        if ready {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "real-time UI condition timed out after {timeout:?}"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn response_mime_type_ignores_parameters_and_rejects_empty_values() {
+    assert_eq!(
+        response_mime_type(" application/json ; charset=utf-8"),
+        Some("application/json")
+    );
+    assert_eq!(response_mime_type(""), None);
+    assert_eq!(response_mime_type(" ; charset=utf-8"), None);
+}
+
+#[test]
+fn response_language_maps_supported_media_types() {
+    assert_eq!(
+        response_language_for_content_type(Some("application/json; charset=utf-8")),
+        "json"
+    );
+    assert_eq!(
+        response_language_for_content_type(Some("application/problem+json")),
+        "json"
+    );
+    assert_eq!(
+        response_language_for_content_type(Some("application/xml")),
+        "xml"
+    );
+    assert_eq!(
+        response_language_for_content_type(Some("application/atom+xml; charset=utf-8")),
+        "xml"
+    );
+    assert_eq!(
+        response_language_for_content_type(Some("text/html; charset=utf-8")),
+        "html"
+    );
+    assert_eq!(
+        response_language_for_content_type(Some("application/xhtml+xml")),
+        "html"
+    );
+    assert_eq!(response_language_for_content_type(Some("text/css")), "css");
+    assert_eq!(
+        response_language_for_content_type(Some("application/javascript")),
+        "javascript"
+    );
+    assert_eq!(
+        response_language_for_content_type(Some("text/plain")),
+        "text"
+    );
+    assert_eq!(
+        response_language_for_content_type(Some("application/octet-stream")),
+        "text"
+    );
+    assert_eq!(response_language_for_content_type(None), "text");
+}
+
+#[test]
+fn sanitize_export_filename_replaces_path_separators() {
+    assert_eq!(
+        sanitize_export_filename("Team/API\\v2"),
+        "Team-API-v2.postman_collection.json"
+    );
+}
+
+#[test]
+fn request_search_matches_case_insensitively() {
+    assert!(matches_request_search("List Users", ""));
+    assert!(matches_request_search("List Users", "user"));
+    assert!(!matches_request_search("List Users", "orders"));
+}
+
+#[test]
+fn body_mode_round_trips_every_request_body_variant() {
+    assert_eq!(BodyMode::from_body(&RequestBody::None), BodyMode::None);
+    assert_eq!(
+        BodyMode::from_body(&RequestBody::Json("{}".into())),
+        BodyMode::Json
+    );
+    assert_eq!(
+        BodyMode::from_body(&RequestBody::Xml("<a/>".into())),
+        BodyMode::Xml
+    );
+    assert_eq!(
+        BodyMode::from_body(&RequestBody::FormUrlEncoded(vec![FormField::default()])),
+        BodyMode::FormUrlEncoded
+    );
+    assert_eq!(
+        BodyMode::from_body(&RequestBody::Multipart(vec![MultipartField::text(
+            "a", "b"
+        )])),
+        BodyMode::Multipart
+    );
+    assert_eq!(
+        BodyMode::from_body(&RequestBody::Text("hello".into())),
+        BodyMode::Text
+    );
+}
+
+#[gpui_kit::test]
+async fn workspace_creates_renames_duplicates_and_persists_requests(cx: &mut TestAppContext) {
+    let (_dir, db_path, window, workspace) = open_test_workspace(cx);
+    let store = workspace.read_with(cx, |view, _| view.store().clone());
+
+    cx.wait_for(window, Duration::from_secs(5), {
+        let store = store.clone();
+        move |_, cx| store.read(cx).active_collection_name() == Some("Personal")
+    })
+    .await;
+
+    // Create a new collection and verify it becomes active.
+    cx.update(|cx| {
+        store.update(cx, |store, cx| {
+            store.create_collection("Team API".to_owned(), cx);
+        });
+    });
+    cx.wait_for(window, Duration::from_secs(5), {
+        let store = store.clone();
+        move |_, cx| {
+            let s = store.read(cx);
+            s.active_collection_name() == Some("Team API") && !s.is_collection_busy()
+        }
+    })
+    .await;
+
+    // Add, edit, autosave, rename, and duplicate a request.
+    let request_pane = workspace.read_with(cx, |view, _| view.request_pane().clone());
+    cx.update(|cx| {
+        store.update(cx, |store, cx| store.add_request(None, cx));
+    });
+    cx.wait_for(window, Duration::from_secs(5), {
+        let store = store.clone();
+        move |_, cx| {
+            !store.read(cx).is_collection_busy() && store.read(cx).active_request_id().is_some()
+        }
+    })
+    .await;
+
+    let first_id = store
+        .read_with(cx, |store, _| store.active_request_id())
+        .expect("active request");
+
+    let edited = Request {
+        method: Method::POST,
+        url: "https://api.example.test/users".to_owned(),
+        headers: vec![HeaderRow {
+            enabled: true,
+            name: "Authorization".to_owned(),
+            value: "Bearer secret".to_owned(),
+        }],
+        body: RequestBody::Json("{\"name\":\"alice\"}".to_owned()),
+    };
+
+    cx.update_window(window, |_, window, cx| {
+        request_pane.update(cx, |pane, cx| pane.apply_request(&edited, window, cx));
+        let collected = request_pane.read(cx).collect_request(cx);
+        store.update(cx, |store, cx| store.capture_and_autosave(collected, cx));
+        store.update(cx, |store, cx| {
+            store.rename_request(first_id, "Create User".to_owned(), cx);
+        });
+    })
+    .expect("update window");
+
+    cx.wait_for(window, Duration::from_secs(5), {
+        let store = store.clone();
+        move |_, cx| {
+            let s = store.read(cx);
+            !s.is_collection_busy() && !s.is_dirty()
+        }
+    })
+    .await;
+
+    cx.update(|cx| {
+        store.update(cx, |store, cx| store.duplicate_request(first_id, None, cx));
+    });
+    cx.wait_for(window, Duration::from_secs(5), {
+        let store = store.clone();
+        move |_, cx| {
+            let s = store.read(cx);
+            !s.is_collection_busy()
+                && !s.is_dirty()
+                && s.session()
+                    .is_some_and(|session| session.request_items().count() == 2)
+        }
+    })
+    .await;
+
+    let duplicated_id = store
+        .read_with(cx, |store, _| store.active_request_id())
+        .expect("duplicated active request");
+    assert_ne!(first_id, duplicated_id);
+
+    // Delete the duplicate and verify persistence directly in a fresh SQLite handle.
+    cx.update(|cx| {
+        store.update(cx, |store, cx| {
+            store.remove_request(duplicated_id, None, cx);
+        });
+    });
+    cx.wait_for(window, Duration::from_secs(5), {
+        let store = store.clone();
+        move |_, cx| {
+            let s = store.read(cx);
+            !s.is_collection_busy()
+                && !s.is_dirty()
+                && s.session()
+                    .is_some_and(|session| session.request_items().count() == 1)
+        }
+    })
+    .await;
+
+    let disk_store = CollectionStore::open(&db_path).expect("reopen sqlite db");
+    let collections = disk_store.list_collections().expect("list collections");
+    let team_api = collections
+        .iter()
+        .find(|c| c.name == "Team API")
+        .expect("Team API collection persisted");
+    let nodes = disk_store
+        .list_requests(team_api.id)
+        .expect("list requests");
+    assert_eq!(nodes.len(), 1);
+    assert_eq!(nodes[0].name, "Create User");
+
+    let saved = disk_store.load_request(nodes[0].id).expect("load request");
+    assert_eq!(*saved.request, edited);
+}
+
+#[gpui_kit::test]
+async fn request_pane_round_trips_all_request_fields_and_body_modes(cx: &mut TestAppContext) {
+    let (_dir, _db_path, window, workspace) = open_test_workspace(cx);
+    let request_pane = workspace.read_with(cx, |view, _| view.request_pane().clone());
+
+    let cases = vec![
+        Request {
+            method: Method::GET,
+            url: "https://example.test/empty".to_owned(),
+            headers: vec![
+                HeaderRow {
+                    enabled: true,
+                    name: "Accept".to_owned(),
+                    value: "application/json".to_owned(),
+                },
+                HeaderRow {
+                    enabled: false,
+                    name: "Accept".to_owned(),
+                    value: "text/plain".to_owned(),
+                },
+            ],
+            body: RequestBody::None,
+        },
+        Request {
+            method: Method::POST,
+            url: "https://example.test/json".to_owned(),
+            headers: vec![HeaderRow::default()],
+            body: RequestBody::Json("{\"a\":1}".to_owned()),
+        },
+        Request {
+            method: Method::PUT,
+            url: "https://example.test/xml".to_owned(),
+            headers: vec![HeaderRow::default()],
+            body: RequestBody::Xml("<root><item/></root>".to_owned()),
+        },
+        Request {
+            method: Method::PATCH,
+            url: "https://example.test/form".to_owned(),
+            headers: vec![HeaderRow::default()],
+            body: RequestBody::FormUrlEncoded(vec![
+                FormField {
+                    enabled: true,
+                    name: "tag".to_owned(),
+                    value: "rust".to_owned(),
+                },
+                FormField {
+                    enabled: false,
+                    name: "tag".to_owned(),
+                    value: "gpui".to_owned(),
+                },
+            ]),
+        },
+        Request {
+            method: Method::POST,
+            url: "https://example.test/upload".to_owned(),
+            headers: vec![HeaderRow::default()],
+            body: RequestBody::Multipart(vec![
+                MultipartField::text("note", "hello"),
+                MultipartField::file("attachment", PathBuf::from("/tmp/sample.bin")),
+            ]),
+        },
+        Request {
+            method: Method::DELETE,
+            url: "https://example.test/text".to_owned(),
+            headers: vec![HeaderRow::default()],
+            body: RequestBody::Text("plain body".to_owned()),
+        },
+    ];
+
+    cx.update_window(window, |_, window, cx| {
+        for expected in &cases {
+            request_pane.update(cx, |pane, cx| pane.apply_request(expected, window, cx));
+            let actual = request_pane.read(cx).collect_request(cx);
+            assert_eq!(&actual, expected);
+        }
+    })
+    .expect("round-trip update window");
+}
+
+#[gpui_kit::test]
+async fn format_active_body_supports_json_xml_text_single_undo_and_preserves_invalid_json(
+    cx: &mut TestAppContext,
+) {
+    let (_dir, _db_path, window, workspace) = open_test_workspace(cx);
+    let request_pane = workspace.read_with(cx, |view, _| view.request_pane().clone());
+    let toasts: Rc<RefCell<Vec<(String, bool)>>> = Rc::new(RefCell::new(Vec::new()));
+
+    cx.update(|cx| {
+        let toasts = Rc::clone(&toasts);
+        cx.subscribe(&request_pane, move |_, event: &RequestPaneEvent, _| {
+            if let RequestPaneEvent::Toast { message, is_error } = event {
+                toasts.borrow_mut().push((message.to_string(), *is_error));
+            }
+        })
+        .detach();
+    });
+
+    // 1. JSON format + single-step undo & redo.
+    let compact_json = "{\"b\":1,\"a\":[2,3]}";
+    let expected_json = "{\n  \"b\": 1,\n  \"a\": [\n    2,\n    3\n  ]\n}";
+
+    cx.update_window(window, |_, window, cx| {
+        let req = Request {
+            body: RequestBody::Json(compact_json.to_owned()),
+            ..Request::default()
+        };
+        request_pane.update(cx, |pane, cx| {
+            pane.apply_request(&req, window, cx);
+            pane.show_body_tab(cx);
+            pane.format_active_body(window, cx);
+        });
+        window.render_frame(cx);
+        assert_eq!(
+            request_pane.read(cx).collect_request(cx).body,
+            RequestBody::Json(expected_json.to_owned())
+        );
+
+        let editor = request_pane.read(cx).json_editor().clone();
+        let focus_handle = editor.focus_handle(cx);
+        focus_handle.focus(window, cx);
+        window.render_frame(cx);
+        focus_handle.dispatch_action(&Undo, window, cx);
+        window.render_frame(cx);
+        assert_eq!(
+            request_pane.read(cx).collect_request(cx).body,
+            RequestBody::Json(compact_json.to_owned())
+        );
+
+        focus_handle.dispatch_action(&Redo, window, cx);
+        window.render_frame(cx);
+        assert_eq!(
+            request_pane.read(cx).collect_request(cx).body,
+            RequestBody::Json(expected_json.to_owned())
+        );
+    })
+    .expect("json format and undo");
+
+    // 2. XML format.
+    cx.update_window(window, |_, window, cx| {
+        let req = Request {
+            body: RequestBody::Xml("<root><child>ok</child></root>".to_owned()),
+            ..Request::default()
+        };
+        request_pane.update(cx, |pane, cx| {
+            pane.apply_request(&req, window, cx);
+            pane.format_active_body(window, cx);
+        });
+        assert_eq!(
+            request_pane.read(cx).collect_request(cx).body,
+            RequestBody::Xml("<root>\n  <child>ok</child>\n</root>".to_owned())
+        );
+    })
+    .expect("xml format");
+
+    // 3. Plain-text auto-detection (JSON).
+    cx.update_window(window, |_, window, cx| {
+        let req = Request {
+            body: RequestBody::Text("{\"k\":true}".to_owned()),
+            ..Request::default()
+        };
+        request_pane.update(cx, |pane, cx| {
+            pane.apply_request(&req, window, cx);
+            pane.format_active_body(window, cx);
+        });
+        assert_eq!(
+            request_pane.read(cx).collect_request(cx).body,
+            RequestBody::Text("{\n  \"k\": true\n}".to_owned())
+        );
+    })
+    .expect("text format");
+
+    // 4. Invalid JSON preserves text and emits an error toast.
+    let invalid = "{\"broken\":";
+    cx.update_window(window, |_, window, cx| {
+        let req = Request {
+            body: RequestBody::Json(invalid.to_owned()),
+            ..Request::default()
+        };
+        request_pane.update(cx, |pane, cx| {
+            pane.apply_request(&req, window, cx);
+            pane.format_active_body(window, cx);
+        });
+        assert_eq!(
+            request_pane.read(cx).collect_request(cx).body,
+            RequestBody::Json(invalid.to_owned())
+        );
+    })
+    .expect("invalid json format");
+
+    let recorded = toasts.borrow();
+    assert!(
+        recorded.iter().any(|(_, is_error)| *is_error),
+        "expected an error toast for invalid JSON"
+    );
+}
+
+#[gpui_kit::test]
+async fn workspace_executes_http_request_displays_and_persists_response(cx: &mut TestAppContext) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+    let addr = listener.local_addr().expect("listener address");
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept connection");
+        let mut buf = [0u8; 4096];
+        let _ = stream.read(&mut buf);
+        let body = "{\"ok\":true,\"count\":3}";
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Pakpos: gpui\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        stream
+            .write_all(response.as_bytes())
+            .expect("write response");
+    });
+
+    let (_dir, db_path, window, workspace) = open_test_workspace(cx);
+    let store = workspace.read_with(cx, |view, _| view.store().clone());
+    let response_pane = workspace.read_with(cx, |view, _| view.response_pane().clone());
+
+    cx.wait_for(window, Duration::from_secs(5), {
+        let store = store.clone();
+        move |_, cx| {
+            let s = store.read(cx);
+            s.active_collection_name() == Some("Personal") && !s.is_collection_busy()
+        }
+    })
+    .await;
+
+    let request = Request {
+        method: Method::GET,
+        url: format!("http://{addr}/status"),
+        headers: Vec::new(),
+        body: RequestBody::None,
+    };
+
+    cx.update(|cx| {
+        store.update(cx, |store, cx| store.send_request(request, cx));
+    });
+
+    wait_for_real(cx, window, Duration::from_secs(5), {
+        let store = store.clone();
+        move |_, cx| {
+            let s = store.read(cx);
+            !s.is_request_running() && s.active_response().is_some()
+        }
+    });
+
+    server.join().expect("server thread exited cleanly");
+
+    cx.update_window(window, |_, _, cx| {
+        let pane = response_pane.read(cx);
+        let summary = pane.metadata().expect("response summary rendered");
+        assert!(summary.contains("200 OK"), "unexpected summary: {summary}");
+        assert!(
+            pane.headers_text(cx).contains("x-pakpos: gpui")
+                || pane.headers_text(cx).contains("X-Pakpos: gpui"),
+            "missing response header: {}",
+            pane.headers_text(cx)
+        );
+        let body = pane.body_text(cx);
+        assert!(body.contains("\"ok\": true"), "unexpected body: {body}");
+        assert!(body.contains("\"count\": 3"), "unexpected body: {body}");
+    })
+    .expect("inspect response pane");
+
+    let active_request_id = store
+        .read_with(cx, |store, _| store.active_request_id())
+        .expect("active request created on send");
+    let disk_store = CollectionStore::open(&db_path).expect("reopen sqlite db");
+    let persisted = disk_store
+        .load_response(active_request_id)
+        .expect("load persisted response")
+        .expect("response persisted to sqlite");
+    assert_eq!(persisted.status, 200);
+}
+
+#[gpui_kit::test]
+async fn workspace_curl_import_export_and_rejection_preserves_state(cx: &mut TestAppContext) {
+    let (_dir, _db_path, window, workspace) = open_test_workspace(cx);
+    let store = workspace.read_with(cx, |view, _| view.store().clone());
+    let request_pane = workspace.read_with(cx, |view, _| view.request_pane().clone());
+
+    cx.wait_for(window, Duration::from_secs(5), {
+        let store = store.clone();
+        move |_, cx| {
+            let s = store.read(cx);
+            s.active_collection_name() == Some("Personal") && !s.is_collection_busy()
+        }
+    })
+    .await;
+
+    let clipboard_events: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+    let error_toasts: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+    cx.update(|cx| {
+        let clipboard_events = Rc::clone(&clipboard_events);
+        let error_toasts = Rc::clone(&error_toasts);
+        cx.subscribe(&store, move |_, event: &WorkspaceEvent, _| match event {
+            WorkspaceEvent::CopyToClipboard { text, .. } => {
+                clipboard_events.borrow_mut().push(text.clone());
+            }
+            WorkspaceEvent::Toast {
+                message,
+                is_error: true,
+            } => {
+                error_toasts.borrow_mut().push(message.to_string());
+            }
+            _ => {}
+        })
+        .detach();
+    });
+
+    // Import valid cURL command.
+    cx.update(|cx| {
+        store.update(cx, |store, cx| {
+            store.import_curl(
+                "curl -X POST -H 'X-Test: 1' -d '{\"hello\":\"world\"}' https://api.example.test/items",
+                None,
+                cx,
+            );
+        });
+    });
+    cx.wait_for(window, Duration::from_secs(5), {
+        let store = store.clone();
+        move |_, cx| {
+            !store.read(cx).is_collection_busy() && store.read(cx).active_request_id().is_some()
+        }
+    })
+    .await;
+
+    let imported = cx
+        .update_window(window, |_, _, cx| request_pane.read(cx).collect_request(cx))
+        .expect("read imported request");
+    assert_eq!(imported.method, Method::POST);
+    assert_eq!(imported.url, "https://api.example.test/items");
+
+    // Export as cURL emits CopyToClipboard.
+    cx.update(|cx| {
+        store.update(cx, |store, cx| {
+            store.export_current_as_curl(imported.clone(), cx);
+        });
+    });
+    assert!(
+        clipboard_events
+            .borrow()
+            .iter()
+            .any(|cmd| cmd.contains("https://api.example.test/items")),
+        "expected exported cURL command"
+    );
+
+    // Malformed cURL leaves active request unchanged and emits error toast.
+    let before_count = store.read_with(cx, |store, _| {
+        store
+            .session()
+            .map(|s| s.request_items().count())
+            .unwrap_or(0)
+    });
+    cx.update(|cx| {
+        store.update(cx, |store, cx| {
+            store.import_curl("not-a-curl-command", None, cx);
+        });
+    });
+    let after_count = store.read_with(cx, |store, _| {
+        store
+            .session()
+            .map(|s| s.request_items().count())
+            .unwrap_or(0)
+    });
+    assert_eq!(before_count, after_count);
+    assert!(
+        !error_toasts.borrow().is_empty(),
+        "expected error toast for invalid cURL"
+    );
+}
+
+#[gpui_kit::test]
+async fn request_editors_support_folding_across_json_xml_text_and_preserve_source(
+    cx: &mut TestAppContext,
+) {
+    let (_dir, _db_path, window, workspace) = open_test_workspace(cx);
+    let request_pane = workspace.read_with(cx, |view, _| view.request_pane().clone());
+
+    // 1. JSON objects and arrays fold, preserve source text, and respond to fold actions.
+    let json_source = "\
+{
+  \"items\": [
+    1,
+    2
+  ]
+}";
+    let json_request = Request {
+        body: RequestBody::Json(json_source.to_owned()),
+        ..Request::default()
+    };
+
+    cx.update_window(window, |_, window, cx| {
+        request_pane.update(cx, |pane, cx| {
+            pane.apply_request(&json_request, window, cx);
+            pane.show_body_tab(cx);
+        });
+        window.render_frame(cx);
+    })
+    .expect("apply json request");
+    cx.run_until_parked();
+
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        let editor = request_pane.read(cx).json_editor().clone();
+        assert_eq!(
+            editor.read(cx).fold_candidates(),
+            &[FoldRange::new(0, 5), FoldRange::new(1, 4)]
+        );
+
+        let focus_handle = editor.focus_handle(cx);
+        focus_handle.focus(window, cx);
+        editor.update(cx, |state, cx| {
+            state.set_cursor_position(Position::new(2, 4), window, cx);
+        });
+        window.render_frame(cx);
+
+        // Collapse innermost section containing cursor (`"items": [` on lines 1..=4).
+        focus_handle.dispatch_action(&FoldSection, window, cx);
+        window.render_frame(cx);
+        assert!(editor.read(cx).display_map().is_folded_at(1));
+        assert!(!editor.read(cx).display_map().is_folded_at(0));
+        assert!(editor.read(cx).display_map().is_buffer_line_hidden(2));
+        assert_eq!(editor.read(cx).cursor_position().line, 1);
+        assert_eq!(
+            request_pane.read(cx).collect_request(cx).body,
+            RequestBody::Json(json_source.to_owned()),
+            "folding must not alter collected request source"
+        );
+
+        // Expand section at cursor.
+        focus_handle.dispatch_action(&UnfoldSection, window, cx);
+        window.render_frame(cx);
+        assert!(!editor.read(cx).display_map().is_folded_at(1));
+        assert!(!editor.read(cx).display_map().is_buffer_line_hidden(2));
+
+        // Collapse all, then expand all.
+        focus_handle.dispatch_action(&FoldAll, window, cx);
+        window.render_frame(cx);
+        assert!(editor.read(cx).display_map().is_folded_at(0));
+        assert!(editor.read(cx).display_map().is_folded_at(1));
+
+        focus_handle.dispatch_action(&UnfoldAll, window, cx);
+        window.render_frame(cx);
+        assert!(editor.read(cx).display_map().folded_ranges().is_empty());
+    })
+    .expect("exercise json folding");
+
+    // 2. Formatting compact JSON updates fold candidates after render.
+    let compact_request = Request {
+        body: RequestBody::Json("{\"list\":[1,2]}".to_owned()),
+        ..Request::default()
+    };
+    cx.update_window(window, |_, window, cx| {
+        request_pane.update(cx, |pane, cx| {
+            pane.apply_request(&compact_request, window, cx);
+        });
+        window.render_frame(cx);
+    })
+    .expect("apply compact json");
+    cx.run_until_parked();
+
+    cx.update_window(window, |_, window, cx| {
+        let editor = request_pane.read(cx).json_editor().clone();
+        assert!(editor.read(cx).fold_candidates().is_empty());
+        request_pane.update(cx, |pane, cx| pane.format_active_body(window, cx));
+        window.render_frame(cx);
+    })
+    .expect("format compact json");
+    cx.run_until_parked();
+
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        let editor = request_pane.read(cx).json_editor().clone();
+        assert_eq!(
+            editor.read(cx).fold_candidates(),
+            &[FoldRange::new(0, 5), FoldRange::new(1, 4)]
+        );
+    })
+    .expect("verify formatted json fold candidates");
+
+    // 3. XML tags fold after render.
+    let xml_request = Request {
+        body: RequestBody::Xml("<root>\n  <items>\n    <item>1</item>\n  </items>\n</root>".into()),
+        ..Request::default()
+    };
+    cx.update_window(window, |_, window, cx| {
+        request_pane.update(cx, |pane, cx| pane.apply_request(&xml_request, window, cx));
+        window.render_frame(cx);
+    })
+    .expect("apply xml request");
+    cx.run_until_parked();
+
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        let editor = request_pane.read(cx).xml_editor().clone();
+        assert_eq!(
+            editor.read(cx).fold_candidates(),
+            &[FoldRange::new(0, 4), FoldRange::new(1, 3)]
+        );
+        let focus_handle = editor.focus_handle(cx);
+        focus_handle.focus(window, cx);
+        focus_handle.dispatch_action(&FoldAll, window, cx);
+        window.render_frame(cx);
+        assert!(editor.read(cx).display_map().is_folded_at(0));
+        assert!(editor.read(cx).display_map().is_buffer_line_hidden(2));
+    })
+    .expect("verify xml folding");
+
+    // 4. Plain-text indentation folds after render.
+    let text_request = Request {
+        body: RequestBody::Text("section:\n  line 1\n  line 2\nnext:\n  tail".into()),
+        ..Request::default()
+    };
+    cx.update_window(window, |_, window, cx| {
+        request_pane.update(cx, |pane, cx| pane.apply_request(&text_request, window, cx));
+        window.render_frame(cx);
+    })
+    .expect("apply plain-text request");
+    cx.run_until_parked();
+
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        let editor = request_pane.read(cx).text_editor().clone();
+        assert_eq!(editor.read(cx).fold_candidates(), &[FoldRange::new(0, 3)]);
+        let focus_handle = editor.focus_handle(cx);
+        focus_handle.focus(window, cx);
+        focus_handle.dispatch_action(&FoldAll, window, cx);
+        window.render_frame(cx);
+        assert!(editor.read(cx).display_map().is_folded_at(0));
+        assert!(editor.read(cx).display_map().is_buffer_line_hidden(1));
+        assert!(!editor.read(cx).display_map().is_buffer_line_hidden(3));
+
+        // Live edits update fold candidates without requiring programmatic reloads.
+        editor.update(cx, |state, cx| {
+            state.unfold_all(cx);
+            state.set_cursor_position(Position::new(4, 6), window, cx);
+            state.insert("\n  extra", window, cx);
+        });
+    })
+    .expect("edit plain-text body");
+    cx.run_until_parked();
+
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        let editor = request_pane.read(cx).text_editor().clone();
+        assert!(
+            editor
+                .read(cx)
+                .fold_candidates()
+                .contains(&FoldRange::new(3, 5)),
+            "expected newly indented section to become foldable after edit: {:?}",
+            editor.read(cx).fold_candidates()
+        );
+    })
+    .expect("verify plain-text folding after edit");
+}
+
+#[gpui_kit::test]
+async fn response_viewer_supports_folding_and_ctrl_f_search_with_auto_unfold_and_reset(
+    cx: &mut TestAppContext,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+    let addr = listener.local_addr().expect("listener address");
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept connection");
+        let mut buf = [0u8; 4096];
+        let _ = stream.read(&mut buf);
+        let body = "{\"first\":{\"tag\":\"needle\"},\"second\":{\"tag\":\"needle\"}}";
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Trace: trace-42\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        stream
+            .write_all(response.as_bytes())
+            .expect("write response");
+    });
+
+    let (_dir, _db_path, window, workspace) = open_test_workspace(cx);
+    let store = workspace.read_with(cx, |view, _| view.store().clone());
+    let response_pane = workspace.read_with(cx, |view, _| view.response_pane().clone());
+
+    cx.wait_for(window, Duration::from_secs(5), {
+        let store = store.clone();
+        move |_, cx| {
+            let s = store.read(cx);
+            s.active_collection_name() == Some("Personal") && !s.is_collection_busy()
+        }
+    })
+    .await;
+
+    let request = Request {
+        method: Method::GET,
+        url: format!("http://{addr}/search"),
+        headers: Vec::new(),
+        body: RequestBody::None,
+    };
+    cx.update(|cx| {
+        store.update(cx, |store, cx| store.send_request(request, cx));
+    });
+
+    wait_for_real(cx, window, Duration::from_secs(5), {
+        let store = store.clone();
+        move |_, cx| {
+            let s = store.read(cx);
+            !s.is_request_running() && s.active_response().is_some()
+        }
+    });
+    server.join().expect("server thread exited cleanly");
+
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .expect("render response frame");
+    cx.run_until_parked();
+
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        let body_editor = response_pane.read(cx).body_editor().clone();
+        assert!(
+            body_editor.read(cx).fold_candidates().len() >= 3,
+            "expected outer + two nested JSON fold candidates, got {:?}",
+            body_editor.read(cx).fold_candidates()
+        );
+        assert!(
+            !body_editor.read(cx).is_replaceable(),
+            "read-only response editor must not allow search replace"
+        );
+
+        // Collapse every JSON block.
+        let focus_handle = body_editor.focus_handle(cx);
+        focus_handle.focus(window, cx);
+        window.render_frame(cx);
+        focus_handle.dispatch_action(&FoldAll, window, cx);
+        window.render_frame(cx);
+        assert!(body_editor.read(cx).display_map().is_folded_at(0));
+        assert!(body_editor.read(cx).display_map().is_folded_at(1));
+        assert!(body_editor.read(cx).display_map().is_folded_at(4));
+
+        // Open search via Ctrl+F (`Search` action) and search for `"needle"`.
+        focus_handle.dispatch_action(&Search, window, cx);
+        window.render_frame(cx);
+        assert!(body_editor.read(cx).search_session().open);
+
+        body_editor.update(cx, |editor, cx| {
+            editor.set_search_query("needle", true, cx);
+        });
+    })
+    .expect("fold and start response search");
+    cx.run_until_parked();
+
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        let body_editor = response_pane.read(cx).body_editor().clone();
+        let (first_line, second_line) = {
+            let editor = body_editor.read(cx);
+            let session = editor.search_session();
+            assert_eq!(session.matcher.len(), 2);
+            assert_eq!(session.matcher.label(), "1/2");
+            let ranges = session.matcher.matched_ranges();
+            let first_line = editor.text().offset_to_position(ranges[0].start).line as usize;
+            let second_line = editor.text().offset_to_position(ranges[1].start).line as usize;
+            assert!(
+                !editor.display_map().is_buffer_line_hidden(first_line),
+                "first match line {first_line} should be auto-unfolded"
+            );
+            assert!(
+                editor.display_map().is_buffer_line_hidden(second_line),
+                "second match line {second_line} should stay folded until navigated to"
+            );
+            (first_line, second_line)
+        };
+
+        // Navigate to next match -> unfolds the second nested object.
+        body_editor.update(cx, |editor, cx| {
+            assert!(editor.next_search_match(cx).is_some());
+        });
+        assert_ne!(first_line, second_line);
+    })
+    .expect("advance to second response search match");
+    cx.run_until_parked();
+
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        let body_editor = response_pane.read(cx).body_editor().clone();
+        {
+            let editor = body_editor.read(cx);
+            assert_eq!(editor.search_session().matcher.label(), "2/2");
+            let range = editor.search_session().matcher.matched_ranges()[1].clone();
+            let second_line = editor.text().offset_to_position(range.start).line as usize;
+            assert!(
+                !editor.display_map().is_buffer_line_hidden(second_line),
+                "second match line {second_line} should be auto-unfolded on next_search_match"
+            );
+        }
+
+        // Navigate back to previous match.
+        body_editor.update(cx, |editor, cx| {
+            assert!(editor.previous_search_match(cx).is_some());
+        });
+        assert_eq!(body_editor.read(cx).search_session().matcher.label(), "1/2");
+
+        // Response headers tab is also searchable.
+        let headers_editor = response_pane.read(cx).headers_editor().clone();
+        headers_editor.update(cx, |editor, cx| {
+            editor.open_search(false, cx);
+            editor.set_search_query("trace-42", true, cx);
+        });
+        assert!(headers_editor.read(cx).search_session().open);
+        assert_eq!(headers_editor.read(cx).search_session().matcher.len(), 1);
+    })
+    .expect("verify second match auto-unfold and headers search");
+
+    // Switching to a new request clears and closes active response searches.
+    cx.update(|cx| {
+        store.update(cx, |store, cx| store.add_request(None, cx));
+    });
+    cx.wait_for(window, Duration::from_secs(5), {
+        let store = store.clone();
+        move |_, cx| {
+            let s = store.read(cx);
+            !s.is_collection_busy() && s.active_response().is_none()
+        }
+    })
+    .await;
+
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        let body_editor = response_pane.read(cx).body_editor().clone();
+        let headers_editor = response_pane.read(cx).headers_editor().clone();
+        assert!(!body_editor.read(cx).search_session().open);
+        assert!(!body_editor.read(cx).search_session().is_active());
+        assert!(!headers_editor.read(cx).search_session().open);
+    })
+    .expect("verify search closes on response reset");
+}
+
+#[gpui_kit::test]
+async fn dialogs_and_workspace_shortcuts_create_collection_rename_and_confirm_delete(
+    cx: &mut TestAppContext,
+) {
+    let (_dir, db_path, window, workspace) = open_test_workspace(cx);
+    let store = workspace.read_with(cx, |view, _| view.store().clone());
+
+    cx.wait_for(window, Duration::from_secs(5), {
+        let store = store.clone();
+        move |_, cx| {
+            let s = store.read(cx);
+            s.active_collection_name() == Some("Personal") && !s.is_collection_busy()
+        }
+    })
+    .await;
+
+    // 1. Trigger NewCollection via workspace action -> opens modal dialog.
+    cx.update_window(window, |_, window, cx| {
+        workspace.focus_handle(cx).focus(window, cx);
+        window.render_frame(cx);
+        workspace
+            .focus_handle(cx)
+            .dispatch_action(&NewCollection, window, cx);
+        window.render_frame(cx);
+    })
+    .expect("dispatch NewCollection");
+    cx.run_until_parked();
+
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.has_active_dialog(cx),
+            "Create collection dialog should be open"
+        );
+        // Empty input disables Create Collection button.
+        let create_btn = window.find("confirm-create-collection");
+        assert_eq!(create_btn.disabled(), Some(true));
+
+        // Ctrl+Enter while a modal dialog is open must not trigger sending a request.
+        window.press("ctrl-enter", cx);
+        assert!(!store.read(cx).is_request_running());
+
+        // Type collection name and confirm with Enter.
+        window.input("Work API", cx);
+        window.render_frame(cx);
+        assert_ne!(
+            window.find("confirm-create-collection").disabled(),
+            Some(true)
+        );
+        window.press("enter", cx);
+        window.render_frame(cx);
+        assert!(!window.has_active_dialog(cx));
+    })
+    .expect("submit Create collection dialog");
+
+    cx.wait_for(window, Duration::from_secs(5), {
+        let store = store.clone();
+        move |_, cx| {
+            let s = store.read(cx);
+            s.active_collection_name() == Some("Work API") && !s.is_collection_busy()
+        }
+    })
+    .await;
+
+    // 2. Create a request using the workspace NewRequest action.
+    cx.update_window(window, |_, window, cx| {
+        workspace.focus_handle(cx).focus(window, cx);
+        window.render_frame(cx);
+        workspace
+            .focus_handle(cx)
+            .dispatch_action(&NewRequest, window, cx);
+        window.render_frame(cx);
+    })
+    .expect("dispatch NewRequest");
+
+    cx.wait_for(window, Duration::from_secs(5), {
+        let store = store.clone();
+        move |_, cx| {
+            let s = store.read(cx);
+            !s.is_collection_busy() && !s.is_dirty() && s.active_request_id().is_some()
+        }
+    })
+    .await;
+
+    let request_id = store
+        .read_with(cx, |store, _| store.active_request_id())
+        .expect("new request active");
+
+    // 3. Open Rename Request dialog, replace text, and click Done.
+    cx.update_window(window, |_, window, cx| {
+        workspace.update(cx, |view, cx| {
+            view.open_rename_request_dialog_for_test(request_id, window, cx);
+        });
+        window.render_frame(cx);
+        assert!(window.has_active_dialog(cx));
+        window.press("ctrl-a", cx);
+        window.input("Get Orders", cx);
+        window.render_frame(cx);
+        window.click("confirm-rename-request", cx);
+        window.render_frame(cx);
+        assert!(!window.has_active_dialog(cx));
+    })
+    .expect("rename request via dialog");
+
+    cx.wait_for(window, Duration::from_secs(5), {
+        let store = store.clone();
+        move |_, cx| {
+            let s = store.read(cx);
+            !s.is_collection_busy()
+                && !s.is_dirty()
+                && s.request_name(request_id) == Some("Get Orders")
+        }
+    })
+    .await;
+
+    // 4. Open Delete confirmation dialog -> cancel keeps request, confirm deletes it.
+    cx.update_window(window, |_, window, cx| {
+        workspace.update(cx, |view, cx| {
+            view.open_delete_request_dialog_for_test(request_id, window, cx);
+        });
+        window.render_frame(cx);
+        assert!(window.has_active_dialog(cx));
+        window.click("cancel", cx);
+        window.render_frame(cx);
+        assert!(!window.has_active_dialog(cx));
+        assert_eq!(store.read(cx).request_name(request_id), Some("Get Orders"));
+
+        workspace.update(cx, |view, cx| {
+            view.open_delete_request_dialog_for_test(request_id, window, cx);
+        });
+        window.render_frame(cx);
+        window.click("ok", cx);
+        window.render_frame(cx);
+        assert!(!window.has_active_dialog(cx));
+    })
+    .expect("cancel then confirm delete dialog");
+
+    cx.wait_for(window, Duration::from_secs(5), {
+        let store = store.clone();
+        move |_, cx| {
+            let s = store.read(cx);
+            !s.is_collection_busy()
+                && !s.is_dirty()
+                && s.session()
+                    .is_some_and(|session| session.request_items().count() == 0)
+        }
+    })
+    .await;
+
+    let disk = CollectionStore::open(&db_path).expect("reopen sqlite");
+    let work_api = disk
+        .list_collections()
+        .expect("list collections")
+        .into_iter()
+        .find(|c| c.name == "Work API")
+        .expect("Work API persisted");
+    assert!(
+        disk.list_requests(work_api.id)
+            .expect("list requests")
+            .is_empty()
+    );
+}
+
+#[gpui_kit::test]
+async fn sidebar_search_filters_on_enter_and_blur_and_resets_on_collection_switch(
+    cx: &mut TestAppContext,
+) {
+    let primary = CollectionSummary::new("Primary");
+    let secondary = CollectionSummary::new("Secondary");
+    let list_users = CollectionRequest::new(primary.id, "List Users", 0, Request::default());
+    let create_order = CollectionRequest::new(
+        primary.id,
+        "Create Order",
+        1,
+        Request {
+            method: Method::POST,
+            ..Request::default()
+        },
+    );
+    let delete_user = CollectionRequest::new(
+        primary.id,
+        "Delete User",
+        2,
+        Request {
+            method: Method::DELETE,
+            ..Request::default()
+        },
+    );
+    let (id_list, id_order, id_delete) = (
+        list_users.node.id,
+        create_order.node.id,
+        delete_user.node.id,
+    );
+    let secondary_clone = secondary.clone();
+
+    let (_dir, _db_path, window, workspace) = open_test_workspace_with_seed(cx, |store| {
+        let nodes = vec![
+            list_users.node.clone(),
+            create_order.node.clone(),
+            delete_user.node.clone(),
+        ];
+        let reqs = vec![list_users, create_order, delete_user];
+        store
+            .save_collection(&primary, &nodes, &reqs, &[])
+            .expect("seed primary collection");
+        store
+            .save_collection(&secondary, &[], &[], &[])
+            .expect("seed secondary collection");
+        store
+            .mark_collection_opened(primary.id)
+            .expect("mark primary opened");
+    });
+
+    let store = workspace.read_with(cx, |view, _| view.store().clone());
+    let sidebar = workspace.read_with(cx, |view, _| view.sidebar().clone());
+    let request_pane = workspace.read_with(cx, |view, _| view.request_pane().clone());
+
+    cx.wait_for(window, Duration::from_secs(5), {
+        let store = store.clone();
+        move |_, cx| {
+            let s = store.read(cx);
+            s.active_collection_name() == Some("Primary") && !s.is_collection_busy()
+        }
+    })
+    .await;
+
+    let row_id = |id: Uuid| ("request-row", id.as_u128() as usize);
+
+    // 1. Typing without Enter or blur must NOT filter the request list yet.
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find(row_id(id_list)).is_some());
+        assert!(window.try_find(row_id(id_order)).is_some());
+        assert!(window.try_find(row_id(id_delete)).is_some());
+
+        let search_input = sidebar.read(cx).search_input().clone();
+        search_input.focus_handle(cx).focus(window, cx);
+        window.render_frame(cx);
+        window.input("user", cx);
+        window.render_frame(cx);
+        assert!(
+            window.try_find(row_id(id_order)).is_some(),
+            "typing alone should not apply filter before Enter or blur"
+        );
+
+        // 2. Pressing Enter applies the filter.
+        window.press("enter", cx);
+    })
+    .expect("type search and press enter");
+    cx.run_until_parked();
+
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find(row_id(id_list)).is_some());
+        assert!(window.try_find(row_id(id_delete)).is_some());
+        assert!(
+            window.try_find(row_id(id_order)).is_none(),
+            "Create Order should be filtered out after Enter"
+        );
+
+        // 3. Changing text and blurring applies the new filter.
+        window.press("ctrl-a", cx);
+        window.input("order", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            sidebar.read(cx).search_input().read(cx).value().as_str(),
+            "order",
+            "search input should hold new text before blur"
+        );
+        // Move focus away to blur search input and render so GPUI emits on_blur.
+        request_pane
+            .read(cx)
+            .url_input()
+            .focus_handle(cx)
+            .focus(window, cx);
+        window.render_frame(cx);
+    })
+    .expect("blur sidebar search");
+    cx.run_until_parked();
+
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find(row_id(id_order)).is_some(),
+            "Create Order should be visible after blur; search_input={:?}",
+            sidebar.read(cx).search_input().read(cx).value()
+        );
+        assert!(window.try_find(row_id(id_list)).is_none());
+        assert!(window.try_find(row_id(id_delete)).is_none());
+    })
+    .expect("verify blur applied search filter");
+
+    // 4. Switching collections clears the sidebar search input and filter.
+    cx.update(|cx| {
+        store.update(cx, |store, cx| {
+            store.load_collection(secondary_clone, cx);
+        });
+    });
+    cx.wait_for(window, Duration::from_secs(5), {
+        let store = store.clone();
+        move |_, cx| {
+            let s = store.read(cx);
+            s.active_collection_name() == Some("Secondary") && !s.is_collection_busy()
+        }
+    })
+    .await;
+
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        let search_value = sidebar.read(cx).search_input().read(cx).value();
+        assert!(
+            search_value.is_empty(),
+            "collection switch should clear sidebar search, got {search_value:?}"
+        );
+    })
+    .expect("verify search cleared after collection switch");
+}
+
+#[gpui_kit::test]
+async fn workspace_cancels_in_flight_request_and_isolates_late_responses_across_request_switch(
+    cx: &mut TestAppContext,
+) {
+    let (_dir, _db_path, window, workspace) = open_test_workspace(cx);
+    let store = workspace.read_with(cx, |view, _| view.store().clone());
+    let response_pane = workspace.read_with(cx, |view, _| view.response_pane().clone());
+
+    cx.wait_for(window, Duration::from_secs(5), {
+        let store = store.clone();
+        move |_, cx| {
+            let s = store.read(cx);
+            s.active_collection_name() == Some("Personal") && !s.is_collection_busy()
+        }
+    })
+    .await;
+
+    let error_toasts: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+    cx.update(|cx| {
+        let error_toasts = Rc::clone(&error_toasts);
+        cx.subscribe(&store, move |_, event: &WorkspaceEvent, _| {
+            if let WorkspaceEvent::Toast {
+                message,
+                is_error: true,
+            } = event
+            {
+                error_toasts.borrow_mut().push(message.to_string());
+            }
+        })
+        .detach();
+    });
+
+    // Part A: Slow request cancelled via clicking the rendered Cancel button.
+    let cancel_listener = TcpListener::bind("127.0.0.1:0").expect("bind cancel server");
+    let cancel_addr = cancel_listener.local_addr().expect("cancel server addr");
+    let (accepted_tx, accepted_rx) = mpsc::channel();
+    let (release_cancel_tx, release_cancel_rx) = mpsc::channel::<()>();
+    let cancel_server = thread::spawn(move || {
+        let (mut stream, _) = cancel_listener.accept().expect("accept cancel conn");
+        let mut buf = [0u8; 1024];
+        let _ = stream.read(&mut buf);
+        let _ = accepted_tx.send(());
+        let _ = release_cancel_rx.recv_timeout(Duration::from_secs(5));
+    });
+
+    let slow_req = Request {
+        method: Method::GET,
+        url: format!("http://{cancel_addr}/slow"),
+        headers: Vec::new(),
+        body: RequestBody::None,
+    };
+    cx.update(|cx| {
+        store.update(cx, |store, cx| store.send_request(slow_req, cx));
+    });
+
+    wait_for_real(cx, window, Duration::from_secs(5), {
+        let store = store.clone();
+        move |_, cx| store.read(cx).is_request_running()
+    });
+    accepted_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("server accepted request");
+
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("cancel-request").is_some());
+        window.click("cancel-request", cx);
+        window.render_frame(cx);
+    })
+    .expect("click Cancel button");
+
+    wait_for_real(cx, window, Duration::from_secs(5), {
+        let store = store.clone();
+        move |_, cx| !store.read(cx).is_request_running()
+    });
+    let _ = release_cancel_tx.send(());
+    cancel_server.join().expect("cancel server thread joined");
+
+    assert!(
+        error_toasts
+            .borrow()
+            .iter()
+            .any(|msg| msg.to_lowercase().contains("cancel")),
+        "expected cancellation toast, got {:?}",
+        error_toasts.borrow()
+    );
+
+    // Part B: Switching requests while in flight isolates late response, and
+    // switching back restores the persisted response from SQLite.
+    let req_a_id = store
+        .read_with(cx, |store, _| store.active_request_id())
+        .expect("first request active");
+
+    cx.update(|cx| {
+        store.update(cx, |store, cx| store.add_request(None, cx));
+    });
+    cx.wait_for(window, Duration::from_secs(5), {
+        let store = store.clone();
+        move |_, cx| {
+            let s = store.read(cx);
+            !s.is_collection_busy() && !s.is_dirty() && s.active_request_id() != Some(req_a_id)
+        }
+    })
+    .await;
+    let req_b_id = store
+        .read_with(cx, |store, _| store.active_request_id())
+        .expect("second request active");
+
+    // Select req_a again so we send on req_a.
+    cx.update(|cx| {
+        store.update(cx, |store, cx| store.select_request(req_a_id, None, cx));
+    });
+    cx.wait_for(window, Duration::from_secs(5), {
+        let store = store.clone();
+        move |_, cx| !store.read(cx).is_collection_busy()
+    })
+    .await;
+
+    let late_listener = TcpListener::bind("127.0.0.1:0").expect("bind late server");
+    let late_addr = late_listener.local_addr().expect("late server addr");
+    let (late_accepted_tx, late_accepted_rx) = mpsc::channel();
+    let (late_release_tx, late_release_rx) = mpsc::channel::<()>();
+    let late_server = thread::spawn(move || {
+        let (mut stream, _) = late_listener.accept().expect("accept late conn");
+        let mut buf = [0u8; 1024];
+        let _ = stream.read(&mut buf);
+        let _ = late_accepted_tx.send(());
+        late_release_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("release late response");
+        let body = "{\"origin\":\"req_a\"}";
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        stream.write_all(resp.as_bytes()).expect("write late resp");
+    });
+
+    let req_a = Request {
+        method: Method::GET,
+        url: format!("http://{late_addr}/late"),
+        headers: Vec::new(),
+        body: RequestBody::None,
+    };
+    cx.update(|cx| {
+        store.update(cx, |store, cx| store.send_request(req_a, cx));
+    });
+    wait_for_real(cx, window, Duration::from_secs(5), {
+        let store = store.clone();
+        move |_, cx| store.read(cx).is_request_running()
+    });
+    late_accepted_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("late server accepted");
+
+    // Switch to req_b BEFORE req_a's server responds.
+    cx.update(|cx| {
+        store.update(cx, |store, cx| store.select_request(req_b_id, None, cx));
+    });
+    cx.wait_for(window, Duration::from_secs(5), {
+        let store = store.clone();
+        move |_, cx| {
+            let s = store.read(cx);
+            !s.is_collection_busy() && s.active_request_id() == Some(req_b_id)
+        }
+    })
+    .await;
+
+    // Release req_a's response and wait for completion.
+    late_release_tx.send(()).expect("release server");
+    wait_for_real(cx, window, Duration::from_secs(5), {
+        let store = store.clone();
+        move |_, cx| !store.read(cx).is_request_running()
+    });
+    late_server.join().expect("late server joined");
+
+    // req_b must NOT display req_a's response.
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(store.read(cx).active_response().is_none());
+        assert!(response_pane.read(cx).metadata().is_none());
+        assert!(response_pane.read(cx).body_text(cx).is_empty());
+    })
+    .expect("verify req_b unaffected by late req_a response");
+
+    // Switching back to req_a loads its persisted response from SQLite.
+    cx.update(|cx| {
+        store.update(cx, |store, cx| store.select_request(req_a_id, None, cx));
+    });
+    cx.wait_for(window, Duration::from_secs(5), {
+        let store = store.clone();
+        move |_, cx| {
+            let s = store.read(cx);
+            !s.is_collection_busy()
+                && s.active_request_id() == Some(req_a_id)
+                && s.active_response().is_some()
+        }
+    })
+    .await;
+
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        let pane = response_pane.read(cx);
+        assert!(pane.metadata().is_some_and(|m| m.contains("200 OK")));
+        assert!(pane.body_text(cx).contains("\"origin\": \"req_a\""));
+    })
+    .expect("verify req_a restored its persisted response");
+}
+
+#[gpui_kit::test]
+async fn workspace_flushes_dirty_edits_before_collection_switch_and_window_close(
+    cx: &mut TestAppContext,
+) {
+    let alpha = CollectionSummary::new("Alpha");
+    let beta = CollectionSummary::new("Beta");
+    let initial_req = CollectionRequest::new(
+        alpha.id,
+        "Health",
+        0,
+        Request {
+            method: Method::GET,
+            url: "https://initial.test/health".to_owned(),
+            headers: Vec::new(),
+            body: RequestBody::None,
+        },
+    );
+    let req_id = initial_req.node.id;
+    let alpha_clone = alpha.clone();
+    let beta_clone = beta.clone();
+
+    let (_dir, db_path, window, workspace) = open_test_workspace_with_seed(cx, |store| {
+        store
+            .save_collection(
+                &alpha,
+                std::slice::from_ref(&initial_req.node),
+                std::slice::from_ref(&initial_req),
+                &[],
+            )
+            .expect("seed alpha");
+        store
+            .save_collection(&beta, &[], &[], &[])
+            .expect("seed beta");
+        store
+            .mark_collection_opened(alpha.id)
+            .expect("mark alpha opened");
+    });
+
+    let store = workspace.read_with(cx, |view, _| view.store().clone());
+    let request_pane = workspace.read_with(cx, |view, _| view.request_pane().clone());
+
+    cx.wait_for(window, Duration::from_secs(5), {
+        let store = store.clone();
+        move |_, cx| {
+            let s = store.read(cx);
+            s.active_collection_name() == Some("Alpha")
+                && s.active_request_id() == Some(req_id)
+                && !s.is_collection_busy()
+        }
+    })
+    .await;
+
+    // Edit request in editor WITHOUT triggering autosave, then flush+switch to Beta.
+    let edited_before_switch = Request {
+        method: Method::PUT,
+        url: "https://updated.test/v2/health".to_owned(),
+        headers: vec![HeaderRow {
+            enabled: true,
+            name: "X-Flush".to_owned(),
+            value: "switch".to_owned(),
+        }],
+        body: RequestBody::None,
+    };
+
+    cx.update_window(window, |_, window, cx| {
+        request_pane.update(cx, |pane, cx| {
+            pane.apply_request(&edited_before_switch, window, cx);
+        });
+        let captured = request_pane.read(cx).collect_request(cx);
+        store.update(cx, |store, cx| {
+            store.flush_and_transition(
+                Some(captured),
+                PendingTransition::LoadCollection(beta_clone),
+                cx,
+            );
+        });
+    })
+    .expect("flush dirty edits and switch to Beta");
+
+    cx.wait_for(window, Duration::from_secs(5), {
+        let store = store.clone();
+        move |_, cx| {
+            let s = store.read(cx);
+            s.active_collection_name() == Some("Beta") && !s.is_collection_busy()
+        }
+    })
+    .await;
+
+    // Verify Alpha's dirty edits hit SQLite before switching.
+    let saved_after_switch = CollectionStore::open(&db_path)
+        .expect("open db")
+        .load_request(req_id)
+        .expect("load flushed request");
+    assert_eq!(*saved_after_switch.request, edited_before_switch);
+
+    // Switch back to Alpha and verify flush-on-close persists a second unsaved edit.
+    cx.update(|cx| {
+        store.update(cx, |store, cx| store.load_collection(alpha_clone, cx));
+    });
+    cx.wait_for(window, Duration::from_secs(5), {
+        let store = store.clone();
+        move |_, cx| {
+            let s = store.read(cx);
+            s.active_collection_name() == Some("Alpha") && !s.is_collection_busy()
+        }
+    })
+    .await;
+
+    let ready_to_close = Rc::new(RefCell::new(false));
+    cx.update(|cx| {
+        let ready_to_close = Rc::clone(&ready_to_close);
+        cx.subscribe(&store, move |_, event: &WorkspaceEvent, _| {
+            if matches!(event, WorkspaceEvent::ReadyToClose) {
+                *ready_to_close.borrow_mut() = true;
+            }
+        })
+        .detach();
+    });
+
+    let edited_before_close = Request {
+        method: Method::PATCH,
+        url: "https://updated.test/v3/close-flush".to_owned(),
+        headers: vec![HeaderRow::default()],
+        body: RequestBody::Text("persisted on close".to_owned()),
+    };
+
+    let immediate_close = cx
+        .update_window(window, |_, window, cx| {
+            request_pane.update(cx, |pane, cx| {
+                pane.apply_request(&edited_before_close, window, cx);
+            });
+            workspace.update(cx, |view, cx| view.request_close_for_test(window, cx))
+        })
+        .expect("trigger close guard");
+    assert!(
+        !immediate_close,
+        "close should defer until dirty edits finish flushing"
+    );
+
+    // Wait until flush completes and emits ReadyToClose (window removes itself).
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !*ready_to_close.borrow() && std::time::Instant::now() < deadline {
+        cx.run_until_parked();
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        *ready_to_close.borrow(),
+        "expected ReadyToClose after flushing dirty edits"
+    );
+
+    let saved_after_close = CollectionStore::open(&db_path)
+        .expect("reopen db after close")
+        .load_request(req_id)
+        .expect("load request after close");
+    assert_eq!(*saved_after_close.request, edited_before_close);
+}
+
+#[gpui_kit::test]
+async fn header_layout_toggle_collection_focus_and_html_xml_head_response_rendering(
+    cx: &mut TestAppContext,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind multi-response server");
+    let addr = listener.local_addr().expect("server addr");
+    let server = thread::spawn(move || {
+        // 1. Single-line HTML
+        {
+            let (mut stream, _) = listener.accept().expect("accept html");
+            let mut buf = [0u8; 2048];
+            let _ = stream.read(&mut buf);
+            let body = "<html><body><div><p>Hello</p></div></body></html>";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nX-Kind: html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(resp.as_bytes()).expect("write html");
+        }
+        // 2. Multi-line XML
+        {
+            let (mut stream, _) = listener.accept().expect("accept xml");
+            let mut buf = [0u8; 2048];
+            let _ = stream.read(&mut buf);
+            let body = "<feed>\n  <entry>\n    <title>Pakpos</title>\n  </entry>\n</feed>";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nX-Kind: xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(resp.as_bytes()).expect("write xml");
+        }
+        // 3. HEAD response (no body)
+        {
+            let (mut stream, _) = listener.accept().expect("accept head");
+            let mut buf = [0u8; 2048];
+            let _ = stream.read(&mut buf);
+            let resp = "HTTP/1.1 204 No Content\r\nX-Kind: head\r\nConnection: close\r\n\r\n";
+            stream.write_all(resp.as_bytes()).expect("write head");
+        }
+    });
+
+    let (_dir, _db_path, window, workspace) = open_test_workspace(cx);
+    let store = workspace.read_with(cx, |view, _| view.store().clone());
+    let header = workspace.read_with(cx, |view, _| view.header().clone());
+    let response_pane = workspace.read_with(cx, |view, _| view.response_pane().clone());
+
+    cx.wait_for(window, Duration::from_secs(5), {
+        let store = store.clone();
+        move |_, cx| {
+            let s = store.read(cx);
+            s.active_collection_name() == Some("Personal") && !s.is_collection_busy()
+        }
+    })
+    .await;
+
+    // Layout toggle button switches stacked <-> side-by-side; Ctrl+O focuses collection picker.
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(!workspace.read(cx).is_side_by_side());
+        window.click("layout-toggle", cx);
+    })
+    .expect("click layout toggle to side-by-side");
+    cx.run_until_parked();
+
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(workspace.read(cx).is_side_by_side());
+        window.click("layout-toggle", cx);
+    })
+    .expect("click layout toggle back to stacked");
+    cx.run_until_parked();
+
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(!workspace.read(cx).is_side_by_side());
+
+        workspace.focus_handle(cx).focus(window, cx);
+        window.render_frame(cx);
+        workspace
+            .focus_handle(cx)
+            .dispatch_action(&FocusCollections, window, cx);
+        window.render_frame(cx);
+        assert!(
+            header
+                .read(cx)
+                .collection_select()
+                .focus_handle(cx)
+                .is_focused(window),
+            "Ctrl+O (FocusCollections) should focus the header collection picker"
+        );
+    })
+    .expect("test layout toggle and Ctrl+O focus");
+
+    // 1. Single-line HTML response formats, folds, and copies body to clipboard.
+    cx.update(|cx| {
+        store.update(cx, |store, cx| {
+            store.send_request(
+                Request {
+                    method: Method::GET,
+                    url: format!("http://{addr}/page"),
+                    headers: Vec::new(),
+                    body: RequestBody::None,
+                },
+                cx,
+            );
+        });
+    });
+    wait_for_real(cx, window, Duration::from_secs(5), {
+        let store = store.clone();
+        move |_, cx| {
+            let s = store.read(cx);
+            !s.is_request_running() && s.active_response().is_some()
+        }
+    });
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .expect("render html response");
+    cx.run_until_parked();
+
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        let body = response_pane.read(cx).body_text(cx);
+        assert!(
+            body.contains('\n') && body.contains("<p>Hello</p>"),
+            "single-line HTML should be indented: {body:?}"
+        );
+        assert!(
+            !response_pane
+                .read(cx)
+                .body_editor()
+                .read(cx)
+                .fold_candidates()
+                .is_empty(),
+            "indented HTML response should have tag fold candidates"
+        );
+        window.click("copy-response-button", cx);
+        let clip = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .expect("clipboard populated");
+        assert_eq!(clip, body);
+    })
+    .expect("verify HTML response and copy");
+
+    // 2. XML response folds XML tags and copies headers on Headers tab.
+    cx.update(|cx| {
+        store.update(cx, |store, cx| {
+            store.send_request(
+                Request {
+                    method: Method::GET,
+                    url: format!("http://{addr}/feed.xml"),
+                    headers: Vec::new(),
+                    body: RequestBody::None,
+                },
+                cx,
+            );
+        });
+    });
+    wait_for_real(cx, window, Duration::from_secs(5), {
+        let store = store.clone();
+        move |_, cx| {
+            let s = store.read(cx);
+            !s.is_request_running()
+                && s.active_response()
+                    .is_some_and(|r| r.content_type() == Some("application/xml"))
+        }
+    });
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .expect("render xml response");
+    cx.run_until_parked();
+
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            response_pane
+                .read(cx)
+                .body_editor()
+                .read(cx)
+                .fold_candidates(),
+            &[FoldRange::new(0, 4), FoldRange::new(1, 3)]
+        );
+        response_pane.update(cx, |pane, cx| pane.show_headers_tab(cx));
+        window.render_frame(cx);
+        window.click("copy-response-button", cx);
+        let clip = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .expect("headers copied to clipboard");
+        assert!(
+            clip.to_ascii_lowercase().contains("x-kind: xml"),
+            "expected copied headers, got {clip:?}"
+        );
+        response_pane.update(cx, |pane, cx| pane.show_response_tab(cx));
+    })
+    .expect("verify XML folding and headers copy");
+
+    // 3. HEAD response with no body disables Find and Copy buttons on Response tab.
+    cx.update(|cx| {
+        store.update(cx, |store, cx| {
+            store.send_request(
+                Request {
+                    method: Method::HEAD,
+                    url: format!("http://{addr}/head"),
+                    headers: Vec::new(),
+                    body: RequestBody::None,
+                },
+                cx,
+            );
+        });
+    });
+    wait_for_real(cx, window, Duration::from_secs(5), {
+        let store = store.clone();
+        move |_, cx| {
+            let s = store.read(cx);
+            !s.is_request_running() && s.active_response().is_some_and(|r| r.status == 204)
+        }
+    });
+    server.join().expect("multi-response server joined");
+
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            response_pane
+                .read(cx)
+                .metadata()
+                .is_some_and(|m| m.contains("204 No Content"))
+        );
+        assert_eq!(
+            response_pane.read(cx).body_text(cx),
+            "This response has no body."
+        );
+    })
+    .expect("verify HEAD empty response state");
+
+    // Adding a fresh request clears the response pane and disables Find/Copy buttons.
+    cx.update(|cx| {
+        store.update(cx, |store, cx| store.add_request(None, cx));
+    });
+    cx.wait_for(window, Duration::from_secs(5), {
+        let store = store.clone();
+        move |_, cx| {
+            let s = store.read(cx);
+            !s.is_collection_busy() && s.active_response().is_none()
+        }
+    })
+    .await;
+
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(response_pane.read(cx).body_text(cx).is_empty());
+        assert_eq!(window.find("find-response-button").disabled(), Some(true));
+        assert_eq!(window.find("copy-response-button").disabled(), Some(true));
+    })
+    .expect("verify empty response pane disables find and copy");
+}
+
+#[gpui_kit::test]
+async fn request_pane_interactive_rows_and_in_session_body_mode_preservation(
+    cx: &mut TestAppContext,
+) {
+    let (_dir, db_path, window, workspace) = open_test_workspace(cx);
+    let store = workspace.read_with(cx, |view, _| view.store().clone());
+    let sidebar = workspace.read_with(cx, |view, _| view.sidebar().clone());
+    let request_pane = workspace.read_with(cx, |view, _| view.request_pane().clone());
+    let autosave_count = Rc::new(RefCell::new(0usize));
+
+    cx.wait_for(window, Duration::from_secs(5), {
+        let store = store.clone();
+        move |_, cx| {
+            let s = store.read(cx);
+            s.active_collection_name() == Some("Personal") && !s.is_collection_busy()
+        }
+    })
+    .await;
+
+    cx.update(|cx| {
+        store.update(cx, |store, cx| store.add_request(None, cx));
+    });
+    cx.wait_for(window, Duration::from_secs(5), {
+        let store = store.clone();
+        move |_, cx| {
+            let s = store.read(cx);
+            !s.is_collection_busy() && !s.is_dirty() && s.active_request_id().is_some()
+        }
+    })
+    .await;
+    let request_id = store
+        .read_with(cx, |store, _| store.active_request_id())
+        .expect("active request");
+
+    cx.update(|cx| {
+        let autosave_count = Rc::clone(&autosave_count);
+        cx.subscribe(&request_pane, move |_, event: &RequestPaneEvent, _| {
+            if matches!(event, RequestPaneEvent::AutosaveRequested) {
+                *autosave_count.borrow_mut() += 1;
+            }
+        })
+        .detach();
+    });
+
+    // 0. Typing a URL and blurring the URL field persists it to SQLite automatically.
+    cx.update_window(window, |_, window, cx| {
+        let url_input = request_pane.read(cx).url_input().clone();
+        url_input.focus_handle(cx).focus(window, cx);
+        window.render_frame(cx);
+        window.input("https://blur-autosave.test/items", cx);
+        window.render_frame(cx);
+        // Blur URL input by moving focus to sidebar search.
+        sidebar
+            .read(cx)
+            .search_input()
+            .focus_handle(cx)
+            .focus(window, cx);
+        window.render_frame(cx);
+    })
+    .expect("type url and blur to trigger autosave");
+
+    cx.wait_for(window, Duration::from_secs(5), {
+        let store = store.clone();
+        move |_, cx| {
+            let s = store.read(cx);
+            !s.is_collection_busy() && !s.is_dirty()
+        }
+    })
+    .await;
+
+    let saved_url = CollectionStore::open(&db_path)
+        .expect("reopen sqlite")
+        .load_request(request_id)
+        .expect("load blur-saved request")
+        .request
+        .url
+        .clone();
+    assert_eq!(saved_url, "https://blur-autosave.test/items");
+
+    // 1. Add a header row via button click, toggle its checkbox, and remove it.
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(request_pane.read(cx).collect_request(cx).headers.len(), 1);
+        let first_id = request_pane
+            .read(cx)
+            .first_header_row_id()
+            .expect("initial header row") as usize;
+        window.click("add-header", cx);
+        window.render_frame(cx);
+        assert_eq!(request_pane.read(cx).collect_request(cx).headers.len(), 2);
+
+        // Toggle the initial header row's enabled checkbox.
+        window.click(("header-enabled", first_id), cx);
+        window.render_frame(cx);
+        assert!(!request_pane.read(cx).collect_request(cx).headers[0].enabled);
+
+        // Remove the first header row.
+        window.click(("header-remove", first_id), cx);
+        window.render_frame(cx);
+        assert_eq!(request_pane.read(cx).collect_request(cx).headers.len(), 1);
+    })
+    .expect("interact with header rows");
+    cx.run_until_parked();
+    assert!(
+        *autosave_count.borrow() >= 3,
+        "discrete add/toggle/remove clicks must emit autosave, got {}",
+        *autosave_count.borrow()
+    );
+
+    // 2. Switching body modes preserves edits during the session, and Format button
+    // is disabled when empty and formats when populated.
+    cx.update_window(window, |_, window, cx| {
+        request_pane.update(cx, |pane, cx| {
+            pane.show_body_tab(cx);
+            pane.set_body_mode_for_test(BodyMode::Json, window, cx);
+        });
+        window.render_frame(cx);
+        assert_eq!(window.find("format-body-button").disabled(), Some(true));
+
+        let json_editor = request_pane.read(cx).json_editor().clone();
+        json_editor.update(cx, |editor, cx| {
+            editor.set_value("{\"x\":1}", window, cx);
+        });
+        window.render_frame(cx);
+        assert_ne!(window.find("format-body-button").disabled(), Some(true));
+        window.click("format-body-button", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            request_pane.read(cx).collect_request(cx).body,
+            RequestBody::Json("{\n  \"x\": 1\n}".to_owned())
+        );
+
+        // Switch to XML, enter XML, switch to Plain Text, enter text, switch back to JSON.
+        request_pane.update(cx, |pane, cx| {
+            pane.set_body_mode_for_test(BodyMode::Xml, window, cx);
+        });
+        let xml_editor = request_pane.read(cx).xml_editor().clone();
+        xml_editor.update(cx, |editor, cx| {
+            editor.set_value("<root/>", window, cx);
+        });
+        request_pane.update(cx, |pane, cx| {
+            pane.set_body_mode_for_test(BodyMode::Text, window, cx);
+        });
+        let text_editor = request_pane.read(cx).text_editor().clone();
+        text_editor.update(cx, |editor, cx| {
+            editor.set_value("notes", window, cx);
+        });
+
+        request_pane.update(cx, |pane, cx| {
+            pane.set_body_mode_for_test(BodyMode::Json, window, cx);
+        });
+        assert_eq!(
+            request_pane.read(cx).collect_request(cx).body,
+            RequestBody::Json("{\n  \"x\": 1\n}".to_owned()),
+            "JSON buffer should be preserved across in-session body mode switches"
+        );
+
+        request_pane.update(cx, |pane, cx| {
+            pane.set_body_mode_for_test(BodyMode::Xml, window, cx);
+        });
+        assert_eq!(
+            request_pane.read(cx).collect_request(cx).body,
+            RequestBody::Xml("<root/>".to_owned()),
+            "XML buffer should be preserved across in-session body mode switches"
+        );
+    })
+    .expect("verify body mode preservation and format button");
+}
+
+#[gpui_kit::test]
+async fn workspace_imports_and_exports_postman_collections_through_store(cx: &mut TestAppContext) {
+    let (dir, db_path, window, workspace) = open_test_workspace(cx);
+    let store = workspace.read_with(cx, |view, _| view.store().clone());
+    let request_pane = workspace.read_with(cx, |view, _| view.request_pane().clone());
+
+    cx.wait_for(window, Duration::from_secs(5), {
+        let store = store.clone();
+        move |_, cx| {
+            let s = store.read(cx);
+            s.active_collection_name() == Some("Personal") && !s.is_collection_busy()
+        }
+    })
+    .await;
+
+    let error_toasts: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+    cx.update(|cx| {
+        let error_toasts = Rc::clone(&error_toasts);
+        cx.subscribe(&store, move |_, event: &WorkspaceEvent, _| {
+            if let WorkspaceEvent::Toast {
+                message,
+                is_error: true,
+            } = event
+            {
+                error_toasts.borrow_mut().push(message.to_string());
+            }
+        })
+        .detach();
+    });
+
+    // Add a request with headers and JSON body, then export via PendingTransition::ExportPostman.
+    cx.update(|cx| {
+        store.update(cx, |store, cx| store.add_request(None, cx));
+    });
+    cx.wait_for(window, Duration::from_secs(5), {
+        let store = store.clone();
+        move |_, cx| {
+            let s = store.read(cx);
+            !s.is_collection_busy() && !s.is_dirty() && s.active_request_id().is_some()
+        }
+    })
+    .await;
+
+    let req = Request {
+        method: Method::POST,
+        url: "https://api.example.test/widgets?limit=10".to_owned(),
+        headers: vec![
+            HeaderRow {
+                enabled: true,
+                name: "X-Api-Key".to_owned(),
+                value: "token-1".to_owned(),
+            },
+            HeaderRow {
+                enabled: false,
+                name: "X-Disabled".to_owned(),
+                value: "ignored".to_owned(),
+            },
+        ],
+        body: RequestBody::Json("{\"widget\":true}".to_owned()),
+    };
+    let export_path = dir.path().join("Personal.postman_collection.json");
+
+    cx.update_window(window, |_, window, cx| {
+        request_pane.update(cx, |pane, cx| pane.apply_request(&req, window, cx));
+        let captured = request_pane.read(cx).collect_request(cx);
+        store.update(cx, |store, cx| {
+            store.flush_and_transition(
+                Some(captured),
+                PendingTransition::ExportPostman(export_path.clone()),
+                cx,
+            );
+        });
+    })
+    .expect("export postman collection");
+
+    cx.wait_for(window, Duration::from_secs(5), {
+        let store = store.clone();
+        let export_path = export_path.clone();
+        move |_, cx| !store.read(cx).is_collection_busy() && export_path.exists()
+    })
+    .await;
+
+    let mode = fs::metadata(&export_path)
+        .expect("export metadata")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o600, "Postman export should use 0600 permissions");
+
+    let original_collection_id = store
+        .read_with(cx, |store, _| store.active_collection_id())
+        .expect("original collection id");
+
+    // Re-import the exported Postman file as a brand-new native collection.
+    cx.update(|cx| {
+        store.update(cx, |store, cx| {
+            store.flush_and_transition(
+                None,
+                PendingTransition::ImportPostman(export_path.clone()),
+                cx,
+            );
+        });
+    });
+
+    cx.wait_for(window, Duration::from_secs(5), {
+        let store = store.clone();
+        move |_, cx| {
+            let s = store.read(cx);
+            !s.is_collection_busy()
+                && s.active_collection_id().is_some()
+                && s.active_collection_id() != Some(original_collection_id)
+        }
+    })
+    .await;
+
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(request_pane.read(cx).collect_request(cx), req);
+    })
+    .expect("verify imported collection loaded into editor");
+
+    let imported_id = store
+        .read_with(cx, |store, _| store.active_collection_id())
+        .expect("imported collection id");
+
+    // Malformed Postman import must report an error toast and leave active collection unchanged.
+    let bad_path = dir.path().join("broken.postman_collection.json");
+    fs::write(&bad_path, "{ not valid json").expect("write broken postman file");
+    cx.update(|cx| {
+        store.update(cx, |store, cx| {
+            store.flush_and_transition(None, PendingTransition::ImportPostman(bad_path), cx);
+        });
+    });
+    cx.wait_for(window, Duration::from_secs(5), {
+        let store = store.clone();
+        let error_toasts = Rc::clone(&error_toasts);
+        move |_, cx| !store.read(cx).is_collection_busy() && !error_toasts.borrow().is_empty()
+    })
+    .await;
+
+    assert_eq!(
+        store.read_with(cx, |store, _| store.active_collection_id()),
+        Some(imported_id)
+    );
+    let disk = CollectionStore::open(&db_path).expect("reopen sqlite");
+    assert_eq!(disk.list_collections().expect("list collections").len(), 2);
+}
+
+#[gpui_kit::test]
+async fn workspace_reports_validation_errors_and_handles_lazy_sidebar_actions(
+    cx: &mut TestAppContext,
+) {
+    let collection = CollectionSummary::new("Lazy");
+    let first = CollectionRequest::new(
+        collection.id,
+        "First",
+        0,
+        Request {
+            method: Method::GET,
+            url: "https://example.test/first".to_owned(),
+            headers: Vec::new(),
+            body: RequestBody::None,
+        },
+    );
+    let second_request = Request {
+        method: Method::POST,
+        url: "https://example.test/second".to_owned(),
+        headers: vec![HeaderRow {
+            enabled: true,
+            name: "X-Lazy".to_owned(),
+            value: "yes".to_owned(),
+        }],
+        body: RequestBody::Json("{\"lazy\":true}".to_owned()),
+    };
+    let second = CollectionRequest::new(collection.id, "Second", 1, second_request.clone());
+    let (first_id, second_id) = (first.node.id, second.node.id);
+
+    let (_dir, _db_path, window, workspace) = open_test_workspace_with_seed(cx, |store| {
+        store
+            .save_collection(
+                &collection,
+                &[first.node.clone(), second.node.clone()],
+                &[first, second],
+                &[],
+            )
+            .expect("seed lazy collection");
+        store
+            .mark_collection_opened(collection.id)
+            .expect("mark lazy opened");
+    });
+
+    let store = workspace.read_with(cx, |view, _| view.store().clone());
+    let request_pane = workspace.read_with(cx, |view, _| view.request_pane().clone());
+
+    cx.wait_for(window, Duration::from_secs(5), {
+        let store = store.clone();
+        move |_, cx| {
+            let s = store.read(cx);
+            !s.is_collection_busy() && s.active_request_id() == Some(first_id)
+        }
+    })
+    .await;
+
+    // Confirm second request is still lazy/unloaded in CollectionSession.
+    assert!(
+        store.read_with(cx, |store, _| {
+            store
+                .session()
+                .and_then(|session| session.shared_request(second_id))
+                .is_none()
+        }),
+        "second request should start unloaded"
+    );
+
+    let error_toasts: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+    let clipboard_events: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+    cx.update(|cx| {
+        let error_toasts = Rc::clone(&error_toasts);
+        let clipboard_events = Rc::clone(&clipboard_events);
+        cx.subscribe(&store, move |_, event: &WorkspaceEvent, _| match event {
+            WorkspaceEvent::Toast {
+                message,
+                is_error: true,
+            } => error_toasts.borrow_mut().push(message.to_string()),
+            WorkspaceEvent::CopyToClipboard { text, .. } => {
+                clipboard_events.borrow_mut().push(text.clone());
+            }
+            _ => {}
+        })
+        .detach();
+    });
+
+    // 1. Invalid URL and malformed JSON emit validation error toasts without clearing edits.
+    let bad_request = Request {
+        method: Method::POST,
+        url: "ftp://unsupported.example.test/file".to_owned(),
+        headers: Vec::new(),
+        body: RequestBody::Json("{\"broken\":".to_owned()),
+    };
+    cx.update_window(window, |_, window, cx| {
+        request_pane.update(cx, |pane, cx| pane.apply_request(&bad_request, window, cx));
+        store.update(cx, |store, cx| store.send_request(bad_request.clone(), cx));
+    })
+    .expect("send invalid request");
+
+    wait_for_real(cx, window, Duration::from_secs(5), {
+        let store = store.clone();
+        let error_toasts = Rc::clone(&error_toasts);
+        move |_, cx| !store.read(cx).is_request_running() && !error_toasts.borrow().is_empty()
+    });
+
+    cx.update_window(window, |_, _, cx| {
+        assert_eq!(
+            request_pane.read(cx).collect_request(cx).url,
+            "ftp://unsupported.example.test/file",
+            "validation failure must preserve editor edits"
+        );
+    })
+    .expect("verify editor preserved after validation error");
+
+    // 2. Copy as cURL on an unloaded sidebar request loads it lazily and emits cURL command.
+    cx.update(|cx| {
+        store.update(cx, |store, cx| {
+            store.copy_request_as_curl(second_id, None, cx);
+        });
+    });
+    cx.wait_for(window, Duration::from_secs(5), {
+        let store = store.clone();
+        let clipboard_events = Rc::clone(&clipboard_events);
+        move |_, cx| !store.read(cx).is_collection_busy() && !clipboard_events.borrow().is_empty()
+    })
+    .await;
+    assert!(
+        clipboard_events
+            .borrow()
+            .iter()
+            .any(|cmd| cmd.contains("https://example.test/second") && cmd.contains("X-Lazy: yes")),
+        "expected cURL for lazy second request, got {:?}",
+        clipboard_events.borrow()
+    );
+
+    // 3. Duplicate on an unloaded sidebar request loads it lazily, duplicates, and activates it.
+    cx.update(|cx| {
+        store.update(cx, |store, cx| {
+            store.duplicate_request(second_id, None, cx);
+        });
+    });
+    cx.wait_for(window, Duration::from_secs(5), {
+        let store = store.clone();
+        move |_, cx| {
+            let s = store.read(cx);
+            !s.is_collection_busy()
+                && !s.is_dirty()
+                && s.session()
+                    .is_some_and(|session| session.request_items().count() == 3)
+        }
+    })
+    .await;
+
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(request_pane.read(cx).collect_request(cx), second_request);
+    })
+    .expect("verify duplicated lazy request matches original");
+}

@@ -1,0 +1,1260 @@
+//! GPUI application model owning collections, active request/response state,
+//! and serialized async storage and HTTP workflows.
+//!
+//! [`WorkspaceStore`] is an App-owned GPUI entity (`Entity<WorkspaceStore>`).
+//! Views observe it via `cx.observe` and subscribe to typed [`WorkspaceEvent`]
+//! notifications via `cx.subscribe`. All SQLite, filesystem, and HTTP work runs
+//! off the UI thread on GPUI's background executor; SQLite connections are
+//! opened per task and never cross thread boundaries.
+
+use std::{
+    fs::{self, OpenOptions},
+    io::Write,
+    os::unix::fs::OpenOptionsExt,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+use gpui_kit::{Context, EventEmitter, SharedString, Task};
+use pakpos::{
+    collections::{CollectionNode, CollectionRequest, CollectionSummary},
+    curl::{from_command, to_command},
+    models::Request,
+    net::{ResponseData, execute},
+    postman,
+    session::CollectionSession,
+    storage::{CollectionStore, StorageError},
+};
+use tokio::sync::oneshot;
+use uuid::Uuid;
+
+/// Selects which SQLite database [`WorkspaceStore`] opens in background tasks.
+#[derive(Debug, Clone, Default)]
+pub enum StoreTarget {
+    #[default]
+    Default,
+    #[cfg_attr(not(test), allow(dead_code))]
+    Path(PathBuf),
+}
+
+impl StoreTarget {
+    fn open(&self) -> Result<CollectionStore, StorageError> {
+        match self {
+            Self::Default => CollectionStore::open_default(),
+            Self::Path(path) => CollectionStore::open(path),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatusMessage {
+    pub text: SharedString,
+    pub is_error: bool,
+}
+
+/// Typed events emitted by [`WorkspaceStore`] for subscribed views.
+#[derive(Debug, Clone)]
+pub enum WorkspaceEvent {
+    CollectionOpened,
+    RequestActivated(Option<Arc<Request>>),
+    ResponseUpdated,
+    Toast {
+        message: SharedString,
+        is_error: bool,
+    },
+    CopyToClipboard {
+        text: String,
+        toast: SharedString,
+    },
+    OpenCreateCollectionDialog,
+    ReadyToClose,
+}
+
+/// A transition deferred until pending dirty collection edits finish saving.
+#[derive(Debug, Clone)]
+pub enum PendingTransition {
+    CreateCollection,
+    LoadCollection(CollectionSummary),
+    LoadRequest(Uuid),
+    SendRequest(Request),
+    ImportPostman(PathBuf),
+    ExportPostman(PathBuf),
+    CloseWindow,
+}
+
+struct InFlightRequest {
+    request_id: Uuid,
+    cancel_tx: Option<oneshot::Sender<()>>,
+    _task: Task<()>,
+}
+
+struct CollectionListData {
+    collections: Vec<CollectionSummary>,
+    most_recently_opened: Option<CollectionSummary>,
+}
+
+struct LoadedRequestData {
+    request: CollectionRequest,
+    response: Option<ResponseData>,
+}
+
+struct PostmanImportData {
+    collection: CollectionSummary,
+    nodes: Vec<CollectionNode>,
+    first_request: Option<CollectionRequest>,
+}
+
+/// Central GPUI state model for a Pakpos window.
+pub struct WorkspaceStore {
+    target: StoreTarget,
+    collections: Vec<CollectionSummary>,
+    session: Option<CollectionSession>,
+    active_response: Option<(Uuid, ResponseData)>,
+    status: Option<StatusMessage>,
+    in_flight: Option<InFlightRequest>,
+    collection_op: Option<Task<()>>,
+    autosave_pending: bool,
+    refresh_collections_pending: bool,
+    pending_transition: Option<PendingTransition>,
+}
+
+impl EventEmitter<WorkspaceEvent> for WorkspaceStore {}
+
+impl WorkspaceStore {
+    pub fn new(target: StoreTarget) -> Self {
+        Self {
+            target,
+            collections: Vec::new(),
+            session: None,
+            active_response: None,
+            status: None,
+            in_flight: None,
+            collection_op: None,
+            autosave_pending: false,
+            refresh_collections_pending: false,
+            pending_transition: None,
+        }
+    }
+
+    pub fn collections(&self) -> &[CollectionSummary] {
+        &self.collections
+    }
+
+    pub fn session(&self) -> Option<&CollectionSession> {
+        self.session.as_ref()
+    }
+
+    pub fn active_collection_id(&self) -> Option<Uuid> {
+        self.session.as_ref().map(|session| session.summary().id)
+    }
+
+    pub fn active_collection_name(&self) -> Option<&str> {
+        self.session
+            .as_ref()
+            .map(|session| session.summary().name.as_str())
+    }
+
+    pub fn active_request_id(&self) -> Option<Uuid> {
+        self.session
+            .as_ref()
+            .and_then(CollectionSession::active_request)
+    }
+
+    pub fn active_response(&self) -> Option<&ResponseData> {
+        let active_id = self.active_request_id()?;
+        self.active_response
+            .as_ref()
+            .and_then(|(id, response)| (*id == active_id).then_some(response))
+    }
+
+    pub fn status(&self) -> Option<&StatusMessage> {
+        self.status.as_ref()
+    }
+
+    pub fn is_request_running(&self) -> bool {
+        self.in_flight.is_some()
+    }
+
+    pub fn is_request_running_for(&self, request_id: Uuid) -> bool {
+        self.in_flight
+            .as_ref()
+            .is_some_and(|in_flight| in_flight.request_id == request_id)
+    }
+
+    pub fn is_collection_busy(&self) -> bool {
+        self.collection_op.is_some()
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(CollectionSession::is_dirty)
+    }
+
+    pub fn request_name(&self, request_id: Uuid) -> Option<&str> {
+        self.session
+            .as_ref()
+            .and_then(|session| session.request_name(request_id))
+    }
+
+    fn set_status(&mut self, message: impl Into<SharedString>, is_error: bool) {
+        self.status = Some(StatusMessage {
+            text: message.into(),
+            is_error,
+        });
+    }
+
+    fn emit_toast(&self, message: impl Into<SharedString>, is_error: bool, cx: &mut Context<Self>) {
+        cx.emit(WorkspaceEvent::Toast {
+            message: message.into(),
+            is_error,
+        });
+    }
+
+    /// Loads collection metadata and opens the last-opened (or first) collection
+    /// if no collection is currently open.
+    pub fn refresh_collections(&mut self, cx: &mut Context<Self>) {
+        if self.collection_op.is_some() {
+            self.refresh_collections_pending = true;
+            return;
+        }
+        self.refresh_collections_pending = false;
+        let target = self.target.clone();
+        let bg = cx.background_executor().spawn(async move {
+            let store = target.open().map_err(|error| error.to_string())?;
+            Ok::<CollectionListData, String>(CollectionListData {
+                collections: store
+                    .list_collections()
+                    .map_err(|error| error.to_string())?,
+                most_recently_opened: store
+                    .most_recently_opened_collection()
+                    .map_err(|error| error.to_string())?,
+            })
+        });
+
+        self.collection_op = Some(cx.spawn(async move |this, cx| {
+            let result = bg.await;
+            let _ = this.update(cx, |this, cx| {
+                this.collection_op = None;
+                match result {
+                    Ok(list) => {
+                        let active_id = this.active_collection_id();
+                        let selected = active_id
+                            .and_then(|id| list.collections.iter().find(|c| c.id == id).cloned())
+                            .or(list.most_recently_opened)
+                            .or_else(|| list.collections.first().cloned());
+                        this.collections = list.collections;
+                        cx.notify();
+                        if this.session.is_none()
+                            && let Some(collection) = selected
+                        {
+                            this.load_collection(collection, cx);
+                            return;
+                        }
+                    }
+                    Err(error) => {
+                        this.set_status(error, true);
+                        cx.notify();
+                    }
+                }
+                this.drain_pending_collection_work(cx);
+            });
+        }));
+    }
+
+    /// Captures the active editor snapshot into the open [`CollectionSession`].
+    pub fn capture_active(&mut self, request: Request, cx: &mut Context<Self>) {
+        if let Some(session) = self.session.as_mut() {
+            session.capture_active(request);
+            cx.notify();
+        }
+    }
+
+    /// Captures the active editor snapshot and requests an immediate autosave.
+    pub fn capture_and_autosave(&mut self, request: Request, cx: &mut Context<Self>) {
+        self.capture_active(request, cx);
+        self.request_autosave(cx);
+    }
+
+    /// Requests an autosave of any pending changes in the open collection.
+    pub fn request_autosave(&mut self, cx: &mut Context<Self>) {
+        if self.collection_op.is_some() {
+            self.autosave_pending = true;
+            return;
+        }
+        self.start_autosave(cx);
+    }
+
+    /// Flushes dirty collection changes before running a transition (switching
+    /// collections, creating a collection, importing/exporting, or closing).
+    pub fn flush_and_transition(
+        &mut self,
+        active_editor_request: Option<Request>,
+        transition: PendingTransition,
+        cx: &mut Context<Self>,
+    ) {
+        let is_close = matches!(transition, PendingTransition::CloseWindow);
+        if let Some(request) = active_editor_request {
+            self.capture_active(request, cx);
+        }
+        if self.collection_op.is_some() {
+            if is_close {
+                self.pending_transition = Some(transition);
+            } else {
+                self.set_status("Please wait for the current collection operation.", false);
+                cx.notify();
+            }
+            return;
+        }
+        if !self.is_dirty() {
+            self.perform_transition(transition, cx);
+            return;
+        }
+        self.pending_transition = Some(transition);
+        self.start_autosave(cx);
+    }
+
+    fn perform_transition(&mut self, transition: PendingTransition, cx: &mut Context<Self>) {
+        match transition {
+            PendingTransition::CreateCollection => {
+                cx.emit(WorkspaceEvent::OpenCreateCollectionDialog);
+            }
+            PendingTransition::LoadCollection(collection) => {
+                self.load_collection(collection, cx);
+            }
+            PendingTransition::LoadRequest(request_id) => {
+                self.load_request_and_response(request_id, cx);
+            }
+            PendingTransition::SendRequest(request) => {
+                self.execute_active_request(request, cx);
+            }
+            PendingTransition::ImportPostman(source) => {
+                self.import_postman(source, cx);
+            }
+            PendingTransition::ExportPostman(destination) => {
+                self.export_postman(destination, cx);
+            }
+            PendingTransition::CloseWindow => {
+                self.cancel_request(cx);
+                cx.emit(WorkspaceEvent::ReadyToClose);
+            }
+        }
+    }
+
+    fn start_autosave(&mut self, cx: &mut Context<Self>) {
+        if self.collection_op.is_some() {
+            self.autosave_pending = true;
+            return;
+        }
+        self.autosave_pending = false;
+        let Some(pending) = self
+            .session
+            .as_ref()
+            .and_then(CollectionSession::pending_changes)
+        else {
+            if let Some(transition) = self.pending_transition.take() {
+                self.perform_transition(transition, cx);
+            }
+            return;
+        };
+
+        let target = self.target.clone();
+        let changes = Arc::new(pending);
+        let worker_changes = Arc::clone(&changes);
+        self.set_status("Saving changes automatically…", false);
+        cx.notify();
+
+        let bg = cx.background_executor().spawn(async move {
+            let mut store = target.open().map_err(|error| error.to_string())?;
+            store
+                .save_collection(
+                    &worker_changes.summary,
+                    &worker_changes.changed_nodes,
+                    &worker_changes.changed_requests,
+                    &worker_changes.deleted_nodes,
+                )
+                .map_err(|error| error.to_string())
+        });
+
+        self.collection_op = Some(cx.spawn(async move |this, cx| {
+            let result = bg.await;
+            let _ = this.update(cx, |this, cx| {
+                this.collection_op = None;
+                let changes = Arc::unwrap_or_clone(changes);
+                match result {
+                    Ok(()) => {
+                        if let Some(session) = this.session.as_mut()
+                            && session.summary().id == changes.summary.id
+                        {
+                            session.apply_saved(&changes);
+                        }
+                        this.set_status("Changes saved automatically.", false);
+                        cx.notify();
+                        this.drain_pending_collection_work(cx);
+                    }
+                    Err(error) => {
+                        this.pending_transition = None;
+                        this.autosave_pending = false;
+                        let message = format!("Could not autosave collection changes: {error}");
+                        this.set_status(message.clone(), true);
+                        this.emit_toast(message, true, cx);
+                        cx.notify();
+                    }
+                }
+            });
+        }));
+    }
+
+    fn drain_pending_collection_work(&mut self, cx: &mut Context<Self>) {
+        if self.collection_op.is_some() {
+            return;
+        }
+        if self.autosave_pending || self.is_dirty() {
+            self.start_autosave(cx);
+            return;
+        }
+        if self.refresh_collections_pending {
+            self.refresh_collections(cx);
+            return;
+        }
+        if let Some(transition) = self.pending_transition.take() {
+            self.perform_transition(transition, cx);
+        }
+    }
+
+    pub fn create_collection(&mut self, name: String, cx: &mut Context<Self>) {
+        let trimmed = name.trim();
+        if trimmed.is_empty() || self.collection_op.is_some() {
+            return;
+        }
+        let collection = Arc::new(CollectionSummary::new(trimmed.to_owned()));
+        let worker_collection = Arc::clone(&collection);
+        let target = self.target.clone();
+        self.set_status("Creating collection…", false);
+        cx.notify();
+
+        let bg = cx.background_executor().spawn(async move {
+            let mut store = target.open().map_err(|error| error.to_string())?;
+            store
+                .save_collection(&worker_collection, &[], &[], &[])
+                .map_err(|error| error.to_string())?;
+            store
+                .mark_collection_opened(worker_collection.id)
+                .map_err(|error| error.to_string())
+        });
+
+        self.collection_op = Some(cx.spawn(async move |this, cx| {
+            let result = bg.await;
+            let _ = this.update(cx, |this, cx| {
+                this.collection_op = None;
+                let collection = Arc::unwrap_or_clone(collection);
+                match result {
+                    Ok(()) => {
+                        this.session = Some(CollectionSession::empty(collection));
+                        this.active_response = None;
+                        this.set_status("Created the collection.", false);
+                        cx.emit(WorkspaceEvent::CollectionOpened);
+                        cx.emit(WorkspaceEvent::RequestActivated(None));
+                        cx.emit(WorkspaceEvent::ResponseUpdated);
+                        cx.notify();
+                        this.refresh_collections(cx);
+                    }
+                    Err(error) => {
+                        this.set_status(error.clone(), true);
+                        this.emit_toast(error, true, cx);
+                        cx.notify();
+                        this.drain_pending_collection_work(cx);
+                    }
+                }
+            });
+        }));
+    }
+
+    pub fn load_collection(&mut self, collection: CollectionSummary, cx: &mut Context<Self>) {
+        if self.collection_op.is_some() {
+            return;
+        }
+        let collection_id = collection.id;
+        let target = self.target.clone();
+        self.set_status("Opening collection…", false);
+        cx.notify();
+
+        let bg = cx.background_executor().spawn(async move {
+            let mut store = target.open().map_err(|error| error.to_string())?;
+            let nodes = store
+                .list_requests(collection_id)
+                .map_err(|error| error.to_string())?;
+            store
+                .mark_collection_opened(collection_id)
+                .map_err(|error| error.to_string())?;
+            Ok::<Vec<CollectionNode>, String>(nodes)
+        });
+
+        self.collection_op = Some(cx.spawn(async move |this, cx| {
+            let result = bg.await;
+            let _ = this.update(cx, |this, cx| {
+                this.collection_op = None;
+                match result {
+                    Ok(nodes) => {
+                        let session = CollectionSession::from_requests(collection, nodes);
+                        let first_request = session.first_request();
+                        this.session = Some(session);
+                        this.active_response = None;
+                        cx.emit(WorkspaceEvent::CollectionOpened);
+                        cx.emit(WorkspaceEvent::ResponseUpdated);
+                        if let Some(request_id) = first_request {
+                            cx.notify();
+                            this.load_request_and_response(request_id, cx);
+                        } else {
+                            this.set_status("Opened an empty collection.", false);
+                            cx.emit(WorkspaceEvent::RequestActivated(None));
+                            cx.notify();
+                            this.drain_pending_collection_work(cx);
+                        }
+                    }
+                    Err(error) => {
+                        this.set_status(error.clone(), true);
+                        this.emit_toast(error, true, cx);
+                        cx.notify();
+                        this.drain_pending_collection_work(cx);
+                    }
+                }
+            });
+        }));
+    }
+
+    pub fn select_request(
+        &mut self,
+        request_id: Uuid,
+        active_editor_request: Option<Request>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.collection_op.is_some() {
+            cx.notify();
+            return;
+        }
+        let already_active = self.active_request_id() == Some(request_id);
+        if !already_active && let Some(request) = active_editor_request {
+            self.capture_active(request, cx);
+        }
+        let Some(loaded) = self
+            .session
+            .as_mut()
+            .and_then(|session| session.select_request(request_id))
+        else {
+            return;
+        };
+        self.active_response = None;
+        cx.emit(WorkspaceEvent::ResponseUpdated);
+        cx.notify();
+
+        if loaded {
+            let request = self
+                .session
+                .as_ref()
+                .and_then(|session| session.shared_request(request_id));
+            cx.emit(WorkspaceEvent::RequestActivated(request));
+            self.load_response_only(request_id, cx);
+        } else {
+            self.load_request_and_response(request_id, cx);
+        }
+    }
+
+    fn load_request_and_response(&mut self, request_id: Uuid, cx: &mut Context<Self>) {
+        if self.collection_op.is_some() {
+            return;
+        }
+        let target = self.target.clone();
+        let skip_response = self.is_request_running_for(request_id);
+        self.set_status("Loading request…", false);
+        cx.notify();
+
+        let bg = cx.background_executor().spawn(async move {
+            let store = target.open().map_err(|error| error.to_string())?;
+            let request = store
+                .load_request(request_id)
+                .map_err(|error| error.to_string())?;
+            let response = if skip_response {
+                None
+            } else {
+                store
+                    .load_response(request_id)
+                    .map_err(|error| error.to_string())?
+            };
+            Ok::<LoadedRequestData, String>(LoadedRequestData { request, response })
+        });
+
+        self.collection_op = Some(cx.spawn(async move |this, cx| {
+            let result = bg.await;
+            let _ = this.update(cx, |this, cx| {
+                this.collection_op = None;
+                match result {
+                    Ok(loaded) => {
+                        let still_active = this.active_request_id() == Some(request_id);
+                        if still_active {
+                            if let Some(session) = this.session.as_mut() {
+                                session.apply_loaded_request(loaded.request);
+                            }
+                            let shared = this
+                                .session
+                                .as_ref()
+                                .and_then(|session| session.shared_request(request_id));
+                            cx.emit(WorkspaceEvent::RequestActivated(shared));
+                            if !this.is_request_running_for(request_id) {
+                                this.active_response =
+                                    loaded.response.map(|response| (request_id, response));
+                                cx.emit(WorkspaceEvent::ResponseUpdated);
+                            }
+                            this.set_status("Loaded the saved request.", false);
+                        }
+                        cx.notify();
+                    }
+                    Err(error) => {
+                        this.set_status(error.clone(), true);
+                        this.emit_toast(error, true, cx);
+                        cx.emit(WorkspaceEvent::RequestActivated(None));
+                        cx.notify();
+                    }
+                }
+                this.drain_pending_collection_work(cx);
+            });
+        }));
+    }
+
+    fn load_response_only(&mut self, request_id: Uuid, cx: &mut Context<Self>) {
+        if self.is_request_running_for(request_id) || self.collection_op.is_some() {
+            return;
+        }
+        let target = self.target.clone();
+        let bg = cx.background_executor().spawn(async move {
+            let store = target.open().map_err(|error| error.to_string())?;
+            store
+                .load_response(request_id)
+                .map_err(|error| error.to_string())
+        });
+
+        self.collection_op = Some(cx.spawn(async move |this, cx| {
+            let result = bg.await;
+            let _ = this.update(cx, |this, cx| {
+                this.collection_op = None;
+                let still_active = this.active_request_id() == Some(request_id)
+                    && !this.is_request_running_for(request_id);
+                if still_active {
+                    match result {
+                        Ok(response) => {
+                            this.active_response = response.map(|resp| (request_id, resp));
+                            cx.emit(WorkspaceEvent::ResponseUpdated);
+                        }
+                        Err(error) => {
+                            this.active_response = None;
+                            this.set_status(error.clone(), true);
+                            this.emit_toast(error, true, cx);
+                            cx.emit(WorkspaceEvent::ResponseUpdated);
+                        }
+                    }
+                    cx.notify();
+                }
+                this.drain_pending_collection_work(cx);
+            });
+        }));
+    }
+
+    pub fn add_request(&mut self, active_editor_request: Option<Request>, cx: &mut Context<Self>) {
+        if let Some(request) = active_editor_request {
+            self.capture_active(request, cx);
+        }
+        let Some(session) = self.session.as_mut() else {
+            self.set_status("Create or select a collection first.", true);
+            self.emit_toast("Create or select a collection first.", true, cx);
+            cx.notify();
+            return;
+        };
+        let request_id = session.add_request();
+        let request = session.shared_request(request_id);
+        self.active_response = None;
+        self.set_status("Created HTTP Request.", false);
+        cx.emit(WorkspaceEvent::RequestActivated(request));
+        cx.emit(WorkspaceEvent::ResponseUpdated);
+        cx.notify();
+        self.request_autosave(cx);
+    }
+
+    pub fn duplicate_request(
+        &mut self,
+        source_id: Uuid,
+        active_editor_request: Option<Request>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(request) = active_editor_request {
+            self.capture_active(request, cx);
+        }
+        let Some((source_node, source_request)) = self
+            .session
+            .as_ref()
+            .and_then(|session| session.request_source(source_id))
+        else {
+            return;
+        };
+        if let Some(request) = source_request {
+            self.append_duplicate(source_node, request, cx);
+            return;
+        }
+        if self.collection_op.is_some() {
+            self.emit_toast(
+                "Please wait for the current collection operation.",
+                true,
+                cx,
+            );
+            return;
+        }
+        let target = self.target.clone();
+        self.set_status("Loading request…", false);
+        cx.notify();
+
+        let bg = cx.background_executor().spawn(async move {
+            let store = target.open().map_err(|error| error.to_string())?;
+            store
+                .load_request(source_id)
+                .map_err(|error| error.to_string())
+        });
+
+        self.collection_op = Some(cx.spawn(async move |this, cx| {
+            let result = bg.await;
+            let _ = this.update(cx, |this, cx| {
+                this.collection_op = None;
+                match result {
+                    Ok(source) => this.append_duplicate(source.node, source.request, cx),
+                    Err(error) => {
+                        this.set_status(error.clone(), true);
+                        this.emit_toast(error, true, cx);
+                        cx.notify();
+                        this.drain_pending_collection_work(cx);
+                    }
+                }
+            });
+        }));
+    }
+
+    fn append_duplicate(
+        &mut self,
+        source_node: CollectionNode,
+        request: Arc<Request>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        let request_id = session.duplicate_request(source_node, request);
+        let shared = session.shared_request(request_id);
+        self.active_response = None;
+        self.set_status("Duplicated the request.", false);
+        cx.emit(WorkspaceEvent::RequestActivated(shared));
+        cx.emit(WorkspaceEvent::ResponseUpdated);
+        cx.notify();
+        self.request_autosave(cx);
+    }
+
+    pub fn rename_request(&mut self, request_id: Uuid, name: String, cx: &mut Context<Self>) {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let changed = self
+            .session
+            .as_mut()
+            .is_some_and(|session| session.rename_request(request_id, trimmed.to_owned()));
+        if changed {
+            cx.notify();
+            self.request_autosave(cx);
+        }
+    }
+
+    pub fn remove_request(
+        &mut self,
+        request_id: Uuid,
+        active_editor_request: Option<Request>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(request) = active_editor_request {
+            self.capture_active(request, cx);
+        }
+        let Some(removal) = self
+            .session
+            .as_mut()
+            .map(|session| session.remove_request(request_id))
+        else {
+            return;
+        };
+        self.set_status("Deleted the request. Saving automatically…", false);
+        if removal.removed_active {
+            self.active_response = None;
+            let next_active = self.active_request_id();
+            cx.emit(WorkspaceEvent::ResponseUpdated);
+            if let Some(next_id) = next_active {
+                let loaded = self
+                    .session
+                    .as_ref()
+                    .and_then(|session| session.shared_request(next_id));
+                if loaded.is_some() {
+                    cx.emit(WorkspaceEvent::RequestActivated(loaded));
+                } else {
+                    cx.emit(WorkspaceEvent::RequestActivated(None));
+                    self.pending_transition = Some(PendingTransition::LoadRequest(next_id));
+                }
+            } else {
+                cx.emit(WorkspaceEvent::RequestActivated(None));
+            }
+        }
+        cx.notify();
+        self.request_autosave(cx);
+    }
+
+    pub fn send_request(&mut self, request: Request, cx: &mut Context<Self>) {
+        if self.in_flight.is_some() {
+            return;
+        }
+        if self.collection_op.is_some() {
+            self.emit_toast(
+                "Please wait for the current collection operation.",
+                true,
+                cx,
+            );
+            return;
+        }
+        let request_added = {
+            let Some(session) = self.session.as_mut() else {
+                self.emit_toast("Create or select a request first.", true, cx);
+                return;
+            };
+            match session.active_request() {
+                Some(_) => {
+                    session.capture_active(request.clone());
+                    false
+                }
+                None if session.first_request().is_none() => {
+                    session.add_request_with(request.clone());
+                    true
+                }
+                None => {
+                    self.emit_toast("Create or select a request first.", true, cx);
+                    return;
+                }
+            }
+        };
+
+        self.active_response = None;
+        cx.emit(WorkspaceEvent::ResponseUpdated);
+
+        if request_added || self.is_dirty() {
+            self.pending_transition = Some(PendingTransition::SendRequest(request));
+            self.start_autosave(cx);
+            return;
+        }
+
+        self.execute_active_request(request, cx);
+    }
+
+    fn execute_active_request(&mut self, request: Request, cx: &mut Context<Self>) {
+        if self.in_flight.is_some() {
+            return;
+        }
+        let Some(request_id) = self.active_request_id() else {
+            return;
+        };
+
+        let (cancel_tx, cancel_rx) = oneshot::channel();
+        let (done_tx, done_rx) = oneshot::channel();
+        let target = self.target.clone();
+        if let Err(error) = std::thread::Builder::new()
+            .name("pakpos-http".to_owned())
+            .spawn(move || {
+                let _ = replace_stored_response(&target, request_id, None);
+                let result = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|error| format!("Could not start the request worker: {error}"))
+                    .and_then(|runtime| {
+                        runtime
+                            .block_on(execute(request, cancel_rx))
+                            .map_err(|error| error.to_string())
+                    });
+                let response_storage_error =
+                    replace_stored_response(&target, request_id, result.as_ref().ok())
+                        .err()
+                        .map(|error| error.to_string());
+                let _ = done_tx.send((result, response_storage_error));
+            })
+        {
+            self.emit_toast(
+                format!("Could not start the request worker: {error}"),
+                true,
+                cx,
+            );
+            return;
+        }
+
+        let task = cx.spawn(async move |this, cx| {
+            let Ok((result, response_storage_error)) = done_rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.in_flight = None;
+                let is_selected = this.active_request_id() == Some(request_id);
+                match result {
+                    Ok(response) => {
+                        if is_selected {
+                            this.active_response = Some((request_id, response));
+                            cx.emit(WorkspaceEvent::ResponseUpdated);
+                        }
+                    }
+                    Err(error) => {
+                        this.emit_toast(error, true, cx);
+                        if is_selected {
+                            this.active_response = None;
+                            cx.emit(WorkspaceEvent::ResponseUpdated);
+                        }
+                    }
+                }
+                if let Some(storage_error) = response_storage_error {
+                    this.emit_toast(
+                        format!("Could not save the response: {storage_error}"),
+                        true,
+                        cx,
+                    );
+                }
+                cx.notify();
+            });
+        });
+
+        self.in_flight = Some(InFlightRequest {
+            request_id,
+            cancel_tx: Some(cancel_tx),
+            _task: task,
+        });
+        cx.notify();
+    }
+
+    pub fn cancel_request(&mut self, cx: &mut Context<Self>) {
+        if let Some(in_flight) = self.in_flight.as_mut()
+            && let Some(tx) = in_flight.cancel_tx.take()
+        {
+            let _ = tx.send(());
+            cx.notify();
+        }
+    }
+
+    pub fn export_current_as_curl(&self, request: Request, cx: &mut Context<Self>) {
+        match to_command(request) {
+            Ok(command) => cx.emit(WorkspaceEvent::CopyToClipboard {
+                text: command,
+                toast: "Copied the current request as cURL.".into(),
+            }),
+            Err(error) => self.emit_toast(error.to_string(), true, cx),
+        }
+    }
+
+    pub fn copy_request_as_curl(
+        &mut self,
+        request_id: Uuid,
+        active_editor_request: Option<Request>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(request) = active_editor_request {
+            self.capture_active(request, cx);
+        }
+        let shared = self
+            .session
+            .as_ref()
+            .and_then(|session| session.shared_request(request_id));
+        if let Some(request) = shared {
+            self.emit_curl_for_request(request, cx);
+            return;
+        }
+        if self.collection_op.is_some() {
+            self.emit_toast(
+                "Please wait for the current collection operation.",
+                true,
+                cx,
+            );
+            return;
+        }
+        let target = self.target.clone();
+        self.set_status("Loading request…", false);
+        cx.notify();
+
+        let bg = cx.background_executor().spawn(async move {
+            let store = target.open().map_err(|error| error.to_string())?;
+            store
+                .load_request(request_id)
+                .map_err(|error| error.to_string())
+        });
+
+        self.collection_op = Some(cx.spawn(async move |this, cx| {
+            let result = bg.await;
+            let _ = this.update(cx, |this, cx| {
+                this.collection_op = None;
+                match result {
+                    Ok(loaded) => this.emit_curl_for_request(loaded.request, cx),
+                    Err(error) => {
+                        this.set_status(error.clone(), true);
+                        this.emit_toast(error, true, cx);
+                        cx.notify();
+                    }
+                }
+                this.drain_pending_collection_work(cx);
+            });
+        }));
+    }
+
+    fn emit_curl_for_request(&mut self, request: Arc<Request>, cx: &mut Context<Self>) {
+        match to_command(request) {
+            Ok(command) => {
+                self.set_status("Copied the request as cURL.", false);
+                cx.emit(WorkspaceEvent::CopyToClipboard {
+                    text: command,
+                    toast: "Copied the request as cURL.".into(),
+                });
+            }
+            Err(error) => {
+                let message = error.to_string();
+                self.set_status(message.clone(), true);
+                self.emit_toast(message, true, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn import_curl(
+        &mut self,
+        command: &str,
+        active_editor_request: Option<Request>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(request) = active_editor_request {
+            self.capture_active(request, cx);
+        }
+        let imported = match from_command(command) {
+            Ok(imported) => imported,
+            Err(error) => {
+                self.emit_toast(error.to_string(), true, cx);
+                return;
+            }
+        };
+        let Some(session) = self.session.as_mut() else {
+            self.emit_toast("Create or select a collection first.", true, cx);
+            return;
+        };
+        let request_id = session.add_request_with(imported.request);
+        let shared = session.shared_request(request_id);
+        self.active_response = None;
+        cx.emit(WorkspaceEvent::RequestActivated(shared));
+        cx.emit(WorkspaceEvent::ResponseUpdated);
+        let message = if imported.warnings.is_empty() {
+            "Created a request from cURL.".to_owned()
+        } else {
+            format!(
+                "Created a request from cURL. {}",
+                imported.warnings.join(" ")
+            )
+        };
+        self.emit_toast(message, false, cx);
+        cx.notify();
+        self.request_autosave(cx);
+    }
+
+    fn import_postman(&mut self, source: PathBuf, cx: &mut Context<Self>) {
+        if self.collection_op.is_some() {
+            return;
+        }
+        let target = self.target.clone();
+        self.set_status("Importing Postman collection…", false);
+        cx.notify();
+
+        let bg = cx.background_executor().spawn(async move {
+            let mut store = target.open().map_err(|error| error.to_string())?;
+            import_postman_file(&source, &mut store)
+        });
+
+        self.collection_op = Some(cx.spawn(async move |this, cx| {
+            let result = bg.await;
+            let _ = this.update(cx, |this, cx| {
+                this.collection_op = None;
+                match result {
+                    Ok(imported) => {
+                        let mut session =
+                            CollectionSession::from_requests(imported.collection, imported.nodes);
+                        let first_id = imported.first_request.as_ref().map(|req| req.node.id);
+                        if let Some(request) = imported.first_request {
+                            session.apply_loaded_request(request);
+                        }
+                        if let Some(request_id) = first_id {
+                            session.select_request(request_id);
+                        }
+                        let shared_first =
+                            first_id.and_then(|request_id| session.shared_request(request_id));
+                        this.session = Some(session);
+                        this.active_response = None;
+                        this.set_status("Imported the Postman collection.", false);
+                        this.emit_toast("Imported the Postman collection.", false, cx);
+                        cx.emit(WorkspaceEvent::CollectionOpened);
+                        cx.emit(WorkspaceEvent::RequestActivated(shared_first));
+                        cx.emit(WorkspaceEvent::ResponseUpdated);
+                        cx.notify();
+                        this.refresh_collections(cx);
+                    }
+                    Err(error) => {
+                        this.set_status(error.clone(), true);
+                        this.emit_toast(error, true, cx);
+                        cx.notify();
+                        this.drain_pending_collection_work(cx);
+                    }
+                }
+            });
+        }));
+    }
+
+    fn export_postman(&mut self, destination: PathBuf, cx: &mut Context<Self>) {
+        if self.collection_op.is_some() {
+            return;
+        }
+        let Some(collection_id) = self.active_collection_id() else {
+            self.set_status("Create or select a collection first.", true);
+            self.emit_toast("Create or select a collection first.", true, cx);
+            cx.notify();
+            return;
+        };
+        let target = self.target.clone();
+        let reported_destination = destination.clone();
+        self.set_status("Exporting Postman collection…", false);
+        cx.notify();
+
+        let bg = cx.background_executor().spawn(async move {
+            let store = target.open().map_err(|error| error.to_string())?;
+            let (collection, requests) = store
+                .load_collection_for_export(collection_id)
+                .map_err(|error| error.to_string())?;
+            let directory = destination.parent().unwrap_or_else(|| Path::new("."));
+            let json = postman::export_collection(&collection, &requests, directory)
+                .map_err(|error| error.to_string())?;
+            write_atomic(&destination, json.as_bytes())
+        });
+
+        self.collection_op = Some(cx.spawn(async move |this, cx| {
+            let result = bg.await;
+            let _ = this.update(cx, |this, cx| {
+                this.collection_op = None;
+                match result {
+                    Ok(()) => {
+                        let message = format!(
+                            "Exported Postman collection to {}.",
+                            reported_destination.display()
+                        );
+                        this.set_status(message.clone(), false);
+                        this.emit_toast(message, false, cx);
+                    }
+                    Err(error) => {
+                        this.set_status(error.clone(), true);
+                        this.emit_toast(error, true, cx);
+                    }
+                }
+                cx.notify();
+                this.drain_pending_collection_work(cx);
+            });
+        }));
+    }
+}
+
+fn replace_stored_response(
+    target: &StoreTarget,
+    request_id: Uuid,
+    response: Option<&ResponseData>,
+) -> Result<bool, StorageError> {
+    let mut store = target.open()?;
+    store.replace_response(request_id, response)
+}
+
+fn import_postman_file(
+    source: &Path,
+    store: &mut CollectionStore,
+) -> Result<PostmanImportData, String> {
+    let json = fs::read_to_string(source)
+        .map_err(|error| format!("Could not read {}: {error}", source.display()))?;
+    let directory = source.parent().unwrap_or_else(|| Path::new("."));
+    let imported =
+        postman::import_collection(&json, directory).map_err(|error| error.to_string())?;
+    let nodes = imported
+        .requests
+        .iter()
+        .map(|request| request.node.clone())
+        .collect::<Vec<_>>();
+    let first_request = imported.requests.first().cloned();
+    store
+        .save_collection(&imported.summary, &nodes, &imported.requests, &[])
+        .map_err(|error| error.to_string())?;
+    store
+        .mark_collection_opened(imported.summary.id)
+        .map_err(|error| error.to_string())?;
+    Ok(PostmanImportData {
+        collection: imported.summary,
+        nodes,
+        first_request,
+    })
+}
+
+/// Writes a complete export without exposing a partially written destination.
+fn write_atomic(destination: &Path, contents: &[u8]) -> Result<(), String> {
+    let directory = destination
+        .parent()
+        .ok_or_else(|| "The export destination has no parent directory.".to_owned())?;
+    let name = destination
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| "The export destination needs a valid file name.".to_owned())?;
+    let temporary = directory.join(format!(".{name}.{}.tmp", Uuid::new_v4()));
+    let result = (|| {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temporary)
+            .map_err(|error| format!("Could not create the export file: {error}"))?;
+        file.write_all(contents)
+            .map_err(|error| format!("Could not write the export file: {error}"))?;
+        file.sync_all()
+            .map_err(|error| format!("Could not finish the export file: {error}"))?;
+        fs::rename(&temporary, destination)
+            .map_err(|error| format!("Could not replace the export destination: {error}"))
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(temporary);
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use pakpos::collections::CollectionSummary;
+
+    use super::*;
+
+    #[test]
+    fn malformed_postman_import_preserves_existing_storage() {
+        let mut store = CollectionStore::open_in_memory().unwrap();
+        let existing = CollectionSummary::new("Existing");
+        store.save_collection(&existing, &[], &[], &[]).unwrap();
+        let before = store.list_collections().unwrap();
+        let source =
+            std::env::temp_dir().join(format!("pakpos-invalid-postman-{}.json", Uuid::new_v4()));
+        fs::write(
+            &source,
+            r#"{"info":{"name":"Invalid","schema":"v2.0"},"item":[]}"#,
+        )
+        .unwrap();
+
+        let result = import_postman_file(&source, &mut store);
+        fs::remove_file(source).unwrap();
+
+        assert!(result.is_err());
+        assert_eq!(store.list_collections().unwrap(), before);
+    }
+}

@@ -1,21 +1,74 @@
-//! Pakpos desktop executable and composition root.
+//! Pakpos desktop executable and GPUI composition root.
 //!
-//! The binary owns the two GTK-aware layers that are intentionally absent from
-//! the library crate: [`ui`] builds the window and translates widget events,
-//! while [`runtime`] executes application effects away from GTK's main thread.
+//! Launches a Wayland-native GPUI application via `gpui-kit`, mounts the
+//! [`store::WorkspaceStore`] model entity and [`views::WorkspaceView`] root
+//! view, and syncs the UI theme with the Linux system appearance.
 
-mod runtime;
-mod ui;
+mod store;
+mod views;
 
-use adw::{Application, prelude::*};
-use gtk::gio;
+use std::borrow::Cow;
+
+use gpui_kit::{
+    AppContext as _, AssetSource, Bounds, Result, SharedString, Size, WindowBounds, WindowOptions,
+    assets::{Assets, icon_assets},
+    component::{Theme, TitleBar},
+    px, size,
+};
 use pakpos::config::APPLICATION_ID;
 
-fn main() -> gtk::glib::ExitCode {
-    let application = Application::builder()
-        .application_id(APPLICATION_ID)
-        .flags(gio::ApplicationFlags::NON_UNIQUE)
-        .build();
-    application.connect_activate(ui::build);
-    application.run()
+icon_assets!(ExtraIcons, [Pencil, Trash]);
+
+struct PakposAssets;
+
+impl AssetSource for PakposAssets {
+    fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        if let Some(data) = ExtraIcons.load(path)? {
+            return Ok(Some(data));
+        }
+        Assets.load(path)
+    }
+
+    fn list(&self, path: &str) -> Result<Vec<SharedString>> {
+        let mut items = Assets.list(path)?;
+        items.extend(ExtraIcons.list(path)?);
+        Ok(items)
+    }
+}
+
+fn main() {
+    gpui_kit::application().with_assets(PakposAssets).run(|cx| {
+        gpui_kit::init(cx);
+        cx.set_app_identity(APPLICATION_ID, "Pakpos");
+        views::register_keybindings(cx);
+
+        cx.on_window_closed(|cx, _| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
+
+        let bounds = Bounds::centered(None, size(px(1000.), px(700.)), cx);
+        let options = WindowOptions {
+            app_id: Some(APPLICATION_ID.to_owned()),
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_min_size: Some(Size {
+                width: px(760.),
+                height: px(500.),
+            }),
+            titlebar: Some(TitleBar::title_bar_options()),
+            app_owns_titlebar_drag: true,
+            ..Default::default()
+        };
+
+        gpui_kit::open_window(options, cx, |window, cx| {
+            Theme::sync_system_appearance(Some(window), cx);
+            let store = cx.new(|_| store::WorkspaceStore::new(store::StoreTarget::Default));
+            cx.new(|cx| views::WorkspaceView::new(store, window, cx))
+        })
+        .expect("failed to open Pakpos window");
+
+        cx.activate(true);
+    });
 }

@@ -1,7 +1,7 @@
 //! Shared compile-time configuration defaults.
 //!
-//! Runtime adapters and widgets consume these values directly. This module
-//! performs no I/O and has no dependency on GTK, SQLite, or Tokio.
+//! Runtime models and views consume these values directly. This module
+//! performs no I/O and has no dependency on GPUI, SQLite, or Tokio.
 
 use std::time::Duration;
 
@@ -30,15 +30,8 @@ pub static SUPPORTED_METHODS: [Method; 6] = [
     Method::HEAD,
 ];
 
-pub const EDITOR_MAX_UNDO_LEVELS: u32 = 100;
-pub const EDITOR_INDENT_WIDTH: i32 = 2;
-pub const EDITOR_TAB_WIDTH: u32 = 2;
+pub const EDITOR_INDENT_WIDTH: usize = 2;
+pub const EDITOR_TAB_WIDTH: usize = 2;
 pub const XML_FORMAT_MAX_DEPTH: usize = 128;
 pub const HTML_FORMAT_MAX_DEPTH: usize = 128;
 pub const HTML_RESPONSE_INDENT_WIDTH: usize = 2;
-pub const FOLD_REFRESH_DELAY: Duration = Duration::from_millis(150);
-
-pub const BACKGROUND_POLL_INTERVAL: Duration = Duration::from_millis(30);
-pub const AUTOSAVE_POLL_INTERVAL: Duration = Duration::from_millis(30);
-pub const TOAST_DURATION_SECONDS: u32 = 4;
-pub const ERROR_TOAST_DURATION_SECONDS: u32 = 6;
