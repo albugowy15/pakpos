@@ -11,7 +11,7 @@
 //! represents validation, cancellation, timeout, local-file, or transport
 //! failures instead.
 
-use std::{fmt, path::PathBuf, time::Instant};
+use std::{fmt, path::PathBuf, sync::Once, time::Instant};
 
 use reqwest::{
     Client,
@@ -85,11 +85,19 @@ pub async fn execute_with_download_directory(
     }
 }
 
+fn ensure_tls_crypto_provider() {
+    static INIT: Once = Once::new();
+    INIT.call_once(|| {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    });
+}
+
 async fn execute_inner(
     request: Request,
     download_directory: Result<PathBuf, String>,
 ) -> Result<ResponseData, RequestError> {
     let request = request.validated().map_err(RequestError::Validation)?;
+    ensure_tls_crypto_provider();
     let client = Client::builder()
         // Redirects are presented to the user as received. Following them would
         // hide an HTTP exchange and diverge from Pakpos's explicit request model.
@@ -543,5 +551,15 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), response_bytes);
         std::fs::remove_file(path).unwrap();
         std::fs::remove_dir(download_directory).unwrap();
+    }
+
+    #[test]
+    fn installs_ring_rustls_crypto_provider_for_reqwest_clients() {
+        ensure_tls_crypto_provider();
+        assert!(rustls::crypto::CryptoProvider::get_default().is_some());
+        Client::builder()
+            .redirect(Policy::none())
+            .build()
+            .expect("reqwest client should build with the installed ring provider");
     }
 }

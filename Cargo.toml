@@ -14,8 +14,13 @@ gpui-kit = { version = "0.11.0", default-features = false, features = [
 ] }
 reqwest = { version = "0.13.5", default-features = false, features = [
   "multipart",
-  "rustls",
+  "rustls-no-provider",
   "stream",
+] }
+rustls = { version = "0.23.45", default-features = false, features = [
+  "ring",
+  "std",
+  "tls12",
 ] }
 rusqlite = { version = "0.40.2", default-features = false, features = [
   "bundled",
@@ -44,3 +49,14 @@ tokio = { version = "1.53.1", features = ["full"] }
 [[example]]
 name = "storage_performance"
 required-features = ["storage-profiling"]
+
+[profile.release]
+opt-level = "z"
+lto = "thin"
+panic = "abort"
+strip = "symbols"
+
+[profile.dist]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
