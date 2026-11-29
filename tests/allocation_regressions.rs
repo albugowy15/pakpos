@@ -1,16 +1,16 @@
 //! Counts Rust heap allocation traffic on this test's thread, excluding fixtures.
-//! GTK/SQLite's C allocations and process RSS are deliberately not measured here.
+//! SQLite/GPUI allocations and process RSS are deliberately not measured here.
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     cell::Cell,
 };
 
 use pakpos::{
-    app::CollectionSession,
     collections::CollectionSummary,
     curl::to_command,
     models::{Request, RequestBody},
     response::{ResponseBody, ResponseData, ResponseTextKind},
+    session::CollectionSession,
 };
 
 #[derive(Clone, Copy, Debug, Default)]
