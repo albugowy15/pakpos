@@ -17,7 +17,7 @@ The desktop binary layers follow GPUI / GPUI Kit Entity-Model-View conventions:
 - Persistence belongs in `src/storage/`; keep schema initialization and collection saves
   transactional, and open short-lived `CollectionStore` connections inside background tasks.
 
-See `ARCHITECTURE.md`, `docs/architecture.md`, and `docs/storage.md` before changing these boundaries.
+See `ARCHITECTURE.md` before changing these boundaries.
 
 ## Build, Test, and Development Commands
 

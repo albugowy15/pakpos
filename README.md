@@ -70,7 +70,7 @@ Pakpos isn't trying to replace an entire enterprise API platform. It is built fo
 
 - **Embedded SQLite storage** at `$XDG_DATA_HOME/pakpos/pakpos.sqlite3` (defaults to `~/.local/share/pakpos/pakpos.sqlite3`) — transactional incremental writes, lazy request loading, and automatic restoration of each request's latest text response.
 - **No Save button required**: text edits autosave on focus loss, while discrete actions (method, toggles, renames, duplicates, deletes) persist immediately.
-- **Fast at scale**: opening a 1,000-request collection reads metadata in a single query (`~2–3.5 ms` in the [storage benchmark](docs/storage-performance.md)) without loading unrelated request bodies.
+- **Fast at scale**: opening a 1,000-request collection reads metadata in a single query (`~2–3.5 ms` in the [`storage_performance`](examples/storage_performance.rs) benchmark) without loading unrelated request bodies.
 - **cURL import & export**: copy any request as a shell-safe cURL command, or paste a cURL command to fill the editor (parsed strictly as data — never executed through a shell).
 - **Postman Collection v2.1 interoperability**: import existing Postman collections (flattening nested folders into clean request lists) and export any Pakpos collection back to Postman v2.1 JSON via native file dialogs.
 
@@ -181,7 +181,7 @@ Pakpos splits its codebase cleanly into a **GPUI-independent Rust library (`src/
 | **Parsing & Formatting** | **`serde`**, **`serde_json`**, **`roxmltree`**, **`html5gum`**, **`shell-words`**               | Lossless JSON/XML formatting, HTML indentation, Postman v2.1 conversion, safe cURL parsing   |
 | **Linux Integration**    | **XDG Base Dir** & **`xdg-desktop-portal`**                                                     | Standard `~/.local/share/pakpos` paths, Downloads streaming, and native open/save dialogs    |
 
-Want to explore the architecture in depth? Read [`ARCHITECTURE.md`](ARCHITECTURE.md), [`docs/architecture.md`](docs/architecture.md), and [`docs/storage.md`](docs/storage.md).
+Want to explore the architecture in depth? Read [`ARCHITECTURE.md`](ARCHITECTURE.md).
 
 ## Keyboard Shortcuts
 
@@ -205,7 +205,7 @@ Want to explore the architecture in depth? Read [`ARCHITECTURE.md`](ARCHITECTURE
 
 Bug reports, documentation improvements, and focused pull requests are welcome! When filing a bug report, please include your Linux distribution, Wayland compositor, Pakpos version, reproduction steps, and expected behavior.
 
-Before opening a pull request, read [`ARCHITECTURE.md`](ARCHITECTURE.md) and [`docs/development.md`](docs/development.md), then verify your changes with the full headless check suite (no display server or X11 required):
+Before opening a pull request, read [`ARCHITECTURE.md`](ARCHITECTURE.md), then verify your changes with the full headless check suite (no display server or X11 required):
 
 ```sh
 cargo fmt --all -- --check

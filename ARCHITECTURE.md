@@ -11,13 +11,30 @@ Read this document first when deciding:
 - where tests should be added; and
 - which architectural constraints must remain true after a change.
 
-This document describes the implementation as it exists. Product requirements live in [`PRODUCT.md`](PRODUCT.md). Detailed storage rules live in [`docs/storage.md`](docs/storage.md). Development commands and platform setup live in [`docs/development.md`](docs/development.md). Historical memory measurements and known allocation costs live in [`docs/memory-allocation-audit.md`](docs/memory-allocation-audit.md) and [`docs/memory-baseline.md`](docs/memory-baseline.md).
+This document describes the implementation as it exists. User-facing overview, platform build prerequisites, and keyboard shortcuts live in [`README.md`](README.md); release steps live in [`RELEASE.md`](RELEASE.md).
 
 ## 1. System at a glance
 
 Pakpos is a native Linux Wayland desktop HTTP client built with Rust 2024 and GPUI (`gpui-kit` with `component`, `assets`, and `syntect` features). It stores request collections in an embedded SQLite database and executes HTTP requests with Reqwest. There is no browser runtime, X11/GTK dependency, application server, database server, cloud service, or persistent background daemon.
 
-The core architecture follows idiomatic GPUI Entity-Model-View separation:
+Pakpos separates GPUI-independent domain and persistence logic (`src/lib.rs`) from its Wayland-native GPUI desktop shell (`src/main.rs`, `src/store.rs`, `src/views/`). The dependency direction flows strictly downward:
+
+```text
+GPUI views (`src/views/*`)
+  |  observes / subscribes / calls commands
+  v
+WorkspaceStore GPUI model (`src/store.rs`)
+  |  spawns owned background Task<()> handles
+  +----------------------+----------------------+
+  |                      |                      |
+  v                      v                      v
+Domain & Session      HTTP (`src/net.rs`)   SQLite (`src/storage/`)
+(`src/models.rs`,     + `src/response.rs`   + `src/postman.rs`
+ `src/session.rs`,
+ `src/curl.rs`)
+```
+
+At runtime, user interactions and async completions follow idiomatic GPUI Entity-Model-View separation:
 
 ```text
 User interaction (clicks, inputs, GPUI actions / keybindings)
@@ -56,7 +73,7 @@ Open-collection aggregate             `src/session.rs`
 
 The most important separation is:
 
-- the **library crate (`src/lib.rs`)** owns domain models, validation, session tracking, SQLite persistence, HTTP execution, response decoding, formatting, and interchange parsers with zero GPUI dependency;
+- the **library crate (`src/lib.rs`)** owns domain models, compile-time defaults, validation, session tracking, SQLite persistence, HTTP execution, response decoding, formatting, and interchange parsers with zero GPUI dependency;
 - **`WorkspaceStore` (`src/store.rs`)** owns window-level application state, operation serialization, pending transitions, and background `Task<()>` lifecycles;
 - **views (`src/views/`)** render `gpui-kit` widgets, collect/apply editor state, handle dialogs/pickers/clipboard, and observe `WorkspaceStore`.
 
@@ -80,14 +97,14 @@ These rules are intentional. Treat a change that violates one of them as an arch
 1. `src/lib.rs` and every module it contains (`models`, `collections`, `session`, `storage`, `net`, `response`, `curl`, `postman`, `body_format`, `html_format`, `config`) must remain completely independent of GPUI.
 2. Pakpos targets Linux Wayland only. Never enable `gpui-kit`'s `x11` feature or link GTK/X11 libraries.
 3. All SQLite, filesystem, Postman import/export, and HTTP work runs off the GPUI foreground thread inside `WorkspaceStore` (SQLite/Postman on `cx.background_executor().spawn(...)`, HTTP on a dedicated `"pakpos-http"` worker thread). Views must never open SQLite or invoke `net::execute` directly.
-4. No `rusqlite::Connection` crosses threads; every storage task opens its own short-lived `CollectionStore`.
+4. No `rusqlite::Connection` crosses threads; every storage task opens its own short-lived `CollectionStore` on its worker thread.
 5. The editable, persisted, and send-time request type is the same `Request` domain model. Do not introduce parallel draft/request DTOs without a strong reason.
 6. Collection metadata is loaded eagerly only when needed; request details are loaded lazily on selection.
 7. Only dirty request details remain resident when inactive. Clean inactive details are evicted.
-8. Collection persistence is transactional. A logical collection save must not be split into independently committed repositories.
+8. Collection persistence is transactional. `save_collection` is the atomic persistence boundary; do not split headers, bodies, and nodes into independently committed repositories.
 9. Large uploads and downloads must be streamed with bounded memory.
 10. The response preview limit (5 MiB) is enforced before constructing an unbounded string, JSON tree, or editor buffer.
-11. Only the current response is retained in memory; SQLite stores at most the latest empty or in-memory text response per request.
+11. Only the current response is retained in memory; SQLite stores at most one eligible latest response per request UUID (empty or in-memory text only; never downloads or file-backed previews).
 12. cURL imports are parsed as data and are never executed by a shell.
 13. Postman JSON is an interchange format, not the native storage model.
 14. Application secrets may exist in request data. Request values must not be logged or uploaded.
@@ -116,6 +133,8 @@ storage
 
 `src/lib.rs` also contains the private `html_format` helper module used by `response`. Binary-only modules import core behavior via `pakpos::...` rather than duplicating domain code.
 
+Shared compile-time defaults live in `src/config.rs`, including request timeouts, the 5 MiB response preview limit, supported HTTP methods, SQLite lock waits, download filename byte budgets, and editor tab/indent and formatting depth settings. Runtime models, views, and adapters import those values rather than repeating literals.
+
 ### Binary target (`src/main.rs`)
 
 Declares the two GPUI binary modules:
@@ -131,21 +150,13 @@ Declares the two GPUI binary modules:
 .
 ├── AGENTS.md                         repository working rules
 ├── ARCHITECTURE.md                   this implementation map
-├── PRODUCT.md                        approved product behavior and acceptance criteria
-├── README.md                         user-facing overview and setup
+├── README.md                         user-facing overview, build prerequisites, and shortcuts
 ├── RELEASE.md                        release tagging and verification guide
 ├── CHANGELOG.md                      release history
 ├── Cargo.toml / Cargo.lock           Rust package and locked dependency graph
 ├── cliff.toml                        git-cliff changelog configuration
 ├── install.sh                        release binary installer
 ├── data/                             Linux desktop entry and SVG application icon
-├── docs/
-│   ├── architecture.md               short architecture summary
-│   ├── development.md                build prerequisites and verification commands
-│   ├── storage.md                    detailed persistence contract
-│   ├── storage-performance.md        large-collection storage measurements
-│   ├── memory-allocation-audit.md    Rust allocation analysis (and historical GTK audit notes)
-│   └── memory-baseline.md            historical GTK process RSS baseline
 ├── examples/
 │   └── storage_performance.rs        opt-in storage profiling harness (`--features storage-profiling`)
 ├── src/
@@ -159,7 +170,11 @@ Declares the two GPUI binary modules:
 │   ├── html_format.rs                single-line HTML response indenter
 │   ├── net.rs                        Reqwest HTTP execution adapter
 │   ├── response.rs                   response classification, decoding, downloads
-│   ├── storage/                      transactional SQLite repository and schema
+│   ├── storage/
+│   │   ├── mod.rs                    public transactional SQLite CollectionStore
+│   │   ├── schema.rs                 schema initialization and pragmas
+│   │   ├── error.rs                  storage error types
+│   │   └── tests.rs                  isolated temporary-SQLite persistence tests
 │   ├── curl.rs                       cURL import/export conversion
 │   ├── postman.rs                    Postman v2.1 import/export conversion
 │   ├── store.rs                      WorkspaceStore GPUI model entity and async workflows
@@ -167,7 +182,7 @@ Declares the two GPUI binary modules:
 │       ├── mod.rs                    actions, keybindings, toasts, MIME->syntect language mapping
 │       ├── workspace.rs              WorkspaceView root layout, shortcuts, theme sync, close flush
 │       ├── header.rs                 HeaderBarView (TitleBar, collection menu, picker, layout toggle)
-│       ├── sidebar.rs                SidebarView (search, new request, flat list, context menus, status)
+│       ├── sidebar.rs                SidebarView (search, new request, flat list, context menus)
 │       ├── request_pane.rs           RequestPaneView (method, URL, Send/Cancel, headers, 6 body modes)
 │       ├── response_pane.rs          ResponsePaneView (Response/Headers tabs, summary, search, copy, editors)
 │       ├── folding.rs                language-aware FoldRange extraction, FoldSync, fold actions & context menus
@@ -200,37 +215,39 @@ Declares the two GPUI binary modules:
 
 ### Collections (`src/collections.rs`) and `CollectionSession` (`src/session.rs`)
 
-Collections are flat ordered request lists identified by UUIDs. `CollectionSession` tracks:
+Collections are flat ordered request lists identified by UUIDs. `CollectionSession` owns the open collection aggregate—active selection, lazy request details, dirty and deletion tracking, save snapshots, and reconciliation after a successful save:
 
 1. **Lazy detail loading** — opening a collection loads lightweight `CollectionNode` metadata (including cached HTTP method) for the sidebar; full `Request` details load only when a request is selected.
-2. **Dirty tracking** — compares current vs. last-saved `Arc<Request>` baselines to build a minimal `CollectionChanges` delta.
-3. **Safe in-flight saves** — immutable `Arc<Request>` sharing lets edits continue while a background save transaction runs without cloning or mutating the committed snapshot.
-4. **Memory release** — clean inactive request details are evicted on navigation and save completion; unsaved edits stay resident until saved.
+2. **Dirty & deletion tracking** — compares current vs. last-saved `Arc<Request>` baselines and tracks deleted nodes to build a minimal `CollectionChanges` delta, then reconciles baselines after a successful save.
+3. **Safe in-flight saves** — immutable `Arc<Request>` values are shared across current state, saved baselines, duplicates, and in-flight save snapshots so edits can continue while a background save transaction runs without cloning or mutating the committed snapshot.
+4. **Memory release** — clean inactive request details are evicted on navigation and save completion; unsaved edits stay resident until committed.
 
 ## 7. Application model: `src/store.rs`
 
-`WorkspaceStore` replaces the earlier GTK-era `AppState`/`Action`/`Effect`/`EffectRunner` indirection with a direct GPUI model entity:
+`WorkspaceStore` is an App-owned GPUI model entity (`Entity<WorkspaceStore>`) that replaces the earlier GTK-era `AppState`/`Action`/`Effect`/`EffectRunner` indirection. Views read state directly from `Entity<WorkspaceStore>`, observe updates via `cx.observe`, and react to typed `WorkspaceEvent` notifications via `cx.subscribe_in`. All blocking and network work runs off the GPUI foreground thread and is awaited by owned `Task<()>` handles (`collection_op`, `in_flight`) stored on the entity; dropping the store automatically cancels pending work.
 
-- **Serialized collection queue:** At most one `collection_op: Option<Task<()>>` runs at a time. When edits need flushing before switching collections, loading a request, sending a request, opening the Create Collection dialog, importing/exporting Postman JSON, or closing the window, `flush_and_transition` records a `PendingTransition` and executes it automatically once the save transaction reconciles.
-- **Autosave retry:** If an edit occurs while a save is already in flight, `autosave_pending` triggers a follow-up save upon completion. Failed saves retain edits in memory, surface an error status/toast, and cancel pending transitions/close.
-- **HTTP execution:** `send_request` validates/executes on a dedicated short-lived `"pakpos-http"` thread running a per-request current-thread Tokio runtime (keeping GPUI's background executor pool free for SQLite and highlighting), persists eligible responses (empty or in-memory text) into SQLite, bridges completion back into an owned `Task<()>` via `oneshot`, and updates `active_response` only if the originating request is still selected. `cancel_request` signals the Tokio `oneshot` sender.
-- **Testability:** `StoreTarget::Path(PathBuf)` lets headless tests isolate each run to a temporary SQLite database directory.
+- **Serialized collection queue:** At most one `collection_op: Option<Task<()>>` runs at a time on `cx.background_executor().spawn(...)`, preventing overlapping SQLite loads, saves, and Postman imports/exports. Every SQLite task opens a short-lived `CollectionStore` on its worker thread so no `rusqlite::Connection` crosses threads. When edits need flushing before switching collections, loading a request, sending a request, opening the Create Collection dialog, importing/exporting Postman JSON, or closing the window, `flush_and_transition` records a `PendingTransition` and executes it automatically once the save transaction reconciles.
+- **Autosave retry:** If an edit occurs while a save is already in flight, `autosave_pending` triggers a follow-up save upon completion. Failed saves retain edits in memory, surface an error toast, and cancel pending transitions/close.
+- **HTTP execution:** `send_request` validates and executes on a dedicated short-lived `"pakpos-http"` worker thread running a per-request current-thread Tokio runtime (so slow transfers never occupy GPUI's background executor pool), persists eligible responses (empty or in-memory text) into SQLite, bridges completion back into an owned GPUI `Task<()>` via a `tokio::sync::oneshot` channel, and updates `active_response` only if the originating request is still selected. `cancel_request` signals the Tokio `oneshot` cancellation sender.
+- **Testability:** `StoreTarget::Default` opens the XDG SQLite database in production; `StoreTarget::Path(PathBuf)` lets headless tests target isolated temporary SQLite databases.
 
 ## 8. GPUI views: `src/views/`
 
-- **`WorkspaceView` (`workspace.rs`):** Owns child view entities, wires all event subscriptions, syncs light/dark theme via `window.observe_window_appearance`, registers flush-on-close on both `window.on_window_should_close` and `TitleBar::on_close_window`, hosts `h_resizable`/`v_resizable` panes, and dispatches workspace GPUI actions (`SendRequest`, `FocusCollections`, `NewCollection`, `NewRequest`, `CopyCurl`, `PasteCurl`, `ImportPostman`, `ExportPostman`).
+`src/views/` composes the window out of focused GPUI `Render` entities built on `gpui-kit` (Wayland-only, with `component`, `assets`, and `syntect` features):
+
+- **`WorkspaceView` (`workspace.rs`):** Owns child view entities, wires all event subscriptions, syncs light/dark theme via `window.observe_window_appearance` -> `Theme::sync_system_appearance`, registers flush-on-close on both `window.on_window_should_close` and `TitleBar::on_close_window`, hosts `h_resizable`/`v_resizable` panes, and dispatches workspace GPUI actions (`SendRequest` / `Ctrl+Enter`, `FocusCollections` / `Ctrl+O`, `NewCollection` / `Ctrl+N`, `NewRequest` / `Ctrl+Shift+N`, `CopyCurl`, `PasteCurl`, `ImportPostman`, `ExportPostman`).
 - **`HeaderBarView` (`header.rs`):** Renders `TitleBar` with the left collection menu (New Collection, Import/Export Postman), centered UUID-keyed collection `Select`, and right stacked/side-by-side layout toggle.
-- **`SidebarView` (`sidebar.rs`):** Renders the Enter/blur-only search `Input`, `+` new-request button, scrollable request list with method badges, row context menus (Rename, Duplicate, Copy as cURL, Delete), empty-space context menu (New HTTP Request), and bottom status line.
+- **`SidebarView` (`sidebar.rs`):** Renders the Enter/blur-only search `Input`, `+` new-request button, scrollable request list with method badges, row context menus (Rename, Duplicate, Copy as cURL, Delete), and empty-space context menu (New HTTP Request).
 - **`RequestPaneView` (`request_pane.rs`):** Owns method `Select`, monospace URL `Input`, Send `DropdownButton` (Copy/Paste cURL) or Cancel button, Headers/Body `TabBar`, dynamic header/form/multipart rows with XDG portal file selection, and three `EditorState` buffers (JSON, XML, Plain Text) using `syntect` highlighting, line numbers, 2-space soft tabs, language-aware code folding, context-menu/keyboard fold actions, and a bottom-right Format button using `EditorState::replace_all` (single undoable edit). Both `ctrl-enter` on the workspace and `InputEvent::PressEnter { secondary: true, .. }` trigger send when no modal dialog is open.
 - **`ResponsePaneView` (`response_pane.rs`):** Renders Response/Headers `TabBar`, status/elapsed/size summary suffix, Find (`Ctrl+F`) and Copy buttons, and read-only searchable `Editor` views with dynamic MIME-to-`syntect` language selection (`json`, `xml`, `html`, `css`, `javascript`, `text`), language-aware code folding on the response body, automatic unfolding when search navigates to a match inside a collapsed section, and search reset when switching or updating responses.
-- **`folding.rs`:** Computes language-aware `FoldRange` candidates (JSON `{}`/`[]`, XML/HTML tags, CSS/JS blocks, and plain-text indentation), keeps them synchronized with `EditorState` via `FoldSync`, installs clickable `⋯` fold placeholders, handles `FoldSection`/`UnfoldSection`/`FoldAll`/`UnfoldAll` actions (`Ctrl+Alt+Left`/`Right` and `+Shift`), and builds Pakpos's editor right-click `NativeMenu`.
-- **`dialogs.rs`:** Composes modal `Dialog` with explicit `DialogFooter` (Create Collection, Rename Request), `AlertDialog` with destructive confirm styling (Delete Request), and XDG Desktop Portal file pickers (`cx.prompt_for_paths`, `cx.prompt_for_new_path`).
+- **`folding.rs`:** Computes language-aware `FoldRange` candidates (JSON `{}`/`[]`, XML/HTML tags, CSS/JS blocks, and plain-text indentation), keeps them synchronized with `EditorState` via `FoldSync`, installs inline clickable `⋯` fold placeholders, handles `FoldSection`/`UnfoldSection`/`FoldAll`/`UnfoldAll` actions (`Ctrl+Alt+Left`/`Right` and `+Shift`), and builds Pakpos's editor right-click `NativeMenu`.
+- **`dialogs.rs`:** Composes modal `Dialog` with explicit `DialogFooter` (Create Collection, Rename Request), `AlertDialog` with destructive confirm styling (Delete Request), and Linux XDG Desktop Portal file pickers (`cx.prompt_for_paths`, `cx.prompt_for_new_path`).
 
 ## 9. HTTP, response, storage, and interchange adapters
 
 - **`src/net.rs`:** Races cancellation against a 30-second timeout with `tokio::select!`, validates once, disables automatic redirects, uses Rustls TLS, streams multipart uploads, and feeds chunks into `ResponseBodyCollector`.
 - **`src/response.rs`:** Streams attachments, binary bodies, and text above the 5 MiB preview limit into collision-safe partial files inside XDG Downloads, cleans up abandoned partials on `Drop`, decodes supported text charsets with notices, pretty-prints valid complete JSON, and indents complete single-line HTML while preserving scripts/styles/`<pre>`.
-- **`src/storage/`:** Embedded SQLite (`rusqlite` `bundled` feature) at `$XDG_DATA_HOME/pakpos/pakpos.sqlite3` (fallback `$HOME/.local/share/pakpos/pakpos.sqlite3`), `0700`/`0600` permissions, foreign keys enabled, 2-second busy timeout, single-transaction `save_collection`, and per-request persisted latest eligible response.
+- **`src/storage/`:** Remains one transactional collection repository separating the public SQLite store (`mod.rs`), schema initialization (`schema.rs`), errors (`error.rs`), and tests (`tests.rs`). Uses embedded SQLite (`rusqlite` `bundled` feature) at `$XDG_DATA_HOME/pakpos/pakpos.sqlite3` (fallback `$HOME/.local/share/pakpos/pakpos.sqlite3`) with `0700`/`0600` permissions, foreign keys enabled, and a 2-second busy timeout. Do not split headers, bodies, and nodes into independently committed repositories: `save_collection` is the atomic persistence boundary. Stores at most one eligible latest response per request UUID (empty or in-memory text only; never downloads or file-backed previews).
 - **`src/curl.rs` & `src/postman.rs`:** Shell-free `shell-words` cURL parsing/formatting and Postman Collection v2.1 import/export with folder flattening, relative multipart path resolution/rebasing, and offline official-schema verification in tests.
 
 ## 10. Crates and native dependencies
@@ -240,7 +257,8 @@ Collections are flat ordered request lists identified by UUIDs. `CollectionSessi
 | Crate | Configuration | Role |
 | --- | --- | --- |
 | `gpui-kit` | `0.11.0`, `default-features = false`, features `component`, `assets`, `syntect` | Wayland-only GPUI runtime, styled desktop components, bundled Lucide icons, `syntect` highlighting |
-| `reqwest` | `0.13.5`, `default-features = false`, features `multipart`, `rustls`, `stream` | HTTP/HTTPS client with Rustls TLS and streaming multipart/response bodies |
+| `reqwest` | `0.13.5`, `default-features = false`, features `multipart`, `rustls-no-provider`, `stream` | HTTP/HTTPS client with streaming multipart/response bodies |
+| `rustls` | `0.23.45`, `default-features = false`, features `ring`, `std`, `tls12` | Rustls TLS provider (`ring`) used by `reqwest` |
 | `tokio` | `1.53.1`, features `macros`, `rt`, `sync`, `time` | Per-request current-thread async runtime, timeout, and oneshot cancellation |
 | `rusqlite` | `0.40.2`, `default-features = false`, feature `bundled` | Embedded SQLite storage without a system SQLite requirement |
 | `serde` / `serde_json` | `1.0` | Domain serialization, streaming JSON validation, pretty-printing, Postman JSON |
@@ -265,15 +283,16 @@ Wayland-only (no GTK4, libadwaita, GtkSourceView, or X11/XCB):
 - **Library unit tests (`src/*.rs`):** validation, `CollectionSession`, cURL/Postman conversion, body formatting, response classification/decoding/downloads, local HTTP behavior.
 - **Storage tests (`src/storage/tests.rs`):** temporary SQLite databases verifying transactions, cascades, lazy reads, persistence across reopen, and minimal saves.
 - **Integration & regression tests (`tests/`):** `postman_interoperability.rs` (schema + loopback wire parity) and `allocation_regressions.rs` (tracking allocator enforcing zero payload-sized copies in hot paths).
-- **Headless GPUI UI tests (`src/views/tests.rs`, `src/views/folding.rs`, & `src/store.rs`):** Pure unit tests for folding and UI helpers plus `#[gpui_kit::test]` integration tests mounting `WorkspaceView` against temporary SQLite databases — covering collection/request CRUD persistence, sidebar Enter/blur search, stacked/side-by-side layout toggling, all six body modes, single-undoable-edit formatting, language-aware code folding, response `Ctrl+F` search with automatic fold reveal, cURL import/export, in-flight request cancellation, flush-on-close, and end-to-end loopback HTTP request/response display and SQLite persistence.
+- **Headless GPUI UI tests (`src/views/tests.rs`, `src/views/folding.rs`, & `src/store.rs`):** Pure unit tests for folding and UI helpers plus `#[gpui_kit::test]` (`gpui-kit/test-support`) integration tests mounting `WorkspaceView` against temporary SQLite databases without requiring a display server or X11 — covering collection/request CRUD persistence, sidebar Enter/blur search, stacked/side-by-side layout toggling, all six body modes, single-undoable-edit formatting, language-aware code folding, response `Ctrl+F` search with automatic fold reveal, cURL import/export, in-flight request cancellation, flush-on-close, and end-to-end loopback HTTP request/response display and SQLite persistence.
 
-Standard gates:
+Standard verification gates:
 
 ```sh
 cargo fmt --all -- --check
 cargo clippy --all-targets --all-features -- -D warnings
 cargo test
 cargo build --release
+# Release builds must not link GTK or X11 libraries (expected: no output)
 ldd target/release/pakpos | grep -E 'gtk|adwaita|gtksource|libX11|libxcb|xkbcommon-x11'
 ```
 
@@ -288,5 +307,5 @@ ldd target/release/pakpos | grep -E 'gtk|adwaita|gtksource|libX11|libxcb|xkbcomm
 | Change editor code folding or context menus | `src/views/folding.rs` | `views/request_pane.rs`, `views/response_pane.rs`, `views/mod.rs` |
 | Add a modal dialog or XDG file picker | `src/views/dialogs.rs` | `views/workspace.rs` or `views/request_pane.rs` |
 | Change HTTP transport or response classification/downloads | `src/net.rs`, `src/response.rs` | `models.rs`, `views/response_pane.rs` |
-| Change SQLite schema or persistence queries | `src/storage/schema.rs`, `src/storage/mod.rs` | `src/storage/tests.rs`, `docs/storage.md` |
+| Change SQLite schema or persistence queries | `src/storage/schema.rs`, `src/storage/mod.rs` | `src/storage/tests.rs` |
 | Change cURL or Postman interchange | `src/curl.rs`, `src/postman.rs` | `tests/postman_interoperability.rs` |
