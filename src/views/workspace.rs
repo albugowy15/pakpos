@@ -20,7 +20,7 @@ use crate::{
     store::{PendingTransition, WorkspaceEvent, WorkspaceStore},
     views::{
         CopyCurl, ExportPostman, FocusCollections, ImportPostman, NewCollection, NewRequest,
-        PasteCurl, SendRequest, WORKSPACE_KEY_CONTEXT,
+        PasteCurl, SendRequest, TOAST_PLACEMENT, WORKSPACE_KEY_CONTEXT,
         dialogs::{
             open_create_collection_dialog, open_delete_request_dialog, open_rename_request_dialog,
             prompt_export_postman_file, prompt_import_postman_file,
@@ -91,6 +91,12 @@ impl Focusable for WorkspaceView {
 
 impl WorkspaceView {
     pub fn new(store: Entity<WorkspaceStore>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        if cx.theme().notification.placement != TOAST_PLACEMENT {
+            Theme::update(cx, |theme| {
+                theme.notification.placement = TOAST_PLACEMENT;
+            });
+        }
+
         let header = cx.new(|cx| HeaderBarView::new(store.clone(), window, cx));
         let sidebar = cx.new(|cx| SidebarView::new(store.clone(), window, cx));
         let request_pane = cx.new(|cx| RequestPaneView::new(store.clone(), window, cx));
@@ -552,13 +558,20 @@ impl Render for WorkspaceView {
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, path::PathBuf};
+    use std::{fs, path::PathBuf, time::Duration};
 
     use gpui_kit::{
-        AnyWindowHandle, AppContext as _, Bounds, Entity, TestAppContext, WindowBounds,
-        WindowOptions, point, px, size, test::TestWindowExt as _,
+        Anchor, AnyWindowHandle, AppContext as _, Bounds, Entity, Role, TestAppContext,
+        WindowBounds, WindowOptions,
+        component::{ActiveTheme as _, Theme, ThemeMode, WindowExt as _},
+        point, px, size,
+        test::{TestQueryExt as _, TestWindowExt as _},
     };
-    use pakpos::{collections::CollectionSummary, storage::CollectionStore};
+    use pakpos::{
+        collections::CollectionSummary,
+        models::{Method, Request, RequestBody},
+        storage::CollectionStore,
+    };
     use uuid::Uuid;
 
     use super::{
@@ -567,7 +580,7 @@ mod tests {
     };
     use crate::{
         store::{StoreTarget, WorkspaceStore},
-        views::register_keybindings,
+        views::{push_toast, register_keybindings},
     };
 
     struct TempDir(PathBuf);
@@ -826,5 +839,227 @@ mod tests {
             assert!(narrow_state.read(cx).sizes()[0] <= SIDEBAR_MIN_WIDTH);
         })
         .expect("verify narrow viewport never panics or exceeds min clamp");
+    }
+
+    fn settle_toast_frames(cx: &mut TestAppContext, window: AnyWindowHandle) {
+        // Measure the toast on the first frame, then advance past the 400ms
+        // enter animation and spring settle time (staying well under the 5s
+        // auto-hide timeout).
+        for step_ms in [0, 200, 400, 400] {
+            if step_ms > 0 {
+                cx.background_executor
+                    .advance_clock(Duration::from_millis(step_ms));
+            }
+            cx.run_until_parked();
+            cx.update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+            })
+            .expect("render toast settle frame");
+            cx.run_until_parked();
+        }
+    }
+
+    fn assert_toast_in_bottom_right_corner(window: &gpui_kit::Window, cx: &gpui_kit::App) {
+        let viewport = window.viewport_size();
+        let margins = &cx.theme().notification.margins;
+        let toast = window.find("notification");
+        let bounds = toast.bounds();
+
+        assert!(toast.visible(), "toast should be visible");
+        assert_eq!(toast.role(), Some(Role::Alert));
+        assert!(
+            bounds.size.width > px(0.) && bounds.size.height > px(0.),
+            "toast bounds should have non-zero size, got {bounds:?}"
+        );
+        assert!(
+            bounds.left() >= px(0.)
+                && bounds.center().x > viewport.width / 2.
+                && bounds.right() <= viewport.width,
+            "toast {bounds:?} should be in the right half of viewport {viewport:?}"
+        );
+        assert!(
+            bounds.top() > viewport.height / 2. && bounds.bottom() <= viewport.height,
+            "toast {bounds:?} should be in the bottom half of viewport {viewport:?}"
+        );
+
+        let expected_right = viewport.width - margins.right;
+        let expected_bottom = viewport.height - margins.bottom;
+        assert!(
+            (bounds.right() - expected_right).abs() <= px(1.),
+            "toast right edge {:?} should align with viewport right - margin {:?} (viewport {viewport:?})",
+            bounds.right(),
+            expected_right
+        );
+        assert!(
+            (bounds.bottom() - expected_bottom).abs() <= px(1.),
+            "toast bottom edge {:?} should align with viewport bottom - margin {:?} (viewport {viewport:?})",
+            bounds.bottom(),
+            expected_bottom
+        );
+    }
+
+    #[gpui_kit::test]
+    async fn toast_notifications_render_in_bottom_right_corner_and_track_window_resize(
+        cx: &mut TestAppContext,
+    ) {
+        let (_dir, window, workspace) = open_workspace_with_width(cx, px(1000.), px(700.));
+        let store = workspace.read_with(cx, |view, _| view.store().clone());
+
+        cx.update_window(window, |_, _, cx| {
+            assert_eq!(cx.theme().notification.placement, Anchor::BottomRight);
+        })
+        .expect("verify bottom-right notification theme default");
+
+        // Trigger an info toast through WorkspaceStore -> WorkspaceEvent::CopyToClipboard.
+        let sample = Request {
+            method: Method::GET,
+            url: "https://api.example.test/health".to_owned(),
+            headers: Vec::new(),
+            body: RequestBody::None,
+        };
+        cx.update(|cx| {
+            store.update(cx, |store, cx| store.export_current_as_curl(sample, cx));
+        });
+        settle_toast_frames(cx, window);
+
+        cx.update_window(window, |_, window, cx| {
+            assert_eq!(window.notifications(cx).len(), 1);
+            assert_eq!(window.find_all_by_role(Role::Alert).len(), 1);
+            assert_toast_in_bottom_right_corner(window, cx);
+
+            // Overlay must not block pointer interactions on workspace controls outside the toast.
+            assert!(!workspace.read(cx).is_side_by_side());
+            window.click("layout-toggle", cx);
+        })
+        .expect("verify initial bottom-right toast placement and click workspace control");
+        cx.run_until_parked();
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(workspace.read(cx).is_side_by_side());
+            assert_toast_in_bottom_right_corner(window, cx);
+        })
+        .expect("verify workspace control click succeeded with toast visible");
+
+        // Growing the window keeps the toast anchored to the new bottom-right corner.
+        cx.simulate_window_resize(window, size(px(1400.), px(900.)));
+        cx.run_until_parked();
+        for _ in 0..3 {
+            cx.update_window(window, |_, window, cx| window.render_frame(cx))
+                .expect("render resized frame");
+            cx.run_until_parked();
+        }
+        cx.update_window(window, |_, window, cx| {
+            assert_toast_in_bottom_right_corner(window, cx);
+        })
+        .expect("verify bottom-right toast after growing window");
+
+        // Shrinking to the app's minimum window size and toggling dark mode keeps bottom-right placement intact.
+        cx.update(|cx| Theme::change(ThemeMode::Dark, None, cx));
+        cx.simulate_window_resize(window, size(px(760.), px(500.)));
+        cx.run_until_parked();
+        for _ in 0..3 {
+            cx.update_window(window, |_, window, cx| window.render_frame(cx))
+                .expect("render shrunk dark-mode frame");
+            cx.run_until_parked();
+        }
+        cx.update_window(window, |_, window, cx| {
+            assert_eq!(cx.theme().notification.placement, Anchor::BottomRight);
+            assert_toast_in_bottom_right_corner(window, cx);
+        })
+        .expect("verify bottom-right toast after shrinking window and switching theme");
+    }
+
+    #[gpui_kit::test]
+    async fn toast_notifications_support_info_error_replacement_and_dismissal(
+        cx: &mut TestAppContext,
+    ) {
+        let (_dir, window, workspace) = open_workspace_with_width(cx, px(1000.), px(700.));
+        let store = workspace.read_with(cx, |view, _| view.store().clone());
+
+        // 1. Info toast displays in bottom-right corner.
+        cx.update_window(window, |_, window, cx| {
+            push_toast(window, cx, "Copied response.", false);
+        })
+        .expect("push info toast");
+        settle_toast_frames(cx, window);
+
+        let first_id = cx
+            .update_window(window, |_, window, cx| {
+                let notes = window.notifications(cx);
+                assert_eq!(notes.len(), 1);
+                assert_toast_in_bottom_right_corner(window, cx);
+                notes[0].entity_id()
+            })
+            .expect("verify info toast");
+
+        // 2. Error toast via WorkspaceEvent::Toast replaces the previous toast cleanly.
+        cx.update(|cx| {
+            store.update(cx, |store, cx| {
+                store.import_curl("not-a-curl-command", None, cx);
+            });
+        });
+        settle_toast_frames(cx, window);
+
+        let second_id = cx
+            .update_window(window, |_, window, cx| {
+                let notes = window.notifications(cx);
+                assert_eq!(
+                    notes.len(),
+                    1,
+                    "PakposToast marker must replace the prior toast instead of stacking"
+                );
+                assert_eq!(window.find_all_by_role(Role::Alert).len(), 1);
+                assert_toast_in_bottom_right_corner(window, cx);
+                notes[0].entity_id()
+            })
+            .expect("verify error toast replacement");
+        assert_ne!(first_id, second_id);
+
+        // 3. Manual dismissal via the toast close button removes it cleanly.
+        cx.update_window(window, |_, window, cx| {
+            window.hover("notification", cx);
+            window.within("notification").click("close", cx);
+        })
+        .expect("click toast close button");
+
+        cx.background_executor
+            .advance_clock(Duration::from_millis(300));
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.notifications(cx).is_empty(),
+                "manual close should dismiss toast"
+            );
+            assert!(window.try_find("notification").is_none());
+        })
+        .expect("verify manual toast dismissal");
+
+        // 4. Auto-dismiss removes a subsequent toast after its timeout elapses.
+        cx.update_window(window, |_, window, cx| {
+            push_toast(window, cx, "Request failed.", true);
+        })
+        .expect("push auto-hide error toast");
+        settle_toast_frames(cx, window);
+
+        // Move pointer away from the bottom-right toast so hover does not pause auto-hide.
+        cx.update_window(window, |_, window, cx| {
+            window.hover("layout-toggle", cx);
+            assert_toast_in_bottom_right_corner(window, cx);
+        })
+        .expect("verify auto-hide toast visible in bottom-right");
+
+        cx.background_executor.advance_clock(Duration::from_secs(6));
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.notifications(cx).is_empty(),
+                "toast should auto-dismiss after timeout"
+            );
+            assert!(window.try_find("notification").is_none());
+        })
+        .expect("verify auto-dismiss removes toast");
     }
 }

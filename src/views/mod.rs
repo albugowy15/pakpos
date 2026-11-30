@@ -12,7 +12,7 @@ mod workspace;
 mod tests;
 
 use gpui_kit::{
-    App, KeyBinding, SharedString, Window,
+    Anchor, App, KeyBinding, SharedString, Window,
     component::{WindowExt as _, input::Search, notification::Notification},
 };
 
@@ -60,6 +60,8 @@ pub fn register_keybindings(cx: &mut App) {
 /// Marker type ensuring Pakpos shows at most one transient toast at a time.
 struct PakposToast;
 
+pub(crate) const TOAST_PLACEMENT: Anchor = Anchor::BottomRight;
+
 pub(crate) fn push_toast(
     window: &mut Window,
     cx: &mut App,
@@ -71,7 +73,8 @@ pub(crate) fn push_toast(
     } else {
         Notification::info(message)
     }
-    .id::<PakposToast>();
+    .id::<PakposToast>()
+    .placement(TOAST_PLACEMENT);
     window.push_notification(note, cx);
 }
 
