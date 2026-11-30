@@ -46,12 +46,6 @@ impl StoreTarget {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StatusMessage {
-    pub text: SharedString,
-    pub is_error: bool,
-}
-
 /// Typed events emitted by [`WorkspaceStore`] for subscribed views.
 #[derive(Debug, Clone)]
 pub enum WorkspaceEvent {
@@ -110,7 +104,6 @@ pub struct WorkspaceStore {
     collections: Vec<CollectionSummary>,
     session: Option<CollectionSession>,
     active_response: Option<(Uuid, ResponseData)>,
-    status: Option<StatusMessage>,
     in_flight: Option<InFlightRequest>,
     collection_op: Option<Task<()>>,
     autosave_pending: bool,
@@ -127,7 +120,6 @@ impl WorkspaceStore {
             collections: Vec::new(),
             session: None,
             active_response: None,
-            status: None,
             in_flight: None,
             collection_op: None,
             autosave_pending: false,
@@ -167,10 +159,6 @@ impl WorkspaceStore {
             .and_then(|(id, response)| (*id == active_id).then_some(response))
     }
 
-    pub fn status(&self) -> Option<&StatusMessage> {
-        self.status.as_ref()
-    }
-
     pub fn is_request_running(&self) -> bool {
         self.in_flight.is_some()
     }
@@ -195,13 +183,6 @@ impl WorkspaceStore {
         self.session
             .as_ref()
             .and_then(|session| session.request_name(request_id))
-    }
-
-    fn set_status(&mut self, message: impl Into<SharedString>, is_error: bool) {
-        self.status = Some(StatusMessage {
-            text: message.into(),
-            is_error,
-        });
     }
 
     fn emit_toast(&self, message: impl Into<SharedString>, is_error: bool, cx: &mut Context<Self>) {
@@ -253,7 +234,7 @@ impl WorkspaceStore {
                         }
                     }
                     Err(error) => {
-                        this.set_status(error, true);
+                        this.emit_toast(error, true, cx);
                         cx.notify();
                     }
                 }
@@ -301,7 +282,11 @@ impl WorkspaceStore {
             if is_close {
                 self.pending_transition = Some(transition);
             } else {
-                self.set_status("Please wait for the current collection operation.", false);
+                self.emit_toast(
+                    "Please wait for the current collection operation.",
+                    true,
+                    cx,
+                );
                 cx.notify();
             }
             return;
@@ -361,7 +346,6 @@ impl WorkspaceStore {
         let target = self.target.clone();
         let changes = Arc::new(pending);
         let worker_changes = Arc::clone(&changes);
-        self.set_status("Saving changes automatically…", false);
         cx.notify();
 
         let bg = cx.background_executor().spawn(async move {
@@ -388,7 +372,6 @@ impl WorkspaceStore {
                         {
                             session.apply_saved(&changes);
                         }
-                        this.set_status("Changes saved automatically.", false);
                         cx.notify();
                         this.drain_pending_collection_work(cx);
                     }
@@ -396,7 +379,6 @@ impl WorkspaceStore {
                         this.pending_transition = None;
                         this.autosave_pending = false;
                         let message = format!("Could not autosave collection changes: {error}");
-                        this.set_status(message.clone(), true);
                         this.emit_toast(message, true, cx);
                         cx.notify();
                     }
@@ -430,7 +412,6 @@ impl WorkspaceStore {
         let collection = Arc::new(CollectionSummary::new(trimmed.to_owned()));
         let worker_collection = Arc::clone(&collection);
         let target = self.target.clone();
-        self.set_status("Creating collection…", false);
         cx.notify();
 
         let bg = cx.background_executor().spawn(async move {
@@ -452,7 +433,6 @@ impl WorkspaceStore {
                     Ok(()) => {
                         this.session = Some(CollectionSession::empty(collection));
                         this.active_response = None;
-                        this.set_status("Created the collection.", false);
                         cx.emit(WorkspaceEvent::CollectionOpened);
                         cx.emit(WorkspaceEvent::RequestActivated(None));
                         cx.emit(WorkspaceEvent::ResponseUpdated);
@@ -460,7 +440,6 @@ impl WorkspaceStore {
                         this.refresh_collections(cx);
                     }
                     Err(error) => {
-                        this.set_status(error.clone(), true);
                         this.emit_toast(error, true, cx);
                         cx.notify();
                         this.drain_pending_collection_work(cx);
@@ -476,7 +455,6 @@ impl WorkspaceStore {
         }
         let collection_id = collection.id;
         let target = self.target.clone();
-        self.set_status("Opening collection…", false);
         cx.notify();
 
         let bg = cx.background_executor().spawn(async move {
@@ -506,14 +484,12 @@ impl WorkspaceStore {
                             cx.notify();
                             this.load_request_and_response(request_id, cx);
                         } else {
-                            this.set_status("Opened an empty collection.", false);
                             cx.emit(WorkspaceEvent::RequestActivated(None));
                             cx.notify();
                             this.drain_pending_collection_work(cx);
                         }
                     }
                     Err(error) => {
-                        this.set_status(error.clone(), true);
                         this.emit_toast(error, true, cx);
                         cx.notify();
                         this.drain_pending_collection_work(cx);
@@ -566,7 +542,6 @@ impl WorkspaceStore {
         }
         let target = self.target.clone();
         let skip_response = self.is_request_running_for(request_id);
-        self.set_status("Loading request…", false);
         cx.notify();
 
         let bg = cx.background_executor().spawn(async move {
@@ -605,12 +580,10 @@ impl WorkspaceStore {
                                     loaded.response.map(|response| (request_id, response));
                                 cx.emit(WorkspaceEvent::ResponseUpdated);
                             }
-                            this.set_status("Loaded the saved request.", false);
                         }
                         cx.notify();
                     }
                     Err(error) => {
-                        this.set_status(error.clone(), true);
                         this.emit_toast(error, true, cx);
                         cx.emit(WorkspaceEvent::RequestActivated(None));
                         cx.notify();
@@ -647,7 +620,6 @@ impl WorkspaceStore {
                         }
                         Err(error) => {
                             this.active_response = None;
-                            this.set_status(error.clone(), true);
                             this.emit_toast(error, true, cx);
                             cx.emit(WorkspaceEvent::ResponseUpdated);
                         }
@@ -664,15 +636,12 @@ impl WorkspaceStore {
             self.capture_active(request, cx);
         }
         let Some(session) = self.session.as_mut() else {
-            self.set_status("Create or select a collection first.", true);
             self.emit_toast("Create or select a collection first.", true, cx);
-            cx.notify();
             return;
         };
         let request_id = session.add_request();
         let request = session.shared_request(request_id);
         self.active_response = None;
-        self.set_status("Created HTTP Request.", false);
         cx.emit(WorkspaceEvent::RequestActivated(request));
         cx.emit(WorkspaceEvent::ResponseUpdated);
         cx.notify();
@@ -708,7 +677,6 @@ impl WorkspaceStore {
             return;
         }
         let target = self.target.clone();
-        self.set_status("Loading request…", false);
         cx.notify();
 
         let bg = cx.background_executor().spawn(async move {
@@ -725,7 +693,6 @@ impl WorkspaceStore {
                 match result {
                     Ok(source) => this.append_duplicate(source.node, source.request, cx),
                     Err(error) => {
-                        this.set_status(error.clone(), true);
                         this.emit_toast(error, true, cx);
                         cx.notify();
                         this.drain_pending_collection_work(cx);
@@ -747,7 +714,6 @@ impl WorkspaceStore {
         let request_id = session.duplicate_request(source_node, request);
         let shared = session.shared_request(request_id);
         self.active_response = None;
-        self.set_status("Duplicated the request.", false);
         cx.emit(WorkspaceEvent::RequestActivated(shared));
         cx.emit(WorkspaceEvent::ResponseUpdated);
         cx.notify();
@@ -785,7 +751,6 @@ impl WorkspaceStore {
         else {
             return;
         };
-        self.set_status("Deleted the request. Saving automatically…", false);
         if removal.removed_active {
             self.active_response = None;
             let next_active = self.active_request_id();
@@ -979,7 +944,6 @@ impl WorkspaceStore {
             return;
         }
         let target = self.target.clone();
-        self.set_status("Loading request…", false);
         cx.notify();
 
         let bg = cx.background_executor().spawn(async move {
@@ -996,7 +960,6 @@ impl WorkspaceStore {
                 match result {
                     Ok(loaded) => this.emit_curl_for_request(loaded.request, cx),
                     Err(error) => {
-                        this.set_status(error.clone(), true);
                         this.emit_toast(error, true, cx);
                         cx.notify();
                     }
@@ -1006,19 +969,16 @@ impl WorkspaceStore {
         }));
     }
 
-    fn emit_curl_for_request(&mut self, request: Arc<Request>, cx: &mut Context<Self>) {
+    fn emit_curl_for_request(&self, request: Arc<Request>, cx: &mut Context<Self>) {
         match to_command(request) {
             Ok(command) => {
-                self.set_status("Copied the request as cURL.", false);
                 cx.emit(WorkspaceEvent::CopyToClipboard {
                     text: command,
                     toast: "Copied the request as cURL.".into(),
                 });
             }
             Err(error) => {
-                let message = error.to_string();
-                self.set_status(message.clone(), true);
-                self.emit_toast(message, true, cx);
+                self.emit_toast(error.to_string(), true, cx);
             }
         }
         cx.notify();
@@ -1067,7 +1027,6 @@ impl WorkspaceStore {
             return;
         }
         let target = self.target.clone();
-        self.set_status("Importing Postman collection…", false);
         cx.notify();
 
         let bg = cx.background_executor().spawn(async move {
@@ -1094,7 +1053,6 @@ impl WorkspaceStore {
                             first_id.and_then(|request_id| session.shared_request(request_id));
                         this.session = Some(session);
                         this.active_response = None;
-                        this.set_status("Imported the Postman collection.", false);
                         this.emit_toast("Imported the Postman collection.", false, cx);
                         cx.emit(WorkspaceEvent::CollectionOpened);
                         cx.emit(WorkspaceEvent::RequestActivated(shared_first));
@@ -1103,7 +1061,6 @@ impl WorkspaceStore {
                         this.refresh_collections(cx);
                     }
                     Err(error) => {
-                        this.set_status(error.clone(), true);
                         this.emit_toast(error, true, cx);
                         cx.notify();
                         this.drain_pending_collection_work(cx);
@@ -1118,14 +1075,11 @@ impl WorkspaceStore {
             return;
         }
         let Some(collection_id) = self.active_collection_id() else {
-            self.set_status("Create or select a collection first.", true);
             self.emit_toast("Create or select a collection first.", true, cx);
-            cx.notify();
             return;
         };
         let target = self.target.clone();
         let reported_destination = destination.clone();
-        self.set_status("Exporting Postman collection…", false);
         cx.notify();
 
         let bg = cx.background_executor().spawn(async move {
@@ -1149,11 +1103,9 @@ impl WorkspaceStore {
                             "Exported Postman collection to {}.",
                             reported_destination.display()
                         );
-                        this.set_status(message.clone(), false);
                         this.emit_toast(message, false, cx);
                     }
                     Err(error) => {
-                        this.set_status(error.clone(), true);
                         this.emit_toast(error, true, cx);
                     }
                 }
@@ -1233,9 +1185,32 @@ fn write_atomic(destination: &Path, contents: &[u8]) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    use std::{cell::RefCell, rc::Rc};
+
+    use gpui_kit::{AppContext as _, TestAppContext};
     use pakpos::collections::CollectionSummary;
 
     use super::*;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(prefix: &str) -> Self {
+            let path = std::env::temp_dir().join(format!("{prefix}-{}", Uuid::new_v4()));
+            fs::create_dir_all(&path).expect("create temp test dir");
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
 
     #[test]
     fn malformed_postman_import_preserves_existing_storage() {
@@ -1256,5 +1231,112 @@ mod tests {
 
         assert!(result.is_err());
         assert_eq!(store.list_collections().unwrap(), before);
+    }
+
+    #[gpui_kit::test]
+    async fn refresh_collections_failure_emits_error_toast(cx: &mut TestAppContext) {
+        cx.background_executor.allow_parking();
+        let dir = TempDir::new("pakpos-store-refresh-err");
+        // Passing a directory path forces SQLite open to fail cleanly.
+        let target = StoreTarget::Path(dir.path().to_path_buf());
+        let toasts: Rc<RefCell<Vec<(String, bool)>>> = Rc::new(RefCell::new(Vec::new()));
+
+        let store = cx.update(|cx| {
+            let store = cx.new(|_| WorkspaceStore::new(target));
+            let toasts = Rc::clone(&toasts);
+            cx.subscribe(&store, move |_, event: &WorkspaceEvent, _| {
+                if let WorkspaceEvent::Toast { message, is_error } = event {
+                    toasts.borrow_mut().push((message.to_string(), *is_error));
+                }
+            })
+            .detach();
+            store.update(cx, |store, cx| store.refresh_collections(cx));
+            store
+        });
+
+        cx.run_until_parked();
+
+        assert!(!store.read_with(cx, |store, _| store.is_collection_busy()));
+        let recorded = toasts.borrow();
+        assert_eq!(recorded.len(), 1);
+        assert!(recorded[0].1, "refresh failure should emit an error toast");
+        assert!(
+            !recorded[0].0.is_empty(),
+            "error toast should include the storage failure details"
+        );
+    }
+
+    #[gpui_kit::test]
+    async fn busy_transition_emits_toast_and_autosave_succeeds_without_toasts(
+        cx: &mut TestAppContext,
+    ) {
+        cx.background_executor.allow_parking();
+        let dir = TempDir::new("pakpos-store-busy-autosave");
+        let db_path = dir.path().join("pakpos.sqlite3");
+        {
+            let mut db = CollectionStore::open(&db_path).expect("seed test sqlite db");
+            db.save_collection(&CollectionSummary::new("Personal"), &[], &[], &[])
+                .expect("save seeded collection");
+        }
+
+        let toasts: Rc<RefCell<Vec<(String, bool)>>> = Rc::new(RefCell::new(Vec::new()));
+        let store = cx.update(|cx| {
+            let store = cx.new(|_| WorkspaceStore::new(StoreTarget::Path(db_path.clone())));
+            let toasts = Rc::clone(&toasts);
+            cx.subscribe(&store, move |_, event: &WorkspaceEvent, _| {
+                if let WorkspaceEvent::Toast { message, is_error } = event {
+                    toasts.borrow_mut().push((message.to_string(), *is_error));
+                }
+            })
+            .detach();
+
+            store.update(cx, |store, cx| {
+                store.refresh_collections(cx);
+                assert!(store.is_collection_busy());
+                store.flush_and_transition(None, PendingTransition::CreateCollection, cx);
+            });
+            store
+        });
+
+        assert_eq!(
+            toasts.borrow().as_slice(),
+            &[(
+                "Please wait for the current collection operation.".to_owned(),
+                true
+            )]
+        );
+
+        cx.run_until_parked();
+        assert_eq!(
+            store.read_with(cx, |store, _| store
+                .active_collection_name()
+                .map(str::to_owned)),
+            Some("Personal".to_owned())
+        );
+
+        toasts.borrow_mut().clear();
+        cx.update(|cx| {
+            store.update(cx, |store, cx| store.add_request(None, cx));
+        });
+        cx.run_until_parked();
+
+        assert!(!store.read_with(cx, |store, _| store.is_collection_busy()));
+        assert!(!store.read_with(cx, |store, _| store.is_dirty()));
+        assert!(
+            toasts.borrow().is_empty(),
+            "adding and autosaving a request should not emit status toasts: {:?}",
+            toasts.borrow()
+        );
+
+        let disk = CollectionStore::open(&db_path).expect("reopen sqlite db");
+        let collection_id = store
+            .read_with(cx, |store, _| store.active_collection_id())
+            .expect("active collection id");
+        assert_eq!(
+            disk.list_requests(collection_id)
+                .expect("list persisted requests")
+                .len(),
+            1
+        );
     }
 }

@@ -1,5 +1,5 @@
 //! Collection sidebar: request-name search (Enter/blur), quick new-request
-//! action, flat request list with right-click context menus, and operation status.
+//! action, and flat request list with right-click context menus.
 
 use gpui_kit::{
     AppContext as _, Context, Entity, EventEmitter, InteractiveElement as _, IntoElement,
@@ -15,9 +15,7 @@ use gpui_kit::{
         scroll::ScrollableElement as _,
         v_flex,
     },
-    div,
-    prelude::FluentBuilder as _,
-    px,
+    div, px,
 };
 use pakpos::models::Method;
 use uuid::Uuid;
@@ -122,7 +120,6 @@ impl Render for SidebarView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let weak = cx.entity().downgrade();
         let store = self.store.read(cx);
-        let status = store.status().cloned();
 
         let (empty_message, active_request, items) = match store.session() {
             None => (
@@ -161,10 +158,8 @@ impl Render for SidebarView {
         };
 
         let bg = cx.theme().sidebar;
-        let border = cx.theme().border;
         let muted_fg = cx.theme().muted_foreground;
         let fg = cx.theme().foreground;
-        let danger = cx.theme().danger;
         let mono_font = cx.theme().mono_font_family.clone();
         let radius = cx.theme().radius;
         let spacing = cx.theme().spacing_tokens();
@@ -345,18 +340,167 @@ impl Render for SidebarView {
                         },
                     )),
             )
-            .when_some(status, |this, status| {
-                this.child(
-                    div()
-                        .w_full()
-                        .pt(spacing.sm)
-                        .px(spacing.xs)
-                        .border_t_1()
-                        .border_color(border)
-                        .text_xs()
-                        .text_color(if status.is_error { danger } else { muted_fg })
-                        .child(status.text),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{fs, path::PathBuf, time::Duration};
+
+    use gpui_kit::{
+        Bounds, TestAppContext, WindowBounds, WindowOptions, size,
+        test::{TestAppContextExt as _, TestWindowExt as _},
+    };
+    use pakpos::{
+        collections::{CollectionRequest, CollectionSummary},
+        models::Request,
+        storage::CollectionStore,
+    };
+
+    use super::*;
+    use crate::store::StoreTarget;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!("pakpos-sidebar-test-{}", Uuid::new_v4()));
+            fs::create_dir_all(&path).expect("create temp test dir");
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[gpui_kit::test]
+    async fn sidebar_request_list_fills_bottom_without_status_footer(cx: &mut TestAppContext) {
+        cx.background_executor.allow_parking();
+        let dir = TempDir::new();
+        let db_path = dir.0.join("pakpos.sqlite3");
+        let collection = CollectionSummary::new("Personal");
+        let seeded_requests: Vec<CollectionRequest> = (0..15u32)
+            .map(|idx| {
+                CollectionRequest::new(
+                    collection.id,
+                    format!("Request {idx:02}"),
+                    idx,
+                    Request::default(),
                 )
             })
+            .collect();
+        let seeded_ids: Vec<Uuid> = seeded_requests.iter().map(|req| req.node.id).collect();
+        {
+            let mut db = CollectionStore::open(&db_path).expect("seed test sqlite db");
+            let nodes: Vec<_> = seeded_requests.iter().map(|req| req.node.clone()).collect();
+            db.save_collection(&collection, &nodes, &seeded_requests, &[])
+                .expect("save seeded collection");
+        }
+
+        let window_height = px(240.);
+        let (window, store) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            let bounds = Bounds::centered(None, size(px(300.), window_height), cx);
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                ..Default::default()
+            };
+            let store = cx.new(|_| WorkspaceStore::new(StoreTarget::Path(db_path.clone())));
+            let store_for_view = store.clone();
+            let (window, _sidebar) = gpui_kit::open_window(options, cx, |window, cx| {
+                window.activate_window();
+                cx.new(|cx| SidebarView::new(store_for_view, window, cx))
+            })
+            .expect("open headless sidebar window");
+            store.update(cx, |store, cx| store.refresh_collections(cx));
+            (window, store)
+        });
+
+        cx.wait_for(window, Duration::from_secs(5), {
+            let store = store.clone();
+            move |_, cx| {
+                let s = store.read(cx);
+                s.active_collection_name() == Some("Personal") && !s.is_collection_busy()
+            }
+        })
+        .await;
+
+        let assert_no_footer_clipping = |window: &mut Window,
+                                         cx: &mut gpui_kit::App,
+                                         ids: &[Uuid]| {
+            window.render_frame(cx);
+            assert!(window.try_find("sidebar-search").is_some());
+            assert!(window.try_find("new-request-button").is_some());
+
+            let bottom_padding = cx.theme().spacing_tokens().md;
+            let expected_list_bottom = window.viewport_size().height - bottom_padding;
+
+            let mut visible_in_bottom_band = false;
+            let mut clipped_below_bottom = false;
+            for &id in ids {
+                let row = window.find(("request-row", id.as_u128() as usize));
+                let bounds = row.bounds();
+                if bounds.top() < expected_list_bottom - px(1.) {
+                    assert!(
+                        row.visible(),
+                        "row {id} at {:?} should remain visible up to sidebar bottom padding {expected_list_bottom:?}",
+                        bounds
+                    );
+                    if bounds.bottom() > expected_list_bottom - px(24.) {
+                        visible_in_bottom_band = true;
+                    }
+                } else if bounds.top() >= expected_list_bottom {
+                    assert!(
+                        !row.visible(),
+                        "overflow row {id} at {:?} should be clipped below {expected_list_bottom:?}",
+                        bounds
+                    );
+                    clipped_below_bottom = true;
+                }
+            }
+            assert!(
+                visible_in_bottom_band,
+                "expected a visible request row in the bottom area formerly occupied by the status footer"
+            );
+            assert!(
+                clipped_below_bottom,
+                "expected overflow rows below the sidebar viewport to confirm clipping bounds"
+            );
+        };
+
+        cx.update_window(window, |_, window, cx| {
+            assert_no_footer_clipping(window, cx, &seeded_ids);
+        })
+        .expect("inspect initial sidebar layout");
+
+        // Create and autosave a new request, then confirm no status footer steals bottom height.
+        cx.update(|cx| {
+            store.update(cx, |store, cx| store.add_request(None, cx));
+        });
+        cx.wait_for(window, Duration::from_secs(5), {
+            let store = store.clone();
+            move |_, cx| {
+                let s = store.read(cx);
+                !s.is_collection_busy()
+                    && !s.is_dirty()
+                    && s.session()
+                        .is_some_and(|session| session.request_items().count() == 16)
+            }
+        })
+        .await;
+
+        let new_id = store
+            .read_with(cx, |store, _| store.active_request_id())
+            .expect("created request id");
+        let mut all_ids = seeded_ids;
+        all_ids.push(new_id);
+
+        cx.update_window(window, |_, window, cx| {
+            assert_no_footer_clipping(window, cx, &all_ids);
+        })
+        .expect("inspect sidebar layout after autosave");
     }
 }
