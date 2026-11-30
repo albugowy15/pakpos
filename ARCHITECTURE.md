@@ -15,7 +15,7 @@ This document describes the implementation as it exists. User-facing overview, p
 
 ## 1. System at a glance
 
-Pakpos is a native Linux Wayland desktop HTTP client built with Rust 2024 and GPUI (`gpui-kit` with `component`, `assets`, and `syntect` features). It stores request collections in an embedded SQLite database and executes HTTP requests with Reqwest. There is no browser runtime, X11/GTK dependency, application server, database server, cloud service, or persistent background daemon.
+Pakpos is a native Linux Wayland desktop HTTP client built with Rust 2024 and GPUI (`gpui-kit` with `component`, `assets`, and `syntect` features). It stores request collections in an embedded SQLite database and executes HTTP requests with Reqwest. There is no browser runtime, application server, database server, cloud service, or persistent background daemon.
 
 Pakpos separates GPUI-independent domain and persistence logic (`src/lib.rs`) from its Wayland-native GPUI desktop shell (`src/main.rs`, `src/store.rs`, `src/views/`). The dependency direction flows strictly downward:
 
@@ -79,23 +79,23 @@ The most important separation is:
 
 ### Terminology primer
 
-| Term | Meaning in plain language | How Pakpos uses it |
-| --- | --- | --- |
-| **GPUI / `gpui-kit`** | GPU-accelerated native Rust UI framework (`gpui-pre`, `gpui-component`, `gpui-kit-assets`) using Vulkan/wgpu on Wayland. | Renders the Pakpos window, controls, resizable panes, dialogs, notifications, and `syntect`-highlighted code editors without GTK or X11. |
-| **Entity (`Entity<T>`)** | A GPUI-managed, type-safe handle to application model or view state owned by GPUI's `App` context. | `Entity<WorkspaceStore>` holds window state; child views (`HeaderBarView`, `SidebarView`, `RequestPaneView`, `ResponsePaneView`) are `Render` entities observing it. |
-| **`EventEmitter` / `cx.subscribe_in`** | Typed pub-sub between GPUI entities scoped to a `Subscription` lifetime. | `WorkspaceStore` emits `WorkspaceEvent`s (`CollectionsUpdated`, `CollectionOpened`, `LayoutChanged`, `RequestActivated`, `ResponseUpdated`, `Toast`, `CopyToClipboard`, `OpenCreateCollectionDialog`, `ReadyToClose`); views emit upward UI events to `WorkspaceView`. |
-| **Owned `Task<()>`** | A GPUI async task handle that cancels automatically when dropped or replaced. | `WorkspaceStore` stores `collection_op: Option<Task<()>>` and `in_flight: Option<InFlightRequest>` so background work is scoped to the store's lifetime. |
-| **`background_executor()`** | GPUI's worker thread pool for blocking or async work off the UI thread. | Runs SQLite queries/transactions, Postman file I/O, and background syntax/fold parsing for documents over 64 KiB. HTTP transfers run on a dedicated short-lived `"pakpos-http"` OS thread so slow requests never occupy the background pool. |
-| **oneshot channel** | A single-use async signal channel (`tokio::sync::oneshot`). | Bridges both request cancellation into `net::execute` and completion back from the `"pakpos-http"` worker thread into GPUI's owned foreground `Task<()>`. |
-| **XDG directories & Portal** | Linux desktop conventions for user data/downloads (`XDG_DATA_HOME`, `XDG_DOWNLOAD_DIR`) and sandbox-safe native file dialogs (`xdg-desktop-portal`). | Resolves `pakpos.sqlite3`, Downloads destination, and native open/save file dialogs via `cx.prompt_for_paths` / `cx.prompt_for_new_path`. |
-| **Unix mode `0700` / `0600`** | Owner-only directory/file permissions. | Restricts the managed data directory, SQLite database, and atomic Postman export temporary files because requests may contain secrets. |
+| Term                                   | Meaning in plain language                                                                                                                            | How Pakpos uses it                                                                                                                                                                                                                                                     |
+| -------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **GPUI / `gpui-kit`**                  | GPU-accelerated native Rust UI framework (`gpui-pre`, `gpui-component`, `gpui-kit-assets`) using Vulkan/wgpu on Wayland.                             | Renders the Pakpos window, controls, resizable panes, dialogs, notifications, and `syntect`-highlighted code editors without or X11.                                                                                                                                   |
+| **Entity (`Entity<T>`)**               | A GPUI-managed, type-safe handle to application model or view state owned by GPUI's `App` context.                                                   | `Entity<WorkspaceStore>` holds window state; child views (`HeaderBarView`, `SidebarView`, `RequestPaneView`, `ResponsePaneView`) are `Render` entities observing it.                                                                                                   |
+| **`EventEmitter` / `cx.subscribe_in`** | Typed pub-sub between GPUI entities scoped to a `Subscription` lifetime.                                                                             | `WorkspaceStore` emits `WorkspaceEvent`s (`CollectionsUpdated`, `CollectionOpened`, `LayoutChanged`, `RequestActivated`, `ResponseUpdated`, `Toast`, `CopyToClipboard`, `OpenCreateCollectionDialog`, `ReadyToClose`); views emit upward UI events to `WorkspaceView`. |
+| **Owned `Task<()>`**                   | A GPUI async task handle that cancels automatically when dropped or replaced.                                                                        | `WorkspaceStore` stores `collection_op: Option<Task<()>>` and `in_flight: Option<InFlightRequest>` so background work is scoped to the store's lifetime.                                                                                                               |
+| **`background_executor()`**            | GPUI's worker thread pool for blocking or async work off the UI thread.                                                                              | Runs SQLite queries/transactions, Postman file I/O, and background syntax/fold parsing for documents over 64 KiB. HTTP transfers run on a dedicated short-lived `"pakpos-http"` OS thread so slow requests never occupy the background pool.                           |
+| **oneshot channel**                    | A single-use async signal channel (`tokio::sync::oneshot`).                                                                                          | Bridges both request cancellation into `net::execute` and completion back from the `"pakpos-http"` worker thread into GPUI's owned foreground `Task<()>`.                                                                                                              |
+| **XDG directories & Portal**           | Linux desktop conventions for user data/downloads (`XDG_DATA_HOME`, `XDG_DOWNLOAD_DIR`) and sandbox-safe native file dialogs (`xdg-desktop-portal`). | Resolves `pakpos.sqlite3`, Downloads destination, and native open/save file dialogs via `cx.prompt_for_paths` / `cx.prompt_for_new_path`.                                                                                                                              |
+| **Unix mode `0700` / `0600`**          | Owner-only directory/file permissions.                                                                                                               | Restricts the managed data directory, SQLite database, and atomic Postman export temporary files because requests may contain secrets.                                                                                                                                 |
 
 ## 2. Architectural invariants
 
 These rules are intentional. Treat a change that violates one of them as an architecture change, not a local implementation detail.
 
 1. `src/lib.rs` and every module it contains (`models`, `collections`, `session`, `storage`, `net`, `response`, `curl`, `postman`, `body_format`, `html_format`, `config`) must remain completely independent of GPUI.
-2. Pakpos targets Linux Wayland only. Never enable `gpui-kit`'s `x11` feature or link GTK/X11 libraries.
+2. Pakpos targets Linux Wayland only. Never enable `gpui-kit`'s `x11` feature or link X11 libraries.
 3. All SQLite, filesystem, Postman import/export, and HTTP work runs off the GPUI foreground thread inside `WorkspaceStore` (SQLite/Postman on `cx.background_executor().spawn(...)`, HTTP on a dedicated `"pakpos-http"` worker thread). Views must never open SQLite or invoke `net::execute` directly.
 4. No `rusqlite::Connection` crosses threads; every storage task opens its own short-lived `CollectionStore` on its worker thread.
 5. The editable, persisted, and send-time request type is the same `Request` domain model. Do not introduce parallel draft/request DTOs without a strong reason.
@@ -199,13 +199,13 @@ Declares the two GPUI binary modules:
 
 ## 5. Layer responsibilities
 
-| Layer | May own | Must not own |
-| --- | --- | --- |
-| Domain & Session (`src/models.rs`, `collections.rs`, `session.rs`) | Request/collection values, validation rules, dirty/eviction logic, immutable `Arc<Request>` sharing | GPUI types, database connections, threads, HTTP clients |
-| Converters & Formatters (`curl.rs`, `postman.rs`, `body_format.rs`, `html_format.rs`, `response.rs`) | Pure parsing, formatting, response classification, download streaming | GPUI types, SQLite connections |
-| Storage & Network (`storage/`, `net.rs`) | SQLite transactions/schema, Reqwest execution with Rustls & cancellation | GPUI state or view ownership |
-| Application Model (`src/store.rs`) | `WorkspaceStore` entity state, `CollectionSession`, `PendingTransition`, owned background `Task<()>` handles, `WorkspaceEvent` emission | Widget construction, layout, clipboard/file-dialog UI |
-| Views (`src/views/*`) | GPUI `Render` entities, `gpui-kit` widget states (`InputState`, `EditorState`, `SelectState`), modal dialogs, XDG pickers, clipboard, keybindings | Direct SQLite queries, direct `net::execute`, blocking I/O |
+| Layer                                                                                                | May own                                                                                                                                           | Must not own                                               |
+| ---------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------- |
+| Domain & Session (`src/models.rs`, `collections.rs`, `session.rs`)                                   | Request/collection values, validation rules, dirty/eviction logic, immutable `Arc<Request>` sharing                                               | GPUI types, database connections, threads, HTTP clients    |
+| Converters & Formatters (`curl.rs`, `postman.rs`, `body_format.rs`, `html_format.rs`, `response.rs`) | Pure parsing, formatting, response classification, download streaming                                                                             | GPUI types, SQLite connections                             |
+| Storage & Network (`storage/`, `net.rs`)                                                             | SQLite transactions/schema, Reqwest execution with Rustls & cancellation                                                                          | GPUI state or view ownership                               |
+| Application Model (`src/store.rs`)                                                                   | `WorkspaceStore` entity state, `CollectionSession`, `PendingTransition`, owned background `Task<()>` handles, `WorkspaceEvent` emission           | Widget construction, layout, clipboard/file-dialog UI      |
+| Views (`src/views/*`)                                                                                | GPUI `Render` entities, `gpui-kit` widget states (`InputState`, `EditorState`, `SelectState`), modal dialogs, XDG pickers, clipboard, keybindings | Direct SQLite queries, direct `net::execute`, blocking I/O |
 
 ## 6. Domain model and `CollectionSession`
 
@@ -254,15 +254,15 @@ Collections are flat ordered request lists identified by UUIDs. `CollectionSessi
 
 ### Key runtime crates (`Cargo.toml`)
 
-| Crate | Configuration | Role |
-| --- | --- | --- |
-| `gpui-kit` | `0.11.0`, `default-features = false`, features `component`, `assets`, `syntect` | Wayland-only GPUI runtime, styled desktop components, bundled Lucide icons, `syntect` highlighting |
-| `reqwest` | `0.13.5`, `default-features = false`, features `multipart`, `rustls-no-provider`, `stream` | HTTP/HTTPS client with streaming multipart/response bodies |
-| `rustls` | `0.23.45`, `default-features = false`, features `ring`, `std`, `tls12` | Rustls TLS provider (`ring`) used by `reqwest` |
-| `tokio` | `1.53.1`, features `macros`, `rt`, `sync`, `time` | Per-request current-thread async runtime, timeout, and oneshot cancellation |
-| `rusqlite` | `0.40.2`, `default-features = false`, feature `bundled` | Embedded SQLite storage without a system SQLite requirement |
-| `serde` / `serde_json` | `1.0` | Domain serialization, streaming JSON validation, pretty-printing, Postman JSON |
-| `uuid`, `url`, `shell-words`, `mime_guess`, `percent-encoding`, `roxmltree`, `html5gum` | locked in `Cargo.lock` | IDs, URL parsing, shell-free cURL tokenization, MIME inference, URL decoding, XML/HTML parsing and formatting |
+| Crate                                                                                   | Configuration                                                                              | Role                                                                                                          |
+| --------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------- |
+| `gpui-kit`                                                                              | `0.11.0`, `default-features = false`, features `component`, `assets`, `syntect`            | Wayland-only GPUI runtime, styled desktop components, bundled Lucide icons, `syntect` highlighting            |
+| `reqwest`                                                                               | `0.13.5`, `default-features = false`, features `multipart`, `rustls-no-provider`, `stream` | HTTP/HTTPS client with streaming multipart/response bodies                                                    |
+| `rustls`                                                                                | `0.23.45`, `default-features = false`, features `ring`, `std`, `tls12`                     | Rustls TLS provider (`ring`) used by `reqwest`                                                                |
+| `tokio`                                                                                 | `1.53.1`, features `macros`, `rt`, `sync`, `time`                                          | Per-request current-thread async runtime, timeout, and oneshot cancellation                                   |
+| `rusqlite`                                                                              | `0.40.2`, `default-features = false`, feature `bundled`                                    | Embedded SQLite storage without a system SQLite requirement                                                   |
+| `serde` / `serde_json`                                                                  | `1.0`                                                                                      | Domain serialization, streaming JSON validation, pretty-printing, Postman JSON                                |
+| `uuid`, `url`, `shell-words`, `mime_guess`, `percent-encoding`, `roxmltree`, `html5gum` | locked in `Cargo.lock`                                                                     | IDs, URL parsing, shell-free cURL tokenization, MIME inference, URL decoding, XML/HTML parsing and formatting |
 
 ### Development-only crates
 
@@ -272,7 +272,7 @@ Collections are flat ordered request lists identified by UUIDs. `CollectionSessi
 
 ### Native Linux build/runtime libraries
 
-Wayland-only (no GTK4, libadwaita, GtkSourceView, or X11/XCB):
+Wayland-only (no X11/XCB):
 
 - Arch Linux: `wayland`, `libxkbcommon`, `fontconfig`, `freetype2`, `pkgconf` (plus `xdg-desktop-portal` at runtime)
 - Debian / Ubuntu: `libwayland-dev`, `libxkbcommon-dev`, `libfontconfig1-dev`, `libfreetype-dev`, `pkg-config` (plus `xdg-desktop-portal` at runtime)
@@ -292,20 +292,20 @@ cargo fmt --all -- --check
 cargo clippy --all-targets --all-features -- -D warnings
 cargo test
 cargo build --release
-# Release builds must not link GTK or X11 libraries (expected: no output)
-ldd target/release/pakpos | grep -E 'gtk|adwaita|gtksource|libX11|libxcb|xkbcommon-x11'
+# Release builds must not link X11 libraries (expected: no output)
+ldd target/release/pakpos | grep -E 'libX11|libxcb|xkbcommon-x11'
 ```
 
 ## 12. Where to make a change
 
-| Desired change | Primary location | Often also touches |
-| --- | --- | --- |
-| Add/change an HTTP method or validation rule | `src/models.rs`, `src/config.rs` | `net.rs`, `request_pane.rs`, `curl.rs`, `postman.rs` |
-| Add/change a request body mode | `src/models.rs`, `src/views/request_pane.rs` | `net.rs`, `storage/`, `curl.rs`, `postman.rs`, tests |
-| Change send/cancel, autosave, or collection workflow policy | `src/store.rs`, `src/session.rs` | `views/workspace.rs`, `views/tests.rs` |
-| Change header bar, sidebar, request editor, or response inspector | `src/views/{header,sidebar,request_pane,response_pane}.rs` | `views/workspace.rs`, `views/tests.rs` |
-| Change editor code folding or context menus | `src/views/folding.rs` | `views/request_pane.rs`, `views/response_pane.rs`, `views/mod.rs` |
-| Add a modal dialog or XDG file picker | `src/views/dialogs.rs` | `views/workspace.rs` or `views/request_pane.rs` |
-| Change HTTP transport or response classification/downloads | `src/net.rs`, `src/response.rs` | `models.rs`, `views/response_pane.rs` |
-| Change SQLite schema or persistence queries | `src/storage/schema.rs`, `src/storage/mod.rs` | `src/storage/tests.rs` |
-| Change cURL or Postman interchange | `src/curl.rs`, `src/postman.rs` | `tests/postman_interoperability.rs` |
+| Desired change                                                    | Primary location                                           | Often also touches                                                |
+| ----------------------------------------------------------------- | ---------------------------------------------------------- | ----------------------------------------------------------------- |
+| Add/change an HTTP method or validation rule                      | `src/models.rs`, `src/config.rs`                           | `net.rs`, `request_pane.rs`, `curl.rs`, `postman.rs`              |
+| Add/change a request body mode                                    | `src/models.rs`, `src/views/request_pane.rs`               | `net.rs`, `storage/`, `curl.rs`, `postman.rs`, tests              |
+| Change send/cancel, autosave, or collection workflow policy       | `src/store.rs`, `src/session.rs`                           | `views/workspace.rs`, `views/tests.rs`                            |
+| Change header bar, sidebar, request editor, or response inspector | `src/views/{header,sidebar,request_pane,response_pane}.rs` | `views/workspace.rs`, `views/tests.rs`                            |
+| Change editor code folding or context menus                       | `src/views/folding.rs`                                     | `views/request_pane.rs`, `views/response_pane.rs`, `views/mod.rs` |
+| Add a modal dialog or XDG file picker                             | `src/views/dialogs.rs`                                     | `views/workspace.rs` or `views/request_pane.rs`                   |
+| Change HTTP transport or response classification/downloads        | `src/net.rs`, `src/response.rs`                            | `models.rs`, `views/response_pane.rs`                             |
+| Change SQLite schema or persistence queries                       | `src/storage/schema.rs`, `src/storage/mod.rs`              | `src/storage/tests.rs`                                            |
+| Change cURL or Postman interchange                                | `src/curl.rs`, `src/postman.rs`                            | `tests/postman_interoperability.rs`                               |

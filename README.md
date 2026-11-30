@@ -92,7 +92,7 @@ Pakpos isn't trying to replace an entire enterprise API platform. It is built fo
 
 ### Why Wayland-only?
 
-Pakpos disables X11 support in `gpui-kit` and avoids GTK/X11 compatibility layers altogether to keep the binary lean, dependencies minimal, and maintenance focused on modern Linux Wayland desktops.
+Pakpos disables X11 support in `gpui-kit` and avoids X11 compatibility layers altogether to keep the binary lean, dependencies minimal, and maintenance focused on modern Linux Wayland desktops.
 
 ### Runtime requirements
 
@@ -174,7 +174,7 @@ Pakpos splits its codebase cleanly into a **GPUI-independent Rust library (`src/
 | Layer                    | Technology                                                                                      | Role in Pakpos                                                                               |
 | ------------------------ | ----------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
 | **Language**             | **Rust** (Edition 2024)                                                                         | Memory safety, zero-cost abstractions, fast native binary                                    |
-| **UI & GPU Rendering**   | **GPUI** via [`gpui-kit`](https://crates.io/crates/gpui-kit) (`component`, `assets`, `syntect`) | GPU-accelerated native Wayland UI (Vulkan/wgpu) — zero Electron, GTK, or X11                 |
+| **UI & GPU Rendering**   | **GPUI** via [`gpui-kit`](https://crates.io/crates/gpui-kit) (`component`, `assets`, `syntect`) | GPU-accelerated native Wayland UI (Vulkan/wgpu) — zero Electron or X11                       |
 | **Syntax Highlighting**  | **`syntect`** (via `gpui-kit`)                                                                  | Fast highlighting for JSON, XML, HTML, CSS, and JavaScript in editors & previews             |
 | **HTTP & TLS**           | **`reqwest`** + **`rustls`** (`ring`) + **`tokio`**                                             | Streaming HTTP/HTTPS client & multipart uploads on a dedicated `"pakpos-http"` worker thread |
 | **Local Storage**        | **SQLite** via **`rusqlite`** (`bundled`)                                                       | Embedded strict-schema database with transactional writes & lazy loading off the UI thread   |
