@@ -2,56 +2,142 @@
 
 All notable changes to this project will be documented in this file.
 
-## [Unreleased]
+## [0.5.0] - 2026-11-29
+
+### Build
+
+- Reduce release binary size
+
+### CI
+
+- Switch workflows to Wayland GPUI build dependencies
 
 ### Documentation
 
-- Update architecture, product, development, storage, and contributor documentation for
-  the Linux Wayland-only GPUI (`gpui-kit`) architecture, embedded SQLite storage, and
-  Postman v2.1 import/export.
+- Update documentation for GPUI rewrite
+- Rework readme
 
 ### Features
 
-- Rewrite the desktop frontend and state coordination layer from GTK4/libadwaita/GtkSourceView
-  to idiomatic Linux Wayland-only GPUI (`gpui-kit` with `component`, `assets`, and `syntect`,
-  omitting `x11`) backed by `Entity<WorkspaceStore>` and modular GPUI `Render` views.
-- Add embedded SQLite collection storage with transactional incremental saves,
-  lazy request loading, per-request latest eligible response persistence, and Linux
-  user-data permissions.
-- Add a header collection picker and creation dialog, Enter/blur request-name search,
-  stacked/side-by-side resizable panes, and contextual request actions for creating,
-  renaming, duplicating, deleting, and copying as cURL.
-- Autosave collection request edits on focus loss and discrete/contextual mutations
-  immediately, with flush-on-close and no explicit Save action.
-- Consolidate editable, persisted, and send-time request data into one `Request`
-  model, validated once at the network boundary before execution.
-- Classify JSON, XML, text, HTML, attachment, binary, and missing-content-type responses,
-  decode supported declared text charsets, pretty-print valid JSON, and indent single-line HTML.
-- Stream binary, attachment, and oversized (>5 MiB) text responses into safe,
-  collision-free Downloads files.
-- Import Postman Collection v2.1 files as flat native collections and export supported
-  requests at the Postman collection root via native XDG Desktop Portal file pickers.
-- Provide `syntect`-highlighted request and response `Editor` views with system light/dark
-  theme sync, line numbers, 2-space soft tabs, single-undoable-edit JSON/XML formatting,
-  language-aware code folding, and response `Ctrl+F` search with automatic fold reveal.
+- Rewrite desktop frontend to Wayland-only GPUI
+- Rework installer with colored output and progress bar
+
+### Styling
+
+- Redesign application logo
+
+## [0.4.3] - 2026-10-13
+
+### Bug Fixes
+
+- Release GTK resources and weaken UI callbacks
+- Keep folding markers visible while typing
+
+### Features
+
+- Integrate libadwaita styling and notifications
+
+## [0.4.2] - 2026-10-10
+
+### Documentation
+
+- Rewrite readme
+
+### Features
+
+- Add source editor line folding
+- Add request body formatting
+- Format single-line HTML response previews
+
+### Refactor
+
+- Centralize config and reuse reqwest methods
+
+## [0.4.1] - 2026-09-28
+
+### Features
+
+- Add Linux desktop launcher
+
+## [0.4.0] - 2026-09-27
+
+### CI
+
+- Generate latest release notes only
+
+### Documentation
+
+- Flatten readme
+- Add demo image
+
+### Features
+
+- Add install script
+- Add request response layout toggle
+- Add form and plain text request bodies
+- Add searchable response source viewer
+- Add XML request body support
+- Persist responses and stabilize selection
+
+### Styling
+
+- Compact application UI
+
+## [0.3.0-beta] - 2026-09-21
+
+### Bug Fixes
+
+- Add wgpu as default graphic backend due to tiny-skia issues
+- Clippy error
+- Improve GTK accessibility and spacing
+
+### CI
+
+- Install GtkSourceView development files
+- Update release workflow
+
+### Documentation
+
+- Update readme
+- Update readme
+- Document project architecture
+
+### Features
+
+- Implement initial GTK request workflow
+- Add cURL request sharing
+- Add multipart request support
+- Add response downloads and charset handling
+- Add autosaved SQLite collections
+- Improve request and response workspace
+- Add Postman import export and source editor
+
+### Miscellaneous Tasks
+
+- Update CHANGELOG.md for v0.2.4
+- Update deps
+
+### Refactor
+
+- Move some models and ui widget
+- Split UI and storage modules
+- Simplify collections and reduce memory allocations
 
 ### Testing
 
-- Add headless `#[gpui_kit::test]` UI integration tests covering collection/request CRUD,
-  all six body modes, formatting undo/redo, code folding, response `Ctrl+F` search,
-  cURL import/export, request cancellation, flush-on-close, and live loopback HTTP execution.
-- Add Postman v2.1 fixture import, official-schema validation, supported-field
-  round-trip, and local-server wire-equivalence coverage.
+- Increase test coverage
+- Add Postman interoperability suite
+- Add storage performance harness
 
 ## [0.2.4] - 2026-03-10
 
-### Ci
+### CI
 
 - Fix git-cliff to generate all tag changelogs
 
 ## [0.2.3] - 2026-03-10
 
-### Ci
+### CI
 
 - Fix git-cliff
 
@@ -72,6 +158,12 @@ All notable changes to this project will be documented in this file.
 - Fix broken link
 
 ## [0.2.0] - 2026-03-10
+
+### CI
+
+- Setup release workflow
+- Add test and build github action
+- Update release workflow
 
 ### Documentation
 
@@ -102,11 +194,5 @@ All notable changes to this project will be documented in this file.
 ### Refactor
 
 - Modularize project structure and add comprehensive tests
-
-### Ci
-
-- Setup release workflow
-- Add test and build github action
-- Update release workflow
 
 <!-- generated by git-cliff -->
