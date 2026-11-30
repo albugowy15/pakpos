@@ -17,12 +17,22 @@ use gpui_kit::{
 };
 use pakpos::config::APPLICATION_ID;
 
+// Extra Lucide icons not included in `gpui_kit::assets::Assets` (used for
+// rename and delete actions).
 icon_assets!(ExtraIcons, [Pencil, Trash]);
 
+/// Composite GPUI [`AssetSource`] combining `gpui-kit`'s default component
+/// [`Assets`] with only the extra Lucide icons Pakpos uses ([`ExtraIcons`]).
+///
+/// GPUI accepts a single asset source, and composing these two avoids embedding
+/// the entire `AllAssets` icon catalog in the binary while keeping all built-in
+/// `gpui-kit` component icons available.
 struct PakposAssets;
 
 impl AssetSource for PakposAssets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        // Check `ExtraIcons` first: it returns `Ok(None)` on a miss, whereas
+        // `Assets::load` returns `Err` for paths outside the default bundle.
         if let Some(data) = ExtraIcons.load(path)? {
             return Ok(Some(data));
         }
