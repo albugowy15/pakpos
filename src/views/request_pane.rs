@@ -5,8 +5,9 @@
 use std::path::PathBuf;
 
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, EventEmitter, Focusable as _, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, SharedString, Styled as _, Subscription, Window,
+    App, AppContext as _, Context, Div, Entity, EventEmitter, Focusable as _,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString, Styled as _,
+    Subscription, Window,
     assets::IconName as LucideIcon,
     component::{
         ActiveTheme as _, Disableable as _, IconName, WindowExt as _,
@@ -15,7 +16,7 @@ use gpui_kit::{
         h_flex,
         input::{Editor, EditorState, Input, InputEvent, InputState, TabSize},
         menu::PopupMenuItem,
-        scroll::ScrollableElement as _,
+        scroll::{Scrollable, ScrollableElement as _},
         select::{SearchableVec, Select, SelectEvent, SelectItem, SelectState},
         tab::{Tab, TabBar},
         v_flex,
@@ -763,86 +764,68 @@ impl RequestPaneView {
 
     fn render_headers_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let mono_font = cx.theme().mono_font_family.clone();
-        v_flex()
-            .size_full()
-            .p_3()
-            .gap_3()
-            .child(
-                div()
-                    .id("headers-rows-scroll")
-                    .flex_1()
-                    .min_h_0()
+        v_flex().size_full().p_3().child(render_key_value_list(
+            "headers-rows-scroll",
+            !self.headers.is_empty(),
+            self.headers.iter().map(|row| {
+                let row_id = row.id;
+                let enabled = row.enabled;
+                h_flex()
+                    .id(("header-row", row_id as usize))
                     .w_full()
-                    .overflow_y_scrollbar()
+                    .items_center()
+                    .gap_2()
                     .child(
-                        v_flex()
-                            .w_full()
-                            .gap_2()
-                            .children(self.headers.iter().map(|row| {
-                                let row_id = row.id;
-                                let enabled = row.enabled;
-                                h_flex()
-                                    .id(("header-row", row_id as usize))
-                                    .w_full()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        Checkbox::new(("header-enabled", row_id as usize))
-                                            .checked(enabled)
-                                            .tooltip("Send this header")
-                                            .accessibility_label("Send this header")
-                                            .on_click(cx.listener(move |this, checked, _, cx| {
-                                                if let Some(item) =
-                                                    this.headers.iter_mut().find(|r| r.id == row_id)
-                                                {
-                                                    item.enabled = *checked;
-                                                    cx.emit(RequestPaneEvent::AutosaveRequested);
-                                                    cx.notify();
-                                                }
-                                            })),
-                                    )
-                                    .child(
-                                        div().flex_1().min_w_0().child(
-                                            Input::new(&row.name)
-                                                .font_family(mono_font.clone())
-                                                .aria_label("Header name"),
-                                        ),
-                                    )
-                                    .child(
-                                        div().flex_1().min_w_0().child(
-                                            Input::new(&row.value)
-                                                .font_family(mono_font.clone())
-                                                .aria_label("Header value"),
-                                        ),
-                                    )
-                                    .child(
-                                        Button::new(("header-remove", row_id as usize))
-                                            .ghost()
-                                            .icon(LucideIcon::Trash)
-                                            .tooltip("Remove header")
-                                            .accessibility_label("Remove header")
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.headers.retain(|r| r.id != row_id);
-                                                cx.emit(RequestPaneEvent::AutosaveRequested);
-                                                cx.notify();
-                                            })),
-                                    )
+                        Checkbox::new(("header-enabled", row_id as usize))
+                            .checked(enabled)
+                            .tooltip("Send this header")
+                            .accessibility_label("Send this header")
+                            .on_click(cx.listener(move |this, checked, _, cx| {
+                                if let Some(item) = this.headers.iter_mut().find(|r| r.id == row_id)
+                                {
+                                    item.enabled = *checked;
+                                    cx.emit(RequestPaneEvent::AutosaveRequested);
+                                    cx.notify();
+                                }
                             })),
-                    ),
-            )
-            .child(
-                h_flex().pt_1().child(
-                    Button::new("add-header")
-                        .outline()
-                        .icon(IconName::Plus)
-                        .label("Add header")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.push_header_row(true, "", "", window, cx);
-                            cx.emit(RequestPaneEvent::AutosaveRequested);
-                            cx.notify();
-                        })),
-                ),
-            )
+                    )
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            Input::new(&row.name)
+                                .font_family(mono_font.clone())
+                                .aria_label("Header name"),
+                        ),
+                    )
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            Input::new(&row.value)
+                                .font_family(mono_font.clone())
+                                .aria_label("Header value"),
+                        ),
+                    )
+                    .child(
+                        Button::new(("header-remove", row_id as usize))
+                            .ghost()
+                            .icon(LucideIcon::Trash)
+                            .tooltip("Remove header")
+                            .accessibility_label("Remove header")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.headers.retain(|r| r.id != row_id);
+                                cx.emit(RequestPaneEvent::AutosaveRequested);
+                                cx.notify();
+                            })),
+                    )
+            }),
+            Button::new("add-header")
+                .outline()
+                .icon(IconName::Plus)
+                .label("Add header")
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.push_header_row(true, "", "", window, cx);
+                    cx.emit(RequestPaneEvent::AutosaveRequested);
+                    cx.notify();
+                })),
+        ))
     }
 
     fn render_body_editor(
@@ -918,213 +901,166 @@ impl RequestPaneView {
 
     fn render_form_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let mono_font = cx.theme().mono_font_family.clone();
-        v_flex()
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .gap_3()
-            .child(
-                div()
-                    .id("form-rows-scroll")
-                    .flex_1()
-                    .min_h_0()
+        render_key_value_list(
+            "form-rows-scroll",
+            !self.form_rows.is_empty(),
+            self.form_rows.iter().map(|row| {
+                let row_id = row.id;
+                let enabled = row.enabled;
+                h_flex()
+                    .id(("form-row", row_id as usize))
                     .w_full()
-                    .overflow_y_scrollbar()
+                    .items_center()
+                    .gap_2()
                     .child(
-                        v_flex()
-                            .w_full()
-                            .gap_2()
-                            .children(self.form_rows.iter().map(|row| {
-                                let row_id = row.id;
-                                let enabled = row.enabled;
-                                h_flex()
-                                    .id(("form-row", row_id as usize))
-                                    .w_full()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        Checkbox::new(("form-enabled", row_id as usize))
-                                            .checked(enabled)
-                                            .tooltip("Send this form field")
-                                            .accessibility_label("Send this form field")
-                                            .on_click(cx.listener(move |this, checked, _, cx| {
-                                                if let Some(item) = this
-                                                    .form_rows
-                                                    .iter_mut()
-                                                    .find(|r| r.id == row_id)
-                                                {
-                                                    item.enabled = *checked;
-                                                    cx.emit(RequestPaneEvent::AutosaveRequested);
-                                                    cx.notify();
-                                                }
-                                            })),
-                                    )
-                                    .child(
-                                        div().flex_1().min_w_0().child(
-                                            Input::new(&row.name)
-                                                .font_family(mono_font.clone())
-                                                .aria_label("Form field key"),
-                                        ),
-                                    )
-                                    .child(
-                                        div().flex_1().min_w_0().child(
-                                            Input::new(&row.value)
-                                                .font_family(mono_font.clone())
-                                                .aria_label("Form field value"),
-                                        ),
-                                    )
-                                    .child(
-                                        Button::new(("form-remove", row_id as usize))
-                                            .ghost()
-                                            .icon(LucideIcon::Trash)
-                                            .tooltip("Remove form field")
-                                            .accessibility_label("Remove form field")
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.form_rows.retain(|r| r.id != row_id);
-                                                cx.emit(RequestPaneEvent::AutosaveRequested);
-                                                cx.notify();
-                                            })),
-                                    )
+                        Checkbox::new(("form-enabled", row_id as usize))
+                            .checked(enabled)
+                            .tooltip("Send this form field")
+                            .accessibility_label("Send this form field")
+                            .on_click(cx.listener(move |this, checked, _, cx| {
+                                if let Some(item) =
+                                    this.form_rows.iter_mut().find(|r| r.id == row_id)
+                                {
+                                    item.enabled = *checked;
+                                    cx.emit(RequestPaneEvent::AutosaveRequested);
+                                    cx.notify();
+                                }
                             })),
-                    ),
-            )
-            .child(
-                h_flex().pt_1().child(
-                    Button::new("add-form-field")
-                        .outline()
-                        .icon(IconName::Plus)
-                        .label("Add field")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.push_form_row(true, "", "", window, cx);
-                            cx.emit(RequestPaneEvent::AutosaveRequested);
-                            cx.notify();
-                        })),
-                ),
-            )
+                    )
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            Input::new(&row.name)
+                                .font_family(mono_font.clone())
+                                .aria_label("Form field key"),
+                        ),
+                    )
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            Input::new(&row.value)
+                                .font_family(mono_font.clone())
+                                .aria_label("Form field value"),
+                        ),
+                    )
+                    .child(
+                        Button::new(("form-remove", row_id as usize))
+                            .ghost()
+                            .icon(LucideIcon::Trash)
+                            .tooltip("Remove form field")
+                            .accessibility_label("Remove form field")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.form_rows.retain(|r| r.id != row_id);
+                                cx.emit(RequestPaneEvent::AutosaveRequested);
+                                cx.notify();
+                            })),
+                    )
+            }),
+            Button::new("add-form-field")
+                .outline()
+                .icon(IconName::Plus)
+                .label("Add field")
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.push_form_row(true, "", "", window, cx);
+                    cx.emit(RequestPaneEvent::AutosaveRequested);
+                    cx.notify();
+                })),
+        )
     }
 
     fn render_multipart_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let mono_font = cx.theme().mono_font_family.clone();
-        v_flex()
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .gap_3()
-            .child(
-                div()
-                    .id("multipart-rows-scroll")
-                    .flex_1()
-                    .min_h_0()
+        render_key_value_list(
+            "multipart-rows-scroll",
+            !self.multipart_rows.is_empty(),
+            self.multipart_rows.iter().map(|row| {
+                let row_id = row.id;
+                let enabled = row.enabled;
+                let is_file = row.kind == MultipartKind::File;
+                let value_input = row.value.clone();
+                h_flex()
+                    .id(("multipart-row", row_id as usize))
                     .w_full()
-                    .overflow_y_scrollbar()
+                    .items_center()
+                    .gap_2()
                     .child(
-                        v_flex()
-                            .w_full()
-                            .gap_2()
-                            .children(self.multipart_rows.iter().map(|row| {
-                                let row_id = row.id;
-                                let enabled = row.enabled;
-                                let is_file = row.kind == MultipartKind::File;
-                                let value_input = row.value.clone();
-                                h_flex()
-                                    .id(("multipart-row", row_id as usize))
-                                    .w_full()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        Checkbox::new(("multipart-enabled", row_id as usize))
-                                            .checked(enabled)
-                                            .tooltip("Send this multipart field")
-                                            .accessibility_label("Send this multipart field")
-                                            .on_click(cx.listener(move |this, checked, _, cx| {
-                                                if let Some(item) = this
-                                                    .multipart_rows
-                                                    .iter_mut()
-                                                    .find(|r| r.id == row_id)
-                                                {
-                                                    item.enabled = *checked;
-                                                    cx.emit(RequestPaneEvent::AutosaveRequested);
-                                                    cx.notify();
-                                                }
-                                            })),
-                                    )
-                                    .child(
-                                        div().flex_1().min_w_0().child(
-                                            Input::new(&row.name)
-                                                .font_family(mono_font.clone())
-                                                .aria_label("Multipart field name"),
-                                        ),
-                                    )
-                                    .child(
-                                        div().w(px(96.)).flex_shrink_0().child(
-                                            Select::new(&row.kind_select)
-                                                .id(("multipart-kind", row_id as usize))
-                                                .accessibility_label("Multipart field type"),
-                                        ),
-                                    )
-                                    .child(
-                                        div().flex_1().min_w_0().child(
-                                            Input::new(&row.value)
-                                                .font_family(mono_font.clone())
-                                                .aria_label("Multipart field value"),
-                                        ),
-                                    )
-                                    .when(is_file, |this| {
-                                        this.child(
-                                            Button::new(("multipart-choose", row_id as usize))
-                                                .outline()
-                                                .label("Choose…")
-                                                .accessibility_label("Choose multipart file")
-                                                .on_click(cx.listener(move |_, _, window, cx| {
-                                                    let value_input = value_input.clone();
-                                                    prompt_multipart_file(
-                                                        window,
-                                                        cx,
-                                                        move |path, window, cx| {
-                                                            value_input.update(cx, |input, cx| {
-                                                                input.set_value(
-                                                                    path.to_string_lossy()
-                                                                        .into_owned(),
-                                                                    window,
-                                                                    cx,
-                                                                );
-                                                            });
-                                                            cx.emit(
-                                                                RequestPaneEvent::AutosaveRequested,
-                                                            );
-                                                        },
-                                                    );
-                                                })),
-                                        )
-                                    })
-                                    .child(
-                                        Button::new(("multipart-remove", row_id as usize))
-                                            .ghost()
-                                            .icon(LucideIcon::Trash)
-                                            .tooltip("Remove multipart field")
-                                            .accessibility_label("Remove multipart field")
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.multipart_rows.retain(|r| r.id != row_id);
-                                                cx.emit(RequestPaneEvent::AutosaveRequested);
-                                                cx.notify();
-                                            })),
-                                    )
+                        Checkbox::new(("multipart-enabled", row_id as usize))
+                            .checked(enabled)
+                            .tooltip("Send this multipart field")
+                            .accessibility_label("Send this multipart field")
+                            .on_click(cx.listener(move |this, checked, _, cx| {
+                                if let Some(item) =
+                                    this.multipart_rows.iter_mut().find(|r| r.id == row_id)
+                                {
+                                    item.enabled = *checked;
+                                    cx.emit(RequestPaneEvent::AutosaveRequested);
+                                    cx.notify();
+                                }
                             })),
-                    ),
-            )
-            .child(
-                h_flex().pt_1().child(
-                    Button::new("add-multipart-field")
-                        .outline()
-                        .icon(IconName::Plus)
-                        .label("Add field")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.push_multipart_row(true, "", MultipartKind::Text, "", window, cx);
-                            cx.emit(RequestPaneEvent::AutosaveRequested);
-                            cx.notify();
-                        })),
-                ),
-            )
+                    )
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            Input::new(&row.name)
+                                .font_family(mono_font.clone())
+                                .aria_label("Multipart field name"),
+                        ),
+                    )
+                    .child(
+                        div().w(px(96.)).flex_shrink_0().child(
+                            Select::new(&row.kind_select)
+                                .id(("multipart-kind", row_id as usize))
+                                .accessibility_label("Multipart field type"),
+                        ),
+                    )
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            Input::new(&row.value)
+                                .font_family(mono_font.clone())
+                                .aria_label("Multipart field value"),
+                        ),
+                    )
+                    .when(is_file, |this| {
+                        this.child(
+                            Button::new(("multipart-choose", row_id as usize))
+                                .outline()
+                                .label("Choose…")
+                                .accessibility_label("Choose multipart file")
+                                .on_click(cx.listener(move |_, _, window, cx| {
+                                    let value_input = value_input.clone();
+                                    prompt_multipart_file(window, cx, move |path, window, cx| {
+                                        value_input.update(cx, |input, cx| {
+                                            input.set_value(
+                                                path.to_string_lossy().into_owned(),
+                                                window,
+                                                cx,
+                                            );
+                                        });
+                                        cx.emit(RequestPaneEvent::AutosaveRequested);
+                                    });
+                                })),
+                        )
+                    })
+                    .child(
+                        Button::new(("multipart-remove", row_id as usize))
+                            .ghost()
+                            .icon(LucideIcon::Trash)
+                            .tooltip("Remove multipart field")
+                            .accessibility_label("Remove multipart field")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.multipart_rows.retain(|r| r.id != row_id);
+                                cx.emit(RequestPaneEvent::AutosaveRequested);
+                                cx.notify();
+                            })),
+                    )
+            }),
+            Button::new("add-multipart-field")
+                .outline()
+                .icon(IconName::Plus)
+                .label("Add field")
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.push_multipart_row(true, "", MultipartKind::Text, "", window, cx);
+                    cx.emit(RequestPaneEvent::AutosaveRequested);
+                    cx.notify();
+                })),
+        )
     }
 
     fn render_body_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1169,6 +1105,30 @@ impl RequestPaneView {
                 BodyMode::Multipart => self.render_multipart_tab(cx).into_any_element(),
             })
     }
+}
+
+fn render_key_value_list<R>(
+    scroll_id: &'static str,
+    has_rows: bool,
+    rows: impl IntoIterator<Item = R>,
+    add_button: Button,
+) -> Scrollable<Div>
+where
+    R: IntoElement,
+{
+    div()
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .overflow_y_scrollbar()
+        .id(scroll_id)
+        .child(
+            v_flex().w_full().gap_2().pb_1().children(rows).child(
+                h_flex()
+                    .when(has_rows, |this| this.pt_1())
+                    .child(add_button),
+            ),
+        )
 }
 
 fn build_body_editor(
@@ -1324,5 +1284,288 @@ impl Render for RequestPaneView {
                         RequestTab::Body => self.render_body_tab(cx).into_any_element(),
                     }),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::{
+        AnyWindowHandle, Bounds, ElementId, ScrollDelta, TestAppContext, WindowBounds,
+        WindowOptions, point, size, test::TestWindowExt as _,
+    };
+
+    use super::*;
+    use crate::store::StoreTarget;
+
+    fn open_request_pane(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<RequestPaneView>) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            let bounds = Bounds::centered(None, size(px(800.), px(600.)), cx);
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                ..Default::default()
+            };
+            gpui_kit::open_window(options, cx, |window, cx| {
+                window.activate_window();
+                let store = cx.new(|_| {
+                    WorkspaceStore::new(StoreTarget::Path(PathBuf::from(
+                        "pakpos-request-pane-test.sqlite3",
+                    )))
+                });
+                cx.new(|cx| RequestPaneView::new(store, window, cx))
+            })
+            .expect("open headless request pane window")
+        })
+    }
+
+    fn assert_button_directly_below_row(
+        row_bounds: Bounds<gpui_kit::Pixels>,
+        button_bounds: Bounds<gpui_kit::Pixels>,
+        context: &str,
+    ) {
+        let gap = button_bounds.top() - row_bounds.bottom();
+        assert!(
+            gap >= px(0.) && gap <= px(20.),
+            "{context}: expected add button directly below last row (gap 0..=20px), got gap {gap:?} (row bottom {:?}, button top {:?})",
+            row_bounds.bottom(),
+            button_bounds.top()
+        );
+    }
+
+    struct KeyValueEditorSpec {
+        scroll_id: &'static str,
+        add_button_id: &'static str,
+        enabled_prefix: &'static str,
+        remove_prefix: &'static str,
+        row_ids: fn(&RequestPaneView) -> Vec<u64>,
+        push_row: fn(&mut RequestPaneView, &mut Window, &mut Context<RequestPaneView>),
+    }
+
+    fn verify_add_button_tracks_last_row(
+        cx: &mut TestAppContext,
+        window: AnyWindowHandle,
+        pane: &Entity<RequestPaneView>,
+        spec: &KeyValueEditorSpec,
+    ) {
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+
+            // 1. Initial single row: button sits directly below row 1 inside the scroll container.
+            let body_select_initial = window.try_find("body-mode-select").map(|s| s.bounds());
+            let ids = (spec.row_ids)(pane.read(cx));
+            assert_eq!(ids.len(), 1);
+            let row1_id = ids[0] as usize;
+            let row1_checkbox_bounds = window.find((spec.enabled_prefix, row1_id)).bounds();
+            let row1_bounds = window.find((spec.remove_prefix, row1_id)).bounds();
+            let add1 = window.find(spec.add_button_id);
+            assert!(add1.visible(), "add button must be visible with 1 row");
+            assert!(
+                add1.path().contains(&ElementId::from(spec.scroll_id)),
+                "add button should be nested inside {:?}, path was {:?}",
+                spec.scroll_id,
+                add1.path()
+            );
+            assert!(
+                (add1.bounds().left() - row1_checkbox_bounds.left()).abs() <= px(2.),
+                "add button left ({:?}) should align with row start ({:?})",
+                add1.bounds().left(),
+                row1_checkbox_bounds.left()
+            );
+            assert_button_directly_below_row(row1_bounds, add1.bounds(), "initial single row");
+
+            // 2. Clicking the add button appends a second row and moves the button below row 2.
+            window.click(spec.add_button_id, cx);
+            window.render_frame(cx);
+            let ids = (spec.row_ids)(pane.read(cx));
+            assert_eq!(ids.len(), 2);
+            let row2_id = ids[1] as usize;
+            let row2_bounds = window.find((spec.remove_prefix, row2_id)).bounds();
+            let add2 = window.find(spec.add_button_id);
+            assert!(add2.visible());
+            assert!(row2_bounds.top() > row1_bounds.bottom());
+            assert!(add2.bounds().top() > add1.bounds().top());
+            assert_button_directly_below_row(row2_bounds, add2.bounds(), "after adding second row");
+
+            // 3. Removing the last row moves the button back directly below row 1.
+            window.click((spec.remove_prefix, row2_id), cx);
+            window.render_frame(cx);
+            assert_eq!((spec.row_ids)(pane.read(cx)).len(), 1);
+            let add_after_remove = window.find(spec.add_button_id);
+            assert_eq!(add_after_remove.bounds().top(), add1.bounds().top());
+
+            // 4. Removing the final row leaves 0 rows; button moves to the top of the empty area
+            // and clicking it inserts a row directly above the button again.
+            window.click((spec.remove_prefix, row1_id), cx);
+            window.render_frame(cx);
+            assert!((spec.row_ids)(pane.read(cx)).is_empty());
+            let add_empty = window.find(spec.add_button_id);
+            assert!(
+                add_empty.visible(),
+                "add button must remain visible with 0 rows"
+            );
+            assert!(
+                add_empty.bounds().top() < add1.bounds().top(),
+                "with 0 rows, add button ({:?}) should sit above its 1-row position ({:?})",
+                add_empty.bounds().top(),
+                add1.bounds().top()
+            );
+            assert!(
+                (add_empty.bounds().top() - row1_bounds.top()).abs() <= px(4.),
+                "with 0 rows, add button ({:?}) should align near top of rows area ({:?})",
+                add_empty.bounds().top(),
+                row1_bounds.top()
+            );
+
+            window.click(spec.add_button_id, cx);
+            window.render_frame(cx);
+            let ids = (spec.row_ids)(pane.read(cx));
+            assert_eq!(ids.len(), 1);
+            let readded_bounds = window.find((spec.remove_prefix, ids[0] as usize)).bounds();
+            let add_readded = window.find(spec.add_button_id);
+            assert_button_directly_below_row(
+                readded_bounds,
+                add_readded.bounds(),
+                "after re-adding from empty state",
+            );
+
+            // 5. Overflowing list: button stays directly below the last row and scrolls with rows.
+            pane.update(cx, |view, cx| {
+                for _ in 0..19 {
+                    (spec.push_row)(view, window, cx);
+                }
+                cx.notify();
+            });
+            window.render_frame(cx);
+
+            let ids = (spec.row_ids)(pane.read(cx));
+            assert_eq!(ids.len(), 20);
+            let first_id = ids[0] as usize;
+            let last_id = *ids.last().expect("last row") as usize;
+            let last_before_scroll = window.find((spec.remove_prefix, last_id)).bounds();
+            let add_before_scroll = window.find(spec.add_button_id);
+            assert_button_directly_below_row(
+                last_before_scroll,
+                add_before_scroll.bounds(),
+                "overflowing list before scroll",
+            );
+            assert!(
+                add_before_scroll.bounds().bottom() > px(600.),
+                "with 20 rows in a 600px window, add button ({:?}) should be below viewport fold",
+                add_before_scroll.bounds()
+            );
+
+            window.scroll(
+                (spec.enabled_prefix, first_id),
+                ScrollDelta::Pixels(point(px(0.), px(-1200.))),
+                cx,
+            );
+            window.render_frame(cx);
+
+            let last_after_scroll = window.find((spec.remove_prefix, last_id)).bounds();
+            let add_after_scroll = window.find(spec.add_button_id);
+            assert!(
+                add_after_scroll.bounds().top() < add_before_scroll.bounds().top(),
+                "scrolling should move add button up with rows (before {:?}, after {:?})",
+                add_before_scroll.bounds().top(),
+                add_after_scroll.bounds().top()
+            );
+            assert!(
+                add_after_scroll.visible(),
+                "add button should become visible after scrolling to bottom"
+            );
+            assert_button_directly_below_row(
+                last_after_scroll,
+                add_after_scroll.bounds(),
+                "overflowing list after scroll",
+            );
+
+            window.click(spec.add_button_id, cx);
+            window.render_frame(cx);
+            assert_eq!((spec.row_ids)(pane.read(cx)).len(), 21);
+
+            if let Some(expected_select_bounds) = body_select_initial {
+                let select_after = window.find("body-mode-select");
+                assert!(
+                    select_after.visible(),
+                    "body mode selector must remain visible after scrolling rows"
+                );
+                assert_eq!(
+                    select_after.bounds(),
+                    expected_select_bounds,
+                    "body mode selector must stay anchored while rows scroll"
+                );
+            }
+        })
+        .expect("verify key-value add button layout");
+    }
+
+    #[gpui_kit::test]
+    async fn headers_add_button_renders_below_last_row(cx: &mut TestAppContext) {
+        let (window, pane) = open_request_pane(cx);
+        verify_add_button_tracks_last_row(
+            cx,
+            window,
+            &pane,
+            &KeyValueEditorSpec {
+                scroll_id: "headers-rows-scroll",
+                add_button_id: "add-header",
+                enabled_prefix: "header-enabled",
+                remove_prefix: "header-remove",
+                row_ids: |view| view.headers.iter().map(|row| row.id).collect(),
+                push_row: |view, window, cx| view.push_header_row(true, "", "", window, cx),
+            },
+        );
+    }
+
+    #[gpui_kit::test]
+    async fn form_urlencoded_add_button_renders_below_last_row(cx: &mut TestAppContext) {
+        let (window, pane) = open_request_pane(cx);
+        cx.update_window(window, |_, window, cx| {
+            pane.update(cx, |view, cx| {
+                view.show_body_tab(cx);
+                view.set_body_mode_for_test(BodyMode::FormUrlEncoded, window, cx);
+            });
+        })
+        .expect("switch to form urlencoded body mode");
+        verify_add_button_tracks_last_row(
+            cx,
+            window,
+            &pane,
+            &KeyValueEditorSpec {
+                scroll_id: "form-rows-scroll",
+                add_button_id: "add-form-field",
+                enabled_prefix: "form-enabled",
+                remove_prefix: "form-remove",
+                row_ids: |view| view.form_rows.iter().map(|row| row.id).collect(),
+                push_row: |view, window, cx| view.push_form_row(true, "", "", window, cx),
+            },
+        );
+    }
+
+    #[gpui_kit::test]
+    async fn multipart_add_button_renders_below_last_row(cx: &mut TestAppContext) {
+        let (window, pane) = open_request_pane(cx);
+        cx.update_window(window, |_, window, cx| {
+            pane.update(cx, |view, cx| {
+                view.show_body_tab(cx);
+                view.set_body_mode_for_test(BodyMode::Multipart, window, cx);
+            });
+        })
+        .expect("switch to multipart body mode");
+        verify_add_button_tracks_last_row(
+            cx,
+            window,
+            &pane,
+            &KeyValueEditorSpec {
+                scroll_id: "multipart-rows-scroll",
+                add_button_id: "add-multipart-field",
+                enabled_prefix: "multipart-enabled",
+                remove_prefix: "multipart-remove",
+                row_ids: |view| view.multipart_rows.iter().map(|row| row.id).collect(),
+                push_row: |view, window, cx| {
+                    view.push_multipart_row(true, "", MultipartKind::Text, "", window, cx);
+                },
+            },
+        );
     }
 }
