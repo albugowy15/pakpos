@@ -16,8 +16,7 @@ use std::{
 };
 
 use crate::models::{
-    FormField, HeaderRow, Method, MultipartField, MultipartValue, Request, RequestBody,
-    parse_supported_method,
+    KeyValue, Method, MultipartField, MultipartValue, Request, RequestBody, parse_supported_method,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,9 +50,11 @@ pub fn to_command(request: impl Borrow<Request>) -> Result<String, CurlError> {
     let mut command = format!("curl --request {} --url ", request.method);
     shell_quote_into(&mut command, request.url.trim());
 
-    for header in request.headers.iter().filter(|header| {
-        header.enabled && !(header.name.trim().is_empty() && header.value.is_empty())
-    }) {
+    for header in request
+        .headers
+        .iter()
+        .filter(|header| header.enabled && !header.is_blank_header())
+    {
         command.push_str(" --header ");
         let value = if header.value.is_empty() {
             format!("{};", header.name)
@@ -65,7 +66,7 @@ pub fn to_command(request: impl Borrow<Request>) -> Result<String, CurlError> {
 
     let has_content_type = request.headers.iter().any(|header| {
         header.enabled
-            && !(header.name.trim().is_empty() && header.value.is_empty())
+            && !header.is_blank_header()
             && header.name.eq_ignore_ascii_case("content-type")
     });
     let generated_content_type = match &request.body {
@@ -90,7 +91,7 @@ pub fn to_command(request: impl Borrow<Request>) -> Result<String, CurlError> {
             let mut serializer = url::form_urlencoded::Serializer::new(String::new());
             for field in fields
                 .iter()
-                .filter(|field| field.enabled && !(field.name.is_empty() && field.value.is_empty()))
+                .filter(|field| field.enabled && !field.is_blank_field())
             {
                 serializer.append_pair(&field.name, &field.value);
             }
@@ -304,7 +305,7 @@ pub fn from_command(command: &str) -> Result<CurlImport, CurlError> {
         {
             RequestBody::FormUrlEncoded(
                 url::form_urlencoded::parse(text.as_bytes())
-                    .map(|(name, value)| FormField::enabled(name, value))
+                    .map(|(name, value)| KeyValue::enabled(name, value))
                     .collect(),
             )
         } else {
@@ -353,7 +354,7 @@ fn parse_method(value: &str) -> Result<Method, CurlError> {
         .map_err(|_| CurlError::new(format!("Pakpos does not support the {value} method.")))
 }
 
-fn parse_header(value: &str) -> Result<HeaderRow, CurlError> {
+fn parse_header(value: &str) -> Result<KeyValue, CurlError> {
     if value.starts_with('@') {
         return Err(CurlError::new(
             "Header files are not supported. Paste the header values directly.",
@@ -365,10 +366,10 @@ fn parse_header(value: &str) -> Result<HeaderRow, CurlError> {
                 "The cURL header ‘{name}:’ suppresses an automatic header, which Pakpos cannot import safely. Use ‘{name};’ to send an empty value."
             )));
         }
-        return Ok(HeaderRow::enabled(name.trim(), value.trim_start()));
+        return Ok(KeyValue::enabled(name.trim(), value.trim_start()));
     }
     if let Some(name) = value.strip_suffix(';') {
-        return Ok(HeaderRow::enabled(name.trim(), ""));
+        return Ok(KeyValue::enabled(name.trim(), ""));
     }
     Err(CurlError::new(format!(
         "The cURL header ‘{value}’ must contain a colon."
@@ -482,12 +483,12 @@ fn set_url(url: &mut Option<String>, value: &str) -> Result<(), CurlError> {
     Ok(())
 }
 
-fn add_header_if_missing(headers: &mut Vec<HeaderRow>, name: &str, value: &str) {
+fn add_header_if_missing(headers: &mut Vec<KeyValue>, name: &str, value: &str) {
     if !headers
         .iter()
         .any(|header| header.name.eq_ignore_ascii_case(name))
     {
-        headers.push(HeaderRow::enabled(name, value));
+        headers.push(KeyValue::enabled(name, value));
     }
 }
 
@@ -612,9 +613,9 @@ mod tests {
             method: Method::PUT,
             url: "https://example.com/people?name=O'Reilly".to_owned(),
             headers: vec![
-                HeaderRow::enabled("X-Tag", "one"),
-                HeaderRow::enabled("X-Tag", "two"),
-                HeaderRow {
+                KeyValue::enabled("X-Tag", "one"),
+                KeyValue::enabled("X-Tag", "two"),
+                KeyValue {
                     enabled: false,
                     name: "X-Skip".to_owned(),
                     value: "hidden".to_owned(),
@@ -630,7 +631,7 @@ mod tests {
         assert_eq!(&imported.request.headers[..2], &request.headers[..2]);
         assert_eq!(
             imported.request.headers[2],
-            HeaderRow::enabled("Content-Type", "application/json")
+            KeyValue::enabled("Content-Type", "application/json")
         );
         assert_eq!(imported.request.body, request.body);
     }
@@ -656,8 +657,8 @@ mod tests {
         assert_eq!(
             form.request.body,
             RequestBody::FormUrlEncoded(vec![
-                FormField::enabled("name", "Pakpos"),
-                FormField::enabled("tag", "one two"),
+                KeyValue::enabled("name", "Pakpos"),
+                KeyValue::enabled("tag", "one two"),
             ])
         );
 
@@ -683,7 +684,7 @@ mod tests {
     fn exports_default_content_types_for_textual_bodies() {
         for (body, expected_content_type) in [
             (
-                RequestBody::FormUrlEncoded(vec![FormField::enabled("name", "Pakpos")]),
+                RequestBody::FormUrlEncoded(vec![KeyValue::enabled("name", "Pakpos")]),
                 "application/x-www-form-urlencoded",
             ),
             (RequestBody::Text("hello".to_owned()), "text/plain"),
@@ -708,7 +709,7 @@ mod tests {
         let request = Request {
             method: Method::GET,
             url: "https://example.com".to_owned(),
-            headers: vec![HeaderRow::enabled("X-Empty", "")],
+            headers: vec![KeyValue::enabled("X-Empty", "")],
             body: RequestBody::None,
         };
         let command = to_command(request).unwrap();

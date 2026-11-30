@@ -1,4 +1,4 @@
-//! Explicit formatting of textual request bodies, independent of GTK.
+//! Explicit formatting of textual request bodies, independent of GPUI.
 
 use std::fmt;
 

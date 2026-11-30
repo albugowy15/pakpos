@@ -9,7 +9,7 @@ use std::{
 
 use pakpos::{
     collections::CollectionRequest,
-    models::{FormField, HeaderRow, MultipartField, MultipartValue, Request, RequestBody},
+    models::{KeyValue, MultipartField, MultipartValue, Request, RequestBody},
     net,
     postman::{self, ImportedCollection},
 };
@@ -35,8 +35,8 @@ fn import_fixture() -> ImportedCollection {
 fn assert_same_supported_requests(left: &[CollectionRequest], right: &[CollectionRequest]) {
     assert_eq!(left.len(), right.len());
     for (left, right) in left.iter().zip(right) {
-        assert_eq!(left.node.name, right.node.name);
-        assert_eq!(left.node.position, right.node.position);
+        assert_eq!(left.summary.name, right.summary.name);
+        assert_eq!(left.summary.position, right.summary.position);
         assert_eq!(left.request, right.request);
     }
 }
@@ -50,7 +50,7 @@ fn representative_fixture_imports_the_supported_subset() {
         imported
             .requests
             .iter()
-            .map(|request| request.node.name.as_str())
+            .map(|request| request.summary.name.as_str())
             .collect::<Vec<_>>(),
         [
             "Send JSON",
@@ -68,14 +68,14 @@ fn representative_fixture_imports_the_supported_subset() {
     assert_eq!(
         json.headers,
         [
-            HeaderRow::enabled("X-Trace", "first"),
-            HeaderRow::enabled("X-Trace", "second"),
-            HeaderRow {
+            KeyValue::enabled("X-Trace", "first"),
+            KeyValue::enabled("X-Trace", "second"),
+            KeyValue {
                 enabled: false,
                 name: "X-Trace".to_owned(),
                 value: "disabled".to_owned(),
             },
-            HeaderRow::enabled("Authorization", "Bearer manual-token"),
+            KeyValue::enabled("Authorization", "Bearer manual-token"),
         ]
     );
     assert_eq!(
@@ -102,7 +102,7 @@ fn representative_fixture_imports_the_supported_subset() {
     );
     assert_eq!(
         imported.requests[2].request.body,
-        RequestBody::FormUrlEncoded(vec![FormField::enabled("name", "Pakpos")])
+        RequestBody::FormUrlEncoded(vec![KeyValue::enabled("name", "Pakpos")])
     );
     assert_eq!(imported.requests[3].request.body, RequestBody::None);
 }

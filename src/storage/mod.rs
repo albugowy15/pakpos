@@ -1,18 +1,18 @@
-//! SQLite persistence adapter for collections and requests.
+//! SQLite persistence adapter for collections, requests, per-mode bodies, and responses.
 //!
 //! [`CollectionStore`] owns one connection and exposes collection-level
 //! operations rather than table-specific repositories. A save validates
-//! ownership and commits its collection, node, request, header, form, multipart,
-//! and deletion changes in one transaction, so callers never observe partial state.
+//! ownership and commits its collection, request, field, body, and deletion
+//! changes in one transaction, so callers never observe partial state.
 //!
 //! Normal reads are deliberately lazy: collection lists return summaries,
-//! request lists return nodes plus method metadata, and full request details are
-//! loaded only when selected. Complete collection snapshots are reserved for
-//! explicit interchange export. File-backed stores enable foreign keys, use a
-//! bounded busy timeout, and restrict managed paths because persisted requests
-//! may contain credentials.
+//! request lists read lightweight metadata from `requests` without touching
+//! `request_bodies` or `request_fields`, and full request details load only
+//! when selected. Switching body modes updates `requests.body_mode` and loads
+//! that mode's persisted content from SQLite without losing inactive modes.
 
 use std::{
+    collections::HashSet,
     env, fs,
     os::unix::{
         ffi::{OsStrExt, OsStringExt},
@@ -25,18 +25,17 @@ use std::{
 #[cfg(feature = "storage-profiling")]
 use std::cell::Cell;
 
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
-
+use rusqlite::{Connection, OptionalExtension, Transaction, params, types::ValueRef};
 use uuid::Uuid;
 
 #[cfg(feature = "storage-profiling")]
 use rusqlite::trace::{TraceEvent, TraceEventCodes};
 
 use crate::{
-    collections::{CollectionNode, CollectionRequest, CollectionSummary},
+    collections::{CollectionRequest, CollectionSummary, RequestSummary},
     config::STORAGE_BUSY_TIMEOUT,
     models::{
-        FormField, HeaderRow, Method, MultipartField, MultipartValue, Request, RequestBody,
+        BodyMode, KeyValue, Method, MultipartField, MultipartValue, Request, RequestBody,
         parse_supported_method,
     },
     response::{ResponseBody, ResponseData, ResponseHeader, ResponseTextKind},
@@ -238,15 +237,14 @@ impl CollectionStore {
         Ok(())
     }
 
-    pub fn list_requests(&self, collection_id: Uuid) -> Result<Vec<CollectionNode>, StorageError> {
+    pub fn list_requests(&self, collection_id: Uuid) -> Result<Vec<RequestSummary>, StorageError> {
         let mut statement = self
             .connection
             .prepare(
-                "SELECT n.id, n.name, n.position, r.method
-                 FROM collection_nodes AS n
-                 LEFT JOIN requests AS r ON r.node_id = n.id
-                 WHERE n.collection_id = ?1
-                 ORDER BY n.position, n.id",
+                "SELECT id, name, position, method
+                 FROM requests
+                 WHERE collection_id = ?1
+                 ORDER BY position, id",
             )
             .map_err(StorageError::Database)?;
         let rows = statement
@@ -255,33 +253,31 @@ impl CollectionStore {
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
                     row.get::<_, u32>(2)?,
-                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, String>(3)?,
                 ))
             })
             .map_err(StorageError::Database)?;
 
         rows.map(|row| {
             let (id, name, position, method) = row.map_err(StorageError::Database)?;
-            Ok(CollectionNode {
+            Ok(RequestSummary {
                 id: parse_uuid(&id)?,
                 collection_id,
                 name,
                 position,
-                method: method.as_deref().map(parse_http_method).transpose()?,
+                method: parse_http_method(&method)?,
             })
         })
         .collect()
     }
 
     pub fn load_request(&self, request_id: Uuid) -> Result<CollectionRequest, StorageError> {
-        let request = self
+        let row = self
             .connection
             .query_row(
-                "SELECT n.collection_id, n.name, n.position,
-                        r.method, r.url, r.body_mode, r.json_body
-                 FROM collection_nodes n
-                 JOIN requests r ON r.node_id = n.id
-                 WHERE n.id = ?1",
+                "SELECT collection_id, name, position, method, url, body_mode
+                 FROM requests
+                 WHERE id = ?1",
                 [SqlId::new(request_id)],
                 |row| {
                     Ok((
@@ -291,7 +287,6 @@ impl CollectionStore {
                         row.get::<_, String>(3)?,
                         row.get::<_, String>(4)?,
                         row.get::<_, String>(5)?,
-                        row.get::<_, Option<String>>(6)?,
                     ))
                 },
             )
@@ -299,51 +294,22 @@ impl CollectionStore {
             .map_err(StorageError::Database)?
             .ok_or(StorageError::RequestNotFound(request_id))?;
 
-        let (collection_id, name, position, method, url, body_mode, json) = request;
-
-        let mut header_statement = self
-            .connection
-            .prepare(
-                "SELECT enabled, name, value FROM request_headers
-                 WHERE request_id = ?1 ORDER BY position",
-            )
-            .map_err(StorageError::Database)?;
-        let headers = header_statement
-            .query_map([SqlId::new(request_id)], |row| {
-                Ok(HeaderRow {
-                    enabled: row.get(0)?,
-                    name: row.get(1)?,
-                    value: row.get(2)?,
-                })
-            })
-            .map_err(StorageError::Database)?
-            .map(|row| row.map_err(StorageError::Database))
-            .collect::<Result<Vec<_>, _>>()?;
-
-        let body = match body_mode.as_str() {
-            "none" => RequestBody::None,
-            "json" => RequestBody::Json(json.unwrap_or_default()),
-            "xml" => RequestBody::Xml(json.unwrap_or_default()),
-            "form_urlencoded" => {
-                RequestBody::FormUrlEncoded(self.load_form_urlencoded_fields(request_id)?)
-            }
-            "text" => RequestBody::Text(json.unwrap_or_default()),
-            "multipart" => RequestBody::Multipart(self.load_multipart_fields(request_id)?),
-            value => {
-                return Err(StorageError::InvalidData {
-                    message: format!("request {request_id} has unknown body mode {value:?}"),
-                });
-            }
-        };
-
+        let (collection_id, name, position, method, url, body_mode_str) = row;
+        let body_mode =
+            BodyMode::parse(&body_mode_str).ok_or_else(|| StorageError::InvalidData {
+                message: format!("request {request_id} has unknown body mode {body_mode_str:?}"),
+            })?;
+        let headers = load_key_values(&self.connection, request_id, "header")?;
+        let body = load_body(&self.connection, request_id, body_mode)?;
         let method = parse_http_method(&method)?;
+
         Ok(CollectionRequest {
-            node: CollectionNode {
+            summary: RequestSummary {
                 id: request_id,
                 collection_id: parse_uuid(&collection_id)?,
                 name,
                 position,
-                method: Some(method.clone()),
+                method: method.clone(),
             },
             request: Request {
                 method,
@@ -355,12 +321,37 @@ impl CollectionStore {
         })
     }
 
+    /// Switches a persisted request's active `body_mode` and loads that mode's
+    /// saved body from SQLite without disturbing other modes' persisted bodies.
+    pub fn switch_request_body_mode(
+        &mut self,
+        request_id: Uuid,
+        mode: BodyMode,
+    ) -> Result<RequestBody, StorageError> {
+        let transaction = self
+            .connection
+            .transaction()
+            .map_err(StorageError::Database)?;
+        let changed = transaction
+            .execute(
+                "UPDATE requests SET body_mode = ?1 WHERE id = ?2",
+                params![mode.as_str(), SqlId::new(request_id)],
+            )
+            .map_err(StorageError::Database)?;
+        if changed == 0 {
+            return Err(StorageError::RequestNotFound(request_id));
+        }
+        let body = load_body(&transaction, request_id, mode)?;
+        transaction.commit().map_err(StorageError::Database)?;
+        Ok(body)
+    }
+
     pub fn load_response(&self, request_id: Uuid) -> Result<Option<ResponseData>, StorageError> {
         let stored = self
             .connection
             .query_row(
                 "SELECT status, reason, elapsed_micros, body_size,
-                        body_kind, body_text, truncated
+                        body_kind, body_text, truncated, headers_json, notices_json
                  FROM responses WHERE request_id = ?1",
                 [SqlId::new(request_id)],
                 |row| {
@@ -372,34 +363,61 @@ impl CollectionStore {
                         row.get::<_, String>(4)?,
                         row.get::<_, Option<String>>(5)?,
                         row.get::<_, bool>(6)?,
+                        row.get::<_, String>(7)?,
+                        row.get::<_, String>(8)?,
                     ))
                 },
             )
             .optional()
             .map_err(StorageError::Database)?;
-        let Some((status, reason, elapsed_micros, body_size, body_kind, body_text, truncated)) =
-            stored
+        let Some((
+            status,
+            reason,
+            elapsed_micros,
+            body_size,
+            body_kind,
+            body_text,
+            truncated,
+            headers_json,
+            notices_json,
+        )) = stored
         else {
             return Ok(None);
         };
 
-        let headers = self.load_response_headers(request_id)?;
+        let headers = serde_json::from_str::<Vec<(String, String)>>(&headers_json)
+            .map_err(|error| StorageError::InvalidData {
+                message: format!("response for request {request_id} has invalid headers: {error}"),
+            })?
+            .into_iter()
+            .map(|(name, value)| ResponseHeader { name, value })
+            .collect();
         let body = match body_kind.as_str() {
             "empty" => ResponseBody::Empty,
-            "json" | "plain" | "html" => ResponseBody::Text {
-                text: body_text.ok_or_else(|| StorageError::InvalidData {
-                    message: format!("response for request {request_id} has no text body"),
-                })?,
-                kind: match body_kind.as_str() {
-                    "json" => ResponseTextKind::Json,
-                    "plain" => ResponseTextKind::Plain,
-                    "html" => ResponseTextKind::Html,
-                    _ => unreachable!(),
-                },
-                truncated,
-                saved_path: None,
-                notices: self.load_response_notices(request_id)?,
-            },
+            "json" | "plain" | "html" => {
+                let notices =
+                    serde_json::from_str::<Vec<String>>(&notices_json).map_err(|error| {
+                        StorageError::InvalidData {
+                            message: format!(
+                                "response for request {request_id} has invalid notices: {error}"
+                            ),
+                        }
+                    })?;
+                ResponseBody::Text {
+                    text: body_text.ok_or_else(|| StorageError::InvalidData {
+                        message: format!("response for request {request_id} has no text body"),
+                    })?,
+                    kind: match body_kind.as_str() {
+                        "json" => ResponseTextKind::Json,
+                        "plain" => ResponseTextKind::Plain,
+                        "html" => ResponseTextKind::Html,
+                        _ => unreachable!(),
+                    },
+                    truncated,
+                    saved_path: None,
+                    notices,
+                }
+            }
             value => {
                 return Err(StorageError::InvalidData {
                     message: format!(
@@ -423,20 +441,16 @@ impl CollectionStore {
         request_id: Uuid,
         response: Option<&ResponseData>,
     ) -> Result<bool, StorageError> {
-        let transaction = self
-            .connection
-            .transaction()
-            .map_err(StorageError::Database)?;
-        transaction
-            .execute(
-                "DELETE FROM responses WHERE request_id = ?1",
-                [SqlId::new(request_id)],
-            )
-            .map_err(StorageError::Database)?;
         let Some(response) = response.filter(|response| response.is_persistable()) else {
-            transaction.commit().map_err(StorageError::Database)?;
+            self.connection
+                .execute(
+                    "DELETE FROM responses WHERE request_id = ?1",
+                    [SqlId::new(request_id)],
+                )
+                .map_err(StorageError::Database)?;
             return Ok(false);
         };
+
         let elapsed_micros =
             i64::try_from(response.elapsed.as_micros()).map_err(|_| StorageError::InvalidData {
                 message: format!("response for request {request_id} has an excessive duration"),
@@ -465,14 +479,40 @@ impl CollectionStore {
             ),
             _ => unreachable!("non-persistable responses were filtered above"),
         };
-        let changed = transaction
+
+        let header_pairs: Vec<(&str, &str)> = response
+            .headers
+            .iter()
+            .map(|h| (h.name.as_str(), h.value.as_str()))
+            .collect();
+        let headers_json =
+            serde_json::to_string(&header_pairs).map_err(|error| StorageError::InvalidData {
+                message: format!("could not encode response headers: {error}"),
+            })?;
+        let notices_json =
+            serde_json::to_string(notices).map_err(|error| StorageError::InvalidData {
+                message: format!("could not encode response notices: {error}"),
+            })?;
+
+        let changed = self
+            .connection
             .execute(
                 "INSERT INTO responses (
                     request_id, status, reason, elapsed_micros, body_size,
-                    body_kind, body_text, truncated
+                    body_kind, body_text, truncated, headers_json, notices_json
                  )
-                 SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8
-                 FROM requests WHERE node_id = ?1",
+                 SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10
+                 FROM requests WHERE id = ?1
+                 ON CONFLICT(request_id) DO UPDATE SET
+                    status = excluded.status,
+                    reason = excluded.reason,
+                    elapsed_micros = excluded.elapsed_micros,
+                    body_size = excluded.body_size,
+                    body_kind = excluded.body_kind,
+                    body_text = excluded.body_text,
+                    truncated = excluded.truncated,
+                    headers_json = excluded.headers_json,
+                    notices_json = excluded.notices_json",
                 params![
                     SqlId::new(request_id),
                     response.status,
@@ -482,73 +522,12 @@ impl CollectionStore {
                     body_kind,
                     body_text,
                     truncated,
+                    headers_json,
+                    notices_json,
                 ],
             )
             .map_err(StorageError::Database)?;
-        if changed == 0 {
-            transaction.commit().map_err(StorageError::Database)?;
-            return Ok(false);
-        }
-        for (position, header) in response.headers.iter().enumerate() {
-            transaction
-                .execute(
-                    "INSERT INTO response_headers (request_id, position, name, value)
-                     VALUES (?1, ?2, ?3, ?4)",
-                    params![
-                        SqlId::new(request_id),
-                        position as i64,
-                        header.name,
-                        header.value,
-                    ],
-                )
-                .map_err(StorageError::Database)?;
-        }
-        for (position, notice) in notices.iter().enumerate() {
-            transaction
-                .execute(
-                    "INSERT INTO response_notices (request_id, position, notice)
-                     VALUES (?1, ?2, ?3)",
-                    params![SqlId::new(request_id), position as i64, notice],
-                )
-                .map_err(StorageError::Database)?;
-        }
-        transaction.commit().map_err(StorageError::Database)?;
-        Ok(true)
-    }
-
-    fn load_response_headers(&self, request_id: Uuid) -> Result<Vec<ResponseHeader>, StorageError> {
-        let mut statement = self
-            .connection
-            .prepare(
-                "SELECT name, value FROM response_headers
-                 WHERE request_id = ?1 ORDER BY position",
-            )
-            .map_err(StorageError::Database)?;
-        statement
-            .query_map([SqlId::new(request_id)], |row| {
-                Ok(ResponseHeader {
-                    name: row.get(0)?,
-                    value: row.get(1)?,
-                })
-            })
-            .map_err(StorageError::Database)?
-            .map(|row| row.map_err(StorageError::Database))
-            .collect()
-    }
-
-    fn load_response_notices(&self, request_id: Uuid) -> Result<Vec<String>, StorageError> {
-        let mut statement = self
-            .connection
-            .prepare(
-                "SELECT notice FROM response_notices
-                 WHERE request_id = ?1 ORDER BY position",
-            )
-            .map_err(StorageError::Database)?;
-        statement
-            .query_map([SqlId::new(request_id)], |row| row.get(0))
-            .map_err(StorageError::Database)?
-            .map(|row| row.map_err(StorageError::Database))
-            .collect()
+        Ok(changed > 0)
     }
 
     /// Loads a consistent, complete snapshot for explicit interchange export.
@@ -576,10 +555,10 @@ impl CollectionStore {
             .ok_or_else(|| StorageError::InvalidData {
                 message: format!("collection {collection_id} was not found"),
             })?;
-        let nodes = self.list_requests(collection_id)?;
-        let requests = nodes
+        let summaries = self.list_requests(collection_id)?;
+        let requests = summaries
             .into_iter()
-            .map(|node| self.load_request(node.id))
+            .map(|summary| self.load_request(summary.id))
             .collect::<Result<Vec<_>, _>>()?;
         transaction.commit().map_err(StorageError::Database)?;
         Ok((
@@ -591,85 +570,14 @@ impl CollectionStore {
         ))
     }
 
-    fn load_multipart_fields(&self, request_id: Uuid) -> Result<Vec<MultipartField>, StorageError> {
-        let mut statement = self
-            .connection
-            .prepare(
-                "SELECT enabled, name, value_kind, value FROM multipart_fields
-                 WHERE request_id = ?1 ORDER BY position",
-            )
-            .map_err(StorageError::Database)?;
-        let rows = statement
-            .query_map([SqlId::new(request_id)], |row| {
-                Ok((
-                    row.get::<_, bool>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, Vec<u8>>(3)?,
-                ))
-            })
-            .map_err(StorageError::Database)?;
-
-        rows.map(|row| {
-            let (enabled, name, kind, value) = row.map_err(StorageError::Database)?;
-            let value = match kind.as_str() {
-                "text" => MultipartValue::Text(String::from_utf8(value).map_err(|_| {
-                    StorageError::InvalidData {
-                        message: format!(
-                            "request {request_id} has a multipart text value that is not UTF-8"
-                        ),
-                    }
-                })?),
-                "file" => MultipartValue::File(bytes_to_path(value)?),
-                other => {
-                    return Err(StorageError::InvalidData {
-                        message: format!(
-                            "request {request_id} has unknown multipart value kind {other:?}"
-                        ),
-                    });
-                }
-            };
-            Ok(MultipartField {
-                enabled,
-                name,
-                value,
-            })
-        })
-        .collect()
-    }
-
-    fn load_form_urlencoded_fields(
-        &self,
-        request_id: Uuid,
-    ) -> Result<Vec<FormField>, StorageError> {
-        let mut statement = self
-            .connection
-            .prepare(
-                "SELECT enabled, name, value FROM form_urlencoded_fields
-                 WHERE request_id = ?1 ORDER BY position",
-            )
-            .map_err(StorageError::Database)?;
-        statement
-            .query_map([SqlId::new(request_id)], |row| {
-                Ok(FormField {
-                    enabled: row.get(0)?,
-                    name: row.get(1)?,
-                    value: row.get(2)?,
-                })
-            })
-            .map_err(StorageError::Database)?
-            .map(|row| row.map_err(StorageError::Database))
-            .collect()
-    }
-
     pub fn save_collection(
         &mut self,
         collection: &CollectionSummary,
-        changed_nodes: &[CollectionNode],
+        changed_summaries: &[RequestSummary],
         changed_requests: &[CollectionRequest],
-        deleted_nodes: &[Uuid],
+        deleted_requests: &[Uuid],
     ) -> Result<(), StorageError> {
-        validate_changes(collection, changed_nodes, changed_requests)?;
+        validate_changes(collection, changed_summaries, changed_requests)?;
         // One transaction is the persistence boundary for the aggregate. Header
         // replacement or a later request failure must roll back earlier writes.
         let transaction = self
@@ -679,36 +587,49 @@ impl CollectionStore {
         transaction
             .execute(
                 "INSERT INTO collections (id, name) VALUES (?1, ?2)
-                 ON CONFLICT(id) DO UPDATE SET name = excluded.name, updated_at = unixepoch()",
+                 ON CONFLICT(id) DO UPDATE SET name = excluded.name",
                 params![SqlId::new(collection.id), collection.name],
             )
             .map_err(StorageError::Database)?;
 
-        for node_id in deleted_nodes {
+        for request_id in deleted_requests {
             transaction
                 .execute(
-                    "DELETE FROM collection_nodes WHERE id = ?1 AND collection_id = ?2",
-                    params![SqlId::new(*node_id), SqlId::new(collection.id)],
+                    "DELETE FROM requests WHERE id = ?1 AND collection_id = ?2",
+                    params![SqlId::new(*request_id), SqlId::new(collection.id)],
                 )
                 .map_err(StorageError::Database)?;
         }
-        for node in changed_nodes {
-            save_node(&transaction, node)?;
-        }
+
+        let mut saved_request_ids = HashSet::with_capacity(changed_requests.len());
         for request in changed_requests {
             save_request(&transaction, request)?;
+            saved_request_ids.insert(request.summary.id);
         }
-        transaction.commit().map_err(StorageError::Database)
-    }
 
-    pub fn delete_collection(&mut self, collection_id: Uuid) -> Result<bool, StorageError> {
-        self.connection
-            .execute(
-                "DELETE FROM collections WHERE id = ?1",
-                [SqlId::new(collection_id)],
-            )
-            .map(|changed| changed != 0)
-            .map_err(StorageError::Database)
+        for summary in changed_summaries {
+            if saved_request_ids.contains(&summary.id) {
+                continue;
+            }
+            let changed = transaction
+                .execute(
+                    "UPDATE requests
+                     SET name = ?1, position = ?2
+                     WHERE id = ?3 AND collection_id = ?4",
+                    params![
+                        summary.name,
+                        summary.position,
+                        SqlId::new(summary.id),
+                        SqlId::new(summary.collection_id),
+                    ],
+                )
+                .map_err(StorageError::Database)?;
+            if changed == 0 {
+                return Err(StorageError::RequestNotFound(summary.id));
+            }
+        }
+
+        transaction.commit().map_err(StorageError::Database)
     }
 
     fn ensure_default_collection(&mut self) -> Result<(), StorageError> {
@@ -745,9 +666,151 @@ pub fn default_database_path() -> Result<PathBuf, StorageError> {
         .join("pakpos.sqlite3"))
 }
 
+fn load_body(
+    connection: &Connection,
+    request_id: Uuid,
+    mode: BodyMode,
+) -> Result<RequestBody, StorageError> {
+    match mode {
+        BodyMode::None => Ok(RequestBody::None),
+        BodyMode::Json => Ok(RequestBody::Json(load_text_body(
+            connection, request_id, "json",
+        )?)),
+        BodyMode::Xml => Ok(RequestBody::Xml(load_text_body(
+            connection, request_id, "xml",
+        )?)),
+        BodyMode::Text => Ok(RequestBody::Text(load_text_body(
+            connection, request_id, "text",
+        )?)),
+        BodyMode::FormUrlEncoded => Ok(RequestBody::FormUrlEncoded(load_key_values(
+            connection,
+            request_id,
+            "form_urlencoded",
+        )?)),
+        BodyMode::Multipart => Ok(RequestBody::Multipart(load_multipart_fields(
+            connection, request_id,
+        )?)),
+    }
+}
+
+fn load_text_body(
+    connection: &Connection,
+    request_id: Uuid,
+    mode: &str,
+) -> Result<String, StorageError> {
+    connection
+        .query_row(
+            "SELECT content FROM request_bodies WHERE request_id = ?1 AND mode = ?2",
+            params![SqlId::new(request_id), mode],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(StorageError::Database)
+        .map(Option::unwrap_or_default)
+}
+
+fn load_key_values(
+    connection: &Connection,
+    request_id: Uuid,
+    section: &str,
+) -> Result<Vec<KeyValue>, StorageError> {
+    let mut statement = connection
+        .prepare(
+            "SELECT enabled, name, value
+             FROM request_fields
+             WHERE request_id = ?1 AND section = ?2
+             ORDER BY position",
+        )
+        .map_err(StorageError::Database)?;
+    statement
+        .query_map(params![SqlId::new(request_id), section], |row| {
+            Ok(KeyValue {
+                enabled: row.get(0)?,
+                name: row.get(1)?,
+                value: row.get(2)?,
+            })
+        })
+        .map_err(StorageError::Database)?
+        .map(|row| row.map_err(StorageError::Database))
+        .collect()
+}
+
+enum RawFieldValue {
+    Text(String),
+    Blob(Vec<u8>),
+    InvalidType,
+}
+
+fn load_multipart_fields(
+    connection: &Connection,
+    request_id: Uuid,
+) -> Result<Vec<MultipartField>, StorageError> {
+    let mut statement = connection
+        .prepare(
+            "SELECT enabled, name, value_kind, value
+             FROM request_fields
+             WHERE request_id = ?1 AND section = 'multipart'
+             ORDER BY position",
+        )
+        .map_err(StorageError::Database)?;
+    let rows = statement
+        .query_map([SqlId::new(request_id)], |row| {
+            let value = match row.get_ref(3)? {
+                ValueRef::Text(bytes) => match std::str::from_utf8(bytes) {
+                    Ok(text) => RawFieldValue::Text(text.to_owned()),
+                    Err(_) => RawFieldValue::InvalidType,
+                },
+                ValueRef::Blob(bytes) => RawFieldValue::Blob(bytes.to_vec()),
+                _ => RawFieldValue::InvalidType,
+            };
+            Ok((
+                row.get::<_, bool>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                value,
+            ))
+        })
+        .map_err(StorageError::Database)?;
+
+    rows.map(|row| {
+        let (enabled, name, kind, raw_value) = row.map_err(StorageError::Database)?;
+        let value = match (kind.as_str(), raw_value) {
+            ("text", RawFieldValue::Text(text)) => MultipartValue::Text(text),
+            ("file", RawFieldValue::Blob(bytes)) => MultipartValue::File(bytes_to_path(bytes)),
+            ("text", _) => {
+                return Err(StorageError::InvalidData {
+                    message: format!(
+                        "request {request_id} has a multipart text value that is not UTF-8 text"
+                    ),
+                });
+            }
+            ("file", _) => {
+                return Err(StorageError::InvalidData {
+                    message: format!(
+                        "request {request_id} has a multipart file value that is not a blob"
+                    ),
+                });
+            }
+            (other, _) => {
+                return Err(StorageError::InvalidData {
+                    message: format!(
+                        "request {request_id} has unknown multipart value kind {other:?}"
+                    ),
+                });
+            }
+        };
+        Ok(MultipartField {
+            enabled,
+            name,
+            value,
+        })
+    })
+    .collect()
+}
+
 fn validate_changes(
     collection: &CollectionSummary,
-    nodes: &[CollectionNode],
+    summaries: &[RequestSummary],
     requests: &[CollectionRequest],
 ) -> Result<(), StorageError> {
     if collection.name.trim().is_empty() {
@@ -755,164 +818,192 @@ fn validate_changes(
             message: "a collection name cannot be empty".to_owned(),
         });
     }
-    for node in nodes {
-        if node.collection_id != collection.id {
+    for summary in summaries {
+        if summary.collection_id != collection.id {
             return Err(StorageError::InvalidData {
-                message: format!("node {} does not belong to this collection", node.id),
+                message: format!("request {} does not belong to this collection", summary.id),
             });
         }
-        if node.name.trim().is_empty() {
+        if summary.name.trim().is_empty() {
             return Err(StorageError::InvalidData {
-                message: format!("node {} has an empty name", node.id),
+                message: format!("request {} has an empty name", summary.id),
             });
         }
     }
     for request in requests {
-        if request.node.collection_id != collection.id {
+        if request.summary.collection_id != collection.id {
             return Err(StorageError::InvalidData {
                 message: format!(
                     "request {} does not belong to this collection",
-                    request.node.id
+                    request.summary.id
                 ),
             });
         }
-        if request.node.name.trim().is_empty() {
+        if request.summary.name.trim().is_empty() {
             return Err(StorageError::InvalidData {
-                message: format!("request {} has an empty name", request.node.id),
+                message: format!("request {} has an empty name", request.summary.id),
             });
         }
     }
     Ok(())
 }
 
-fn save_node(transaction: &Transaction<'_>, node: &CollectionNode) -> Result<(), StorageError> {
-    transaction
-        .execute(
-            "INSERT INTO collection_nodes
-                (id, collection_id, name, position)
-             VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(id) DO UPDATE SET
-                collection_id = excluded.collection_id,
-                name = excluded.name,
-                position = excluded.position",
-            params![
-                SqlId::new(node.id),
-                SqlId::new(node.collection_id),
-                node.name,
-                node.position,
-            ],
-        )
-        .map(|_| ())
-        .map_err(StorageError::Database)
-}
-
 fn save_request(
     transaction: &Transaction<'_>,
     request: &CollectionRequest,
 ) -> Result<(), StorageError> {
-    let (body_mode, json_body) = match &request.request.body {
-        RequestBody::None => ("none", None),
-        RequestBody::Json(body) => ("json", Some(body.as_str())),
-        RequestBody::Xml(body) => ("xml", Some(body.as_str())),
-        RequestBody::FormUrlEncoded(_) => ("form_urlencoded", None),
-        RequestBody::Text(body) => ("text", Some(body.as_str())),
-        RequestBody::Multipart(_) => ("multipart", None),
-    };
+    let request_id = SqlId::new(request.summary.id);
+    let body_mode = request.request.body.mode();
     transaction
         .execute(
-            "INSERT INTO requests (node_id, method, url, body_mode, json_body)
-             VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(node_id) DO UPDATE SET
+            "INSERT INTO requests (id, collection_id, name, position, method, url, body_mode)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(id) DO UPDATE SET
+                collection_id = excluded.collection_id,
+                name = excluded.name,
+                position = excluded.position,
                 method = excluded.method,
                 url = excluded.url,
-                body_mode = excluded.body_mode,
-                json_body = excluded.json_body",
+                body_mode = excluded.body_mode",
             params![
-                SqlId::new(request.node.id),
+                request_id,
+                SqlId::new(request.summary.collection_id),
+                request.summary.name,
+                request.summary.position,
                 request.request.method.as_str(),
                 request.request.url,
-                body_mode,
-                json_body,
+                body_mode.as_str(),
             ],
         )
         .map_err(StorageError::Database)?;
 
-    let request_id = SqlId::new(request.node.id);
-    transaction
-        .execute(
-            "DELETE FROM request_headers WHERE request_id = ?1",
-            [&request_id],
-        )
-        .map_err(StorageError::Database)?;
-    for (position, header) in request.request.headers.iter().enumerate() {
+    replace_key_values(transaction, &request_id, "header", &request.request.headers)?;
+
+    // Persist only the active body mode so inactive modes' saved drafts stay intact.
+    match &request.request.body {
+        RequestBody::None => {}
+        RequestBody::Json(content) => {
+            save_text_body(transaction, &request_id, "json", content)?;
+        }
+        RequestBody::Xml(content) => {
+            save_text_body(transaction, &request_id, "xml", content)?;
+        }
+        RequestBody::Text(content) => {
+            save_text_body(transaction, &request_id, "text", content)?;
+        }
+        RequestBody::FormUrlEncoded(fields) => {
+            replace_key_values(transaction, &request_id, "form_urlencoded", fields)?;
+        }
+        RequestBody::Multipart(fields) => {
+            replace_multipart_fields(transaction, &request_id, fields)?;
+        }
+    }
+    Ok(())
+}
+
+fn save_text_body(
+    transaction: &Transaction<'_>,
+    request_id: &SqlId,
+    mode: &str,
+    content: &str,
+) -> Result<(), StorageError> {
+    if content.is_empty() {
         transaction
             .execute(
-                "INSERT INTO request_headers
-                    (request_id, position, enabled, name, value)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                "DELETE FROM request_bodies WHERE request_id = ?1 AND mode = ?2",
+                params![request_id, mode],
+            )
+            .map_err(StorageError::Database)?;
+    } else {
+        transaction
+            .execute(
+                "INSERT INTO request_bodies (request_id, mode, content)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(request_id, mode) DO UPDATE SET content = excluded.content",
+                params![request_id, mode, content],
+            )
+            .map_err(StorageError::Database)?;
+    }
+    Ok(())
+}
+
+fn replace_key_values(
+    transaction: &Transaction<'_>,
+    request_id: &SqlId,
+    section: &str,
+    rows: &[KeyValue],
+) -> Result<(), StorageError> {
+    transaction
+        .execute(
+            "DELETE FROM request_fields WHERE request_id = ?1 AND section = ?2",
+            params![request_id, section],
+        )
+        .map_err(StorageError::Database)?;
+    for (position, row) in rows.iter().enumerate() {
+        transaction
+            .execute(
+                "INSERT INTO request_fields
+                    (request_id, section, position, enabled, name, value_kind, value)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'text', ?6)",
                 params![
                     request_id,
+                    section,
                     position as u32,
-                    header.enabled,
-                    header.name,
-                    header.value,
+                    row.enabled,
+                    row.name,
+                    row.value,
                 ],
             )
             .map_err(StorageError::Database)?;
     }
+    Ok(())
+}
 
+fn replace_multipart_fields(
+    transaction: &Transaction<'_>,
+    request_id: &SqlId,
+    fields: &[MultipartField],
+) -> Result<(), StorageError> {
     transaction
         .execute(
-            "DELETE FROM form_urlencoded_fields WHERE request_id = ?1",
-            [&request_id],
+            "DELETE FROM request_fields WHERE request_id = ?1 AND section = 'multipart'",
+            [request_id],
         )
         .map_err(StorageError::Database)?;
-    if let RequestBody::FormUrlEncoded(fields) = &request.request.body {
-        for (position, field) in fields.iter().enumerate() {
-            transaction
-                .execute(
-                    "INSERT INTO form_urlencoded_fields
-                        (request_id, position, enabled, name, value)
-                     VALUES (?1, ?2, ?3, ?4, ?5)",
-                    params![
-                        request_id,
-                        position as u32,
-                        field.enabled,
-                        field.name,
-                        field.value,
-                    ],
-                )
-                .map_err(StorageError::Database)?;
-        }
-    }
-
-    transaction
-        .execute(
-            "DELETE FROM multipart_fields WHERE request_id = ?1",
-            [&request_id],
-        )
-        .map_err(StorageError::Database)?;
-    if let RequestBody::Multipart(fields) = &request.request.body {
-        for (position, field) in fields.iter().enumerate() {
-            let (kind, value) = match &field.value {
-                MultipartValue::Text(value) => ("text", value.as_bytes()),
-                MultipartValue::File(path) => ("file", path_to_bytes(path)),
-            };
-            transaction
-                .execute(
-                    "INSERT INTO multipart_fields
-                        (request_id, position, enabled, name, value_kind, value)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                    params![
-                        request_id,
-                        position as u32,
-                        field.enabled,
-                        field.name,
-                        kind,
-                        value,
-                    ],
-                )
-                .map_err(StorageError::Database)?;
+    for (position, field) in fields.iter().enumerate() {
+        match &field.value {
+            MultipartValue::Text(value) => {
+                transaction
+                    .execute(
+                        "INSERT INTO request_fields
+                            (request_id, section, position, enabled, name, value_kind, value)
+                         VALUES (?1, 'multipart', ?2, ?3, ?4, 'text', ?5)",
+                        params![
+                            request_id,
+                            position as u32,
+                            field.enabled,
+                            field.name,
+                            value
+                        ],
+                    )
+                    .map_err(StorageError::Database)?;
+            }
+            MultipartValue::File(path) => {
+                transaction
+                    .execute(
+                        "INSERT INTO request_fields
+                            (request_id, section, position, enabled, name, value_kind, value)
+                         VALUES (?1, 'multipart', ?2, ?3, ?4, 'file', ?5)",
+                        params![
+                            request_id,
+                            position as u32,
+                            field.enabled,
+                            field.name,
+                            path_to_bytes(path),
+                        ],
+                    )
+                    .map_err(StorageError::Database)?;
+            }
         }
     }
     Ok(())
@@ -934,8 +1025,8 @@ fn path_to_bytes(path: &Path) -> &[u8] {
     path.as_os_str().as_bytes()
 }
 
-fn bytes_to_path(value: Vec<u8>) -> Result<PathBuf, StorageError> {
-    Ok(std::ffi::OsString::from_vec(value).into())
+fn bytes_to_path(value: Vec<u8>) -> PathBuf {
+    std::ffi::OsString::from_vec(value).into()
 }
 
 fn restrict_directory(path: &Path) -> Result<(), StorageError> {

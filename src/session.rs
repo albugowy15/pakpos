@@ -16,21 +16,21 @@ use std::{collections::HashMap, sync::Arc};
 use uuid::Uuid;
 
 use crate::{
-    collections::{CollectionNode, CollectionRequest, CollectionSummary},
-    models::{Method, Request},
+    collections::{CollectionRequest, CollectionSummary, RequestSummary},
+    models::{Method, Request, RequestBody},
 };
 
 #[derive(Debug, Clone)]
 struct SessionRequest {
-    node: CollectionNode,
+    summary: RequestSummary,
     request: Option<Arc<Request>>,
-    saved_node: Option<CollectionNode>,
+    saved_summary: Option<RequestSummary>,
     saved_request: Option<Arc<Request>>,
 }
 
 impl SessionRequest {
-    fn node_is_dirty(&self) -> bool {
-        self.saved_node.as_ref() != Some(&self.node)
+    fn summary_is_dirty(&self) -> bool {
+        self.saved_summary.as_ref() != Some(&self.summary)
     }
 
     fn request_is_dirty(&self) -> bool {
@@ -38,16 +38,16 @@ impl SessionRequest {
     }
 
     fn is_dirty(&self) -> bool {
-        self.node_is_dirty() || self.request_is_dirty()
+        self.summary_is_dirty() || self.request_is_dirty()
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CollectionChanges {
     pub summary: CollectionSummary,
-    pub changed_nodes: Vec<CollectionNode>,
+    pub changed_summaries: Vec<RequestSummary>,
     pub changed_requests: Vec<CollectionRequest>,
-    pub deleted_nodes: Vec<Uuid>,
+    pub deleted_requests: Vec<Uuid>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,39 +66,36 @@ pub struct RemoveRequestResult {
 #[derive(Debug, Clone)]
 pub struct CollectionSession {
     summary: CollectionSummary,
-    saved_summary: Option<CollectionSummary>,
     requests: Vec<SessionRequest>,
-    deleted_nodes: Vec<Uuid>,
+    deleted_requests: Vec<Uuid>,
     active_request: Option<Uuid>,
 }
 
 impl CollectionSession {
     pub fn empty(summary: CollectionSummary) -> Self {
         Self {
-            saved_summary: Some(summary.clone()),
             summary,
             requests: Vec::new(),
-            deleted_nodes: Vec::new(),
+            deleted_requests: Vec::new(),
             active_request: None,
         }
     }
 
-    pub fn from_requests(summary: CollectionSummary, nodes: Vec<CollectionNode>) -> Self {
-        let requests = nodes
+    pub fn from_requests(summary: CollectionSummary, summaries: Vec<RequestSummary>) -> Self {
+        let requests = summaries
             .into_iter()
-            .map(|node| SessionRequest {
-                saved_node: Some(node.clone()),
-                node,
+            .map(|summary| SessionRequest {
+                saved_summary: Some(summary.clone()),
+                summary,
                 request: None,
                 saved_request: None,
             })
             .collect::<Vec<_>>();
-        let active_request = requests.first().map(|request| request.node.id);
+        let active_request = requests.first().map(|request| request.summary.id);
         Self {
-            saved_summary: Some(summary.clone()),
             summary,
             requests,
-            deleted_nodes: Vec::new(),
+            deleted_requests: Vec::new(),
             active_request,
         }
     }
@@ -112,58 +109,55 @@ impl CollectionSession {
     }
 
     pub fn first_request(&self) -> Option<Uuid> {
-        self.requests.first().map(|request| request.node.id)
+        self.requests.first().map(|request| request.summary.id)
     }
 
     pub fn request_name(&self, request_id: Uuid) -> Option<&str> {
         self.requests
             .iter()
-            .find(|request| request.node.id == request_id)
-            .map(|request| request.node.name.as_str())
+            .find(|request| request.summary.id == request_id)
+            .map(|request| request.summary.name.as_str())
     }
 
     pub fn request(&self, request_id: Uuid) -> Option<&Request> {
         self.requests
             .iter()
-            .find(|request| request.node.id == request_id)
+            .find(|request| request.summary.id == request_id)
             .and_then(|request| request.request.as_deref())
     }
 
     pub fn shared_request(&self, request_id: Uuid) -> Option<Arc<Request>> {
         self.requests
             .iter()
-            .find(|entry| entry.node.id == request_id)
+            .find(|entry| entry.summary.id == request_id)
             .and_then(|entry| entry.request.clone())
     }
 
     pub fn request_source(
         &self,
         request_id: Uuid,
-    ) -> Option<(CollectionNode, Option<Arc<Request>>)> {
+    ) -> Option<(RequestSummary, Option<Arc<Request>>)> {
         self.requests
             .iter()
-            .find(|request| request.node.id == request_id)
-            .map(|request| (request.node.clone(), request.request.clone()))
+            .find(|request| request.summary.id == request_id)
+            .map(|request| (request.summary.clone(), request.request.clone()))
     }
 
     pub fn request_items(&self) -> impl Iterator<Item = RequestListItem<'_>> {
         self.requests.iter().map(|request| RequestListItem {
-            id: request.node.id,
-            name: &request.node.name,
-            position: request.node.position,
+            id: request.summary.id,
+            name: &request.summary.name,
+            position: request.summary.position,
             method: request
                 .request
                 .as_ref()
                 .map(|request| &request.method)
-                .or(request.node.method.as_ref())
-                .unwrap_or(&Method::GET),
+                .unwrap_or(&request.summary.method),
         })
     }
 
     pub fn is_dirty(&self) -> bool {
-        self.saved_summary.as_ref() != Some(&self.summary)
-            || !self.deleted_nodes.is_empty()
-            || self.requests.iter().any(SessionRequest::is_dirty)
+        !self.deleted_requests.is_empty() || self.requests.iter().any(SessionRequest::is_dirty)
     }
 
     pub fn capture_active(&mut self, request: Request) {
@@ -173,11 +167,11 @@ impl CollectionSession {
         if let Some(entry) = self
             .requests
             .iter_mut()
-            .find(|entry| entry.node.id == active_id)
+            .find(|entry| entry.summary.id == active_id)
         {
             // Reuse the saved allocation when an edit is reverted, and keep the
-            // existing allocation when GTK captures an unchanged editor.
-            entry.node.method = Some(request.method.clone());
+            // existing allocation when the view captures an unchanged editor.
+            entry.summary.method = request.method.clone();
             if entry.request.as_deref() == Some(&request) {
                 return;
             }
@@ -192,7 +186,7 @@ impl CollectionSession {
         let request = self
             .requests
             .iter()
-            .find(|request| request.node.id == request_id)?;
+            .find(|request| request.summary.id == request_id)?;
         let loaded = request.request.is_some();
         self.active_request = Some(request_id);
         self.release_inactive_requests();
@@ -200,24 +194,43 @@ impl CollectionSession {
     }
 
     pub fn apply_loaded_request(&mut self, loaded: CollectionRequest) -> bool {
-        let request_id = loaded.node.id;
+        let request_id = loaded.summary.id;
         let Some(request) = self
             .requests
             .iter_mut()
-            .find(|request| request.node.id == request_id)
+            .find(|request| request.summary.id == request_id)
         else {
             return false;
         };
         // The load may finish after a local rename. Refresh saved metadata, but
-        // never overwrite a newer node edit with the older database value.
-        if !request.node_is_dirty() {
-            request.node = loaded.node.clone();
+        // never overwrite a newer summary edit with the older database value.
+        if !request.summary_is_dirty() {
+            request.summary = loaded.summary.clone();
         }
-        request.node.method = Some(loaded.request.method.clone());
-        request.saved_node = Some(loaded.node);
+        request.summary.method = loaded.request.method.clone();
+        request.saved_summary = Some(loaded.summary);
         request.request = Some(loaded.request.clone());
         request.saved_request = Some(loaded.request);
         true
+    }
+
+    /// Reconciles an already-persisted body-mode switch from SQLite without
+    /// marking the request dirty again.
+    pub fn apply_body_mode_switch(
+        &mut self,
+        request_id: Uuid,
+        body: RequestBody,
+    ) -> Option<Arc<Request>> {
+        let entry = self
+            .requests
+            .iter_mut()
+            .find(|entry| entry.summary.id == request_id)?;
+        let mut updated = (**entry.request.as_ref()?).clone();
+        updated.body = body;
+        let shared = Arc::new(updated);
+        entry.request = Some(Arc::clone(&shared));
+        entry.saved_request = Some(Arc::clone(&shared));
+        Some(shared)
     }
 
     pub fn add_request(&mut self) -> Uuid {
@@ -227,11 +240,11 @@ impl CollectionSession {
     pub fn add_request_with(&mut self, request: Request) -> Uuid {
         let position = self.next_position();
         let request = CollectionRequest::new(self.summary.id, "HTTP Request", position, request);
-        let request_id = request.node.id;
+        let request_id = request.summary.id;
         self.requests.push(SessionRequest {
-            node: request.node,
+            summary: request.summary,
             request: Some(request.request),
-            saved_node: None,
+            saved_summary: None,
             saved_request: None,
         });
         self.active_request = Some(request_id);
@@ -241,20 +254,20 @@ impl CollectionSession {
 
     pub fn duplicate_request(
         &mut self,
-        source_node: CollectionNode,
+        source_summary: RequestSummary,
         request: Arc<Request>,
     ) -> Uuid {
         let duplicate = CollectionRequest::new(
             self.summary.id,
-            format!("{} copy", source_node.name),
+            format!("{} copy", source_summary.name),
             self.next_position(),
             request,
         );
-        let request_id = duplicate.node.id;
+        let request_id = duplicate.summary.id;
         self.requests.push(SessionRequest {
-            node: duplicate.node,
+            summary: duplicate.summary,
             request: Some(duplicate.request),
-            saved_node: None,
+            saved_summary: None,
             saved_request: None,
         });
         self.active_request = Some(request_id);
@@ -267,14 +280,14 @@ impl CollectionSession {
         let Some(request) = self
             .requests
             .iter_mut()
-            .find(|request| request.node.id == request_id)
+            .find(|request| request.summary.id == request_id)
         else {
             return false;
         };
-        if request.node.name == name {
+        if request.summary.name == name {
             return false;
         }
-        request.node.name = name;
+        request.summary.name = name;
         true
     }
 
@@ -283,11 +296,11 @@ impl CollectionSession {
         if let Some(index) = self
             .requests
             .iter()
-            .position(|request| request.node.id == request_id)
+            .position(|request| request.summary.id == request_id)
         {
             let removed = self.requests.remove(index);
-            if removed.saved_node.is_some() {
-                self.deleted_nodes.push(removed.node.id);
+            if removed.saved_summary.is_some() {
+                self.deleted_requests.push(removed.summary.id);
             }
         }
         if removed_active {
@@ -300,11 +313,11 @@ impl CollectionSession {
         if !self.is_dirty() {
             return None;
         }
-        let changed_nodes = self
+        let changed_summaries = self
             .requests
             .iter()
-            .filter(|request| request.node_is_dirty())
-            .map(|request| request.node.clone())
+            .filter(|request| request.summary_is_dirty())
+            .map(|request| request.summary.clone())
             .collect();
         let changed_requests = self
             .requests
@@ -312,16 +325,16 @@ impl CollectionSession {
             .filter(|request| request.request_is_dirty())
             .filter_map(|request| {
                 Some(CollectionRequest {
-                    node: request.node.clone(),
+                    summary: request.summary.clone(),
                     request: request.request.clone()?,
                 })
             })
             .collect();
         Some(CollectionChanges {
             summary: self.summary.clone(),
-            changed_nodes,
+            changed_summaries,
             changed_requests,
-            deleted_nodes: self.deleted_nodes.clone(),
+            deleted_requests: self.deleted_requests.clone(),
         })
     }
 
@@ -329,26 +342,25 @@ impl CollectionSession {
         if self.summary.id != saved.summary.id {
             return;
         }
-        let saved_nodes = saved
-            .changed_nodes
+        let saved_summaries = saved
+            .changed_summaries
             .iter()
-            .map(|node| (node.id, node))
+            .map(|summary| (summary.id, summary))
             .collect::<HashMap<_, _>>();
         let saved_requests = saved
             .changed_requests
             .iter()
-            .map(|request| (request.node.id, &request.request))
+            .map(|request| (request.summary.id, &request.request))
             .collect::<HashMap<_, _>>();
-        self.saved_summary = Some(saved.summary.clone());
-        self.deleted_nodes
-            .retain(|id| !saved.deleted_nodes.contains(id));
+        self.deleted_requests
+            .retain(|id| !saved.deleted_requests.contains(id));
         // Reconcile against the exact snapshot that completed. Current values
         // are deliberately untouched, so edits made during the save stay dirty.
         for request in &mut self.requests {
-            if let Some(saved_node) = saved_nodes.get(&request.node.id) {
-                request.saved_node = Some((*saved_node).clone());
+            if let Some(saved_summary) = saved_summaries.get(&request.summary.id) {
+                request.saved_summary = Some((*saved_summary).clone());
             }
-            if let Some(saved_request) = saved_requests.get(&request.node.id) {
+            if let Some(saved_request) = saved_requests.get(&request.summary.id) {
                 request.saved_request = Some(Arc::clone(saved_request));
             }
         }
@@ -357,10 +369,10 @@ impl CollectionSession {
 
     fn release_inactive_requests(&mut self) {
         for entry in &mut self.requests {
-            if Some(entry.node.id) != self.active_request && !entry.request_is_dirty() {
+            if Some(entry.summary.id) != self.active_request && !entry.request_is_dirty() {
                 // Method metadata must survive eviction for the sidebar.
                 if let Some(request) = &entry.request {
-                    entry.node.method = Some(request.method.clone());
+                    entry.summary.method = request.method.clone();
                 }
                 entry.request = None;
                 entry.saved_request = None;
@@ -371,7 +383,7 @@ impl CollectionSession {
     fn next_position(&self) -> u32 {
         self.requests
             .iter()
-            .map(|request| request.node.position)
+            .map(|request| request.summary.position)
             .max()
             .map_or(0, |position| position.saturating_add(1))
     }
@@ -384,8 +396,8 @@ mod tests {
     fn saved_session() -> (CollectionSession, Uuid) {
         let summary = CollectionSummary::new("API");
         let saved = CollectionRequest::new(summary.id, "List users", 0, Request::default());
-        let id = saved.node.id;
-        let mut session = CollectionSession::from_requests(summary, vec![saved.node.clone()]);
+        let id = saved.summary.id;
+        let mut session = CollectionSession::from_requests(summary, vec![saved.summary.clone()]);
         assert!(session.apply_loaded_request(saved));
         (session, id)
     }
@@ -462,7 +474,7 @@ mod tests {
         let (mut session, id) = saved_session();
         session.select_request(id);
         let stored = CollectionRequest {
-            node: session.requests[0].node.clone(),
+            summary: session.requests[0].summary.clone(),
             request: session.shared_request(id).unwrap(),
         };
         session.rename_request(id, "Pending rename");
@@ -475,9 +487,9 @@ mod tests {
             session
                 .pending_changes()
                 .unwrap()
-                .changed_nodes
+                .changed_summaries
                 .iter()
-                .any(|node| node.id == id && node.name == "Pending rename")
+                .any(|summary| summary.id == id && summary.name == "Pending rename")
         );
     }
 
@@ -485,10 +497,10 @@ mod tests {
     fn duplicated_details_are_shared_until_an_edit_replaces_them() {
         let (mut session, id) = saved_session();
         session.select_request(id);
-        let (node, Some(source)) = session.request_source(id).unwrap() else {
+        let (summary, Some(source)) = session.request_source(id).unwrap() else {
             panic!("loaded request");
         };
-        let duplicate = session.duplicate_request(node, Arc::clone(&source));
+        let duplicate = session.duplicate_request(summary, Arc::clone(&source));
         assert!(Arc::ptr_eq(
             &source,
             &session.shared_request(duplicate).unwrap()
@@ -517,9 +529,9 @@ mod tests {
     #[test]
     fn loaded_session_starts_clean_and_request_bodies_stay_lazy() {
         let summary = CollectionSummary::new("API");
-        let node = CollectionNode::request(summary.id, "List users", 0);
-        let id = node.id;
-        let session = CollectionSession::from_requests(summary, vec![node]);
+        let item = RequestSummary::new(summary.id, "List users", 0, Method::GET);
+        let id = item.id;
+        let session = CollectionSession::from_requests(summary, vec![item]);
 
         assert!(!session.is_dirty());
         assert!(session.request(id).is_none());
@@ -549,15 +561,18 @@ mod tests {
         assert!(session.rename_request(id, "Create user"));
 
         let changes = session.pending_changes().unwrap();
-        assert_eq!(changes.changed_nodes[0].name, "Create user");
+        assert_eq!(changes.changed_summaries[0].name, "Create user");
         assert_eq!(changes.changed_requests.len(), 1);
-        assert!(changes.deleted_nodes.is_empty());
+        assert!(changes.deleted_requests.is_empty());
 
         session.apply_saved(&changes);
         assert!(!session.is_dirty());
         let removed = session.remove_request(id);
         assert!(removed.removed_active);
-        assert_eq!(session.pending_changes().unwrap().deleted_nodes, vec![id]);
+        assert_eq!(
+            session.pending_changes().unwrap().deleted_requests,
+            vec![id]
+        );
     }
 
     #[test]
@@ -602,5 +617,16 @@ mod tests {
         session.apply_saved(&pending);
 
         assert!(session.is_dirty());
+    }
+
+    #[test]
+    fn applying_body_mode_switch_updates_current_and_saved_baselines() {
+        let (mut session, id) = saved_session();
+        session.select_request(id);
+        let switched = session
+            .apply_body_mode_switch(id, RequestBody::Xml("<ok/>".to_owned()))
+            .expect("active request loaded");
+        assert_eq!(switched.body, RequestBody::Xml("<ok/>".to_owned()));
+        assert!(!session.is_dirty());
     }
 }

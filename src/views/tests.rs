@@ -25,15 +25,14 @@ use gpui_kit::{
 };
 use pakpos::{
     collections::{CollectionRequest, CollectionSummary},
-    models::{FormField, HeaderRow, Method, MultipartField, Request, RequestBody},
+    models::{BodyMode, KeyValue, Method, MultipartField, Request, RequestBody},
     storage::CollectionStore,
 };
 use uuid::Uuid;
 
 use super::{
     FocusCollections, FoldAll, FoldSection, NewCollection, NewRequest, UnfoldAll, UnfoldSection,
-    WorkspaceView, matches_request_search, register_keybindings,
-    request_pane::{BodyMode, RequestPaneEvent},
+    WorkspaceView, matches_request_search, register_keybindings, request_pane::RequestPaneEvent,
     response_language_for_content_type, response_mime_type, sanitize_export_filename,
 };
 use crate::store::{PendingTransition, StoreTarget, WorkspaceEvent, WorkspaceStore};
@@ -210,7 +209,7 @@ fn body_mode_round_trips_every_request_body_variant() {
         BodyMode::Xml
     );
     assert_eq!(
-        BodyMode::from_body(&RequestBody::FormUrlEncoded(vec![FormField::default()])),
+        BodyMode::from_body(&RequestBody::FormUrlEncoded(vec![KeyValue::default()])),
         BodyMode::FormUrlEncoded
     );
     assert_eq!(
@@ -271,7 +270,7 @@ async fn workspace_creates_renames_duplicates_and_persists_requests(cx: &mut Tes
     let edited = Request {
         method: Method::POST,
         url: "https://api.example.test/users".to_owned(),
-        headers: vec![HeaderRow {
+        headers: vec![KeyValue {
             enabled: true,
             name: "Authorization".to_owned(),
             value: "Bearer secret".to_owned(),
@@ -362,12 +361,12 @@ async fn request_pane_round_trips_all_request_fields_and_body_modes(cx: &mut Tes
             method: Method::GET,
             url: "https://example.test/empty".to_owned(),
             headers: vec![
-                HeaderRow {
+                KeyValue {
                     enabled: true,
                     name: "Accept".to_owned(),
                     value: "application/json".to_owned(),
                 },
-                HeaderRow {
+                KeyValue {
                     enabled: false,
                     name: "Accept".to_owned(),
                     value: "text/plain".to_owned(),
@@ -378,26 +377,26 @@ async fn request_pane_round_trips_all_request_fields_and_body_modes(cx: &mut Tes
         Request {
             method: Method::POST,
             url: "https://example.test/json".to_owned(),
-            headers: vec![HeaderRow::default()],
+            headers: vec![KeyValue::default()],
             body: RequestBody::Json("{\"a\":1}".to_owned()),
         },
         Request {
             method: Method::PUT,
             url: "https://example.test/xml".to_owned(),
-            headers: vec![HeaderRow::default()],
+            headers: vec![KeyValue::default()],
             body: RequestBody::Xml("<root><item/></root>".to_owned()),
         },
         Request {
             method: Method::PATCH,
             url: "https://example.test/form".to_owned(),
-            headers: vec![HeaderRow::default()],
+            headers: vec![KeyValue::default()],
             body: RequestBody::FormUrlEncoded(vec![
-                FormField {
+                KeyValue {
                     enabled: true,
                     name: "tag".to_owned(),
                     value: "rust".to_owned(),
                 },
-                FormField {
+                KeyValue {
                     enabled: false,
                     name: "tag".to_owned(),
                     value: "gpui".to_owned(),
@@ -407,7 +406,7 @@ async fn request_pane_round_trips_all_request_fields_and_body_modes(cx: &mut Tes
         Request {
             method: Method::POST,
             url: "https://example.test/upload".to_owned(),
-            headers: vec![HeaderRow::default()],
+            headers: vec![KeyValue::default()],
             body: RequestBody::Multipart(vec![
                 MultipartField::text("note", "hello"),
                 MultipartField::file("attachment", PathBuf::from("/tmp/sample.bin")),
@@ -416,7 +415,7 @@ async fn request_pane_round_trips_all_request_fields_and_body_modes(cx: &mut Tes
         Request {
             method: Method::DELETE,
             url: "https://example.test/text".to_owned(),
-            headers: vec![HeaderRow::default()],
+            headers: vec![KeyValue::default()],
             body: RequestBody::Text("plain body".to_owned()),
         },
     ];
@@ -437,17 +436,6 @@ async fn format_active_body_supports_json_xml_text_single_undo_and_preserves_inv
 ) {
     let (_dir, _db_path, window, workspace) = open_test_workspace(cx);
     let request_pane = workspace.read_with(cx, |view, _| view.request_pane().clone());
-    let toasts: Rc<RefCell<Vec<(String, bool)>>> = Rc::new(RefCell::new(Vec::new()));
-
-    cx.update(|cx| {
-        let toasts = Rc::clone(&toasts);
-        cx.subscribe(&request_pane, move |_, event: &RequestPaneEvent, _| {
-            if let RequestPaneEvent::Toast { message, is_error } = event {
-                toasts.borrow_mut().push((message.to_string(), *is_error));
-            }
-        })
-        .detach();
-    });
 
     // 1. JSON format + single-step undo & redo.
     let compact_json = "{\"b\":1,\"a\":[2,3]}";
@@ -469,7 +457,7 @@ async fn format_active_body_supports_json_xml_text_single_undo_and_preserves_inv
             RequestBody::Json(expected_json.to_owned())
         );
 
-        let editor = request_pane.read(cx).json_editor().clone();
+        let editor = request_pane.read(cx).body_editor().clone();
         let focus_handle = editor.focus_handle(cx);
         focus_handle.focus(window, cx);
         window.render_frame(cx);
@@ -523,7 +511,7 @@ async fn format_active_body_supports_json_xml_text_single_undo_and_preserves_inv
     })
     .expect("text format");
 
-    // 4. Invalid JSON preserves text and emits an error toast.
+    // 4. Invalid JSON preserves text and pushes an error toast.
     let invalid = "{\"broken\":";
     cx.update_window(window, |_, window, cx| {
         let req = Request {
@@ -538,14 +526,12 @@ async fn format_active_body_supports_json_xml_text_single_undo_and_preserves_inv
             request_pane.read(cx).collect_request(cx).body,
             RequestBody::Json(invalid.to_owned())
         );
+        assert!(
+            !window.notifications(cx).is_empty(),
+            "expected an error toast notification for invalid JSON"
+        );
     })
     .expect("invalid json format");
-
-    let recorded = toasts.borrow();
-    assert!(
-        recorded.iter().any(|(_, is_error)| *is_error),
-        "expected an error toast for invalid JSON"
-    );
 }
 
 #[gpui_kit::test]
@@ -758,7 +744,7 @@ async fn request_editors_support_folding_across_json_xml_text_and_preserve_sourc
 
     cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
-        let editor = request_pane.read(cx).json_editor().clone();
+        let editor = request_pane.read(cx).body_editor().clone();
         assert_eq!(
             editor.read(cx).fold_candidates(),
             &[FoldRange::new(0, 5), FoldRange::new(1, 4)]
@@ -817,7 +803,7 @@ async fn request_editors_support_folding_across_json_xml_text_and_preserve_sourc
     cx.run_until_parked();
 
     cx.update_window(window, |_, window, cx| {
-        let editor = request_pane.read(cx).json_editor().clone();
+        let editor = request_pane.read(cx).body_editor().clone();
         assert!(editor.read(cx).fold_candidates().is_empty());
         request_pane.update(cx, |pane, cx| pane.format_active_body(window, cx));
         window.render_frame(cx);
@@ -827,7 +813,7 @@ async fn request_editors_support_folding_across_json_xml_text_and_preserve_sourc
 
     cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
-        let editor = request_pane.read(cx).json_editor().clone();
+        let editor = request_pane.read(cx).body_editor().clone();
         assert_eq!(
             editor.read(cx).fold_candidates(),
             &[FoldRange::new(0, 5), FoldRange::new(1, 4)]
@@ -849,7 +835,7 @@ async fn request_editors_support_folding_across_json_xml_text_and_preserve_sourc
 
     cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
-        let editor = request_pane.read(cx).xml_editor().clone();
+        let editor = request_pane.read(cx).body_editor().clone();
         assert_eq!(
             editor.read(cx).fold_candidates(),
             &[FoldRange::new(0, 4), FoldRange::new(1, 3)]
@@ -877,7 +863,7 @@ async fn request_editors_support_folding_across_json_xml_text_and_preserve_sourc
 
     cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
-        let editor = request_pane.read(cx).text_editor().clone();
+        let editor = request_pane.read(cx).body_editor().clone();
         assert_eq!(editor.read(cx).fold_candidates(), &[FoldRange::new(0, 3)]);
         let focus_handle = editor.focus_handle(cx);
         focus_handle.focus(window, cx);
@@ -899,7 +885,7 @@ async fn request_editors_support_folding_across_json_xml_text_and_preserve_sourc
 
     cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
-        let editor = request_pane.read(cx).text_editor().clone();
+        let editor = request_pane.read(cx).body_editor().clone();
         assert!(
             editor
                 .read(cx)
@@ -1281,17 +1267,17 @@ async fn sidebar_search_filters_on_enter_and_blur_and_resets_on_collection_switc
         },
     );
     let (id_list, id_order, id_delete) = (
-        list_users.node.id,
-        create_order.node.id,
-        delete_user.node.id,
+        list_users.summary.id,
+        create_order.summary.id,
+        delete_user.summary.id,
     );
     let secondary_clone = secondary.clone();
 
     let (_dir, _db_path, window, workspace) = open_test_workspace_with_seed(cx, |store| {
         let nodes = vec![
-            list_users.node.clone(),
-            create_order.node.clone(),
-            delete_user.node.clone(),
+            list_users.summary.clone(),
+            create_order.summary.clone(),
+            delete_user.summary.clone(),
         ];
         let reqs = vec![list_users, create_order, delete_user];
         store
@@ -1637,7 +1623,7 @@ async fn workspace_flushes_dirty_edits_before_collection_switch_and_window_close
             body: RequestBody::None,
         },
     );
-    let req_id = initial_req.node.id;
+    let req_id = initial_req.summary.id;
     let alpha_clone = alpha.clone();
     let beta_clone = beta.clone();
 
@@ -1645,7 +1631,7 @@ async fn workspace_flushes_dirty_edits_before_collection_switch_and_window_close
         store
             .save_collection(
                 &alpha,
-                std::slice::from_ref(&initial_req.node),
+                std::slice::from_ref(&initial_req.summary),
                 std::slice::from_ref(&initial_req),
                 &[],
             )
@@ -1676,7 +1662,7 @@ async fn workspace_flushes_dirty_edits_before_collection_switch_and_window_close
     let edited_before_switch = Request {
         method: Method::PUT,
         url: "https://updated.test/v2/health".to_owned(),
-        headers: vec![HeaderRow {
+        headers: vec![KeyValue {
             enabled: true,
             name: "X-Flush".to_owned(),
             value: "switch".to_owned(),
@@ -1742,7 +1728,7 @@ async fn workspace_flushes_dirty_edits_before_collection_switch_and_window_close
     let edited_before_close = Request {
         method: Method::PATCH,
         url: "https://updated.test/v3/close-flush".to_owned(),
-        headers: vec![HeaderRow::default()],
+        headers: vec![KeyValue::default()],
         body: RequestBody::Text("persisted on close".to_owned()),
     };
 
@@ -1837,7 +1823,7 @@ async fn header_layout_toggle_collection_focus_and_html_xml_head_response_render
     // Layout toggle button switches stacked <-> side-by-side; Ctrl+O focuses collection picker.
     cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
-        assert!(!workspace.read(cx).is_side_by_side());
+        assert!(!workspace.read(cx).is_side_by_side(cx));
         window.click("layout-toggle", cx);
     })
     .expect("click layout toggle to side-by-side");
@@ -1845,7 +1831,7 @@ async fn header_layout_toggle_collection_focus_and_html_xml_head_response_render
 
     cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
-        assert!(workspace.read(cx).is_side_by_side());
+        assert!(workspace.read(cx).is_side_by_side(cx));
         window.click("layout-toggle", cx);
     })
     .expect("click layout toggle back to stacked");
@@ -1853,7 +1839,7 @@ async fn header_layout_toggle_collection_focus_and_html_xml_head_response_render
 
     cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
-        assert!(!workspace.read(cx).is_side_by_side());
+        assert!(!workspace.read(cx).is_side_by_side(cx));
 
         workspace.focus_handle(cx).focus(window, cx);
         window.render_frame(cx);
@@ -2147,18 +2133,36 @@ async fn request_pane_interactive_rows_and_in_session_body_mode_preservation(
         *autosave_count.borrow()
     );
 
-    // 2. Switching body modes preserves edits during the session, and Format button
-    // is disabled when empty and formats when populated.
+    // 2. Switching body modes persists each mode in SQLite (no in-memory draft cache),
+    // and Format button is disabled when empty and formats when populated.
+    async fn wait_idle(
+        cx: &mut TestAppContext,
+        window: AnyWindowHandle,
+        store: &Entity<WorkspaceStore>,
+    ) {
+        let store = store.clone();
+        cx.wait_for(window, Duration::from_secs(5), move |_, cx| {
+            let s = store.read(cx);
+            !s.is_collection_busy() && !s.is_dirty()
+        })
+        .await;
+    }
+
     cx.update_window(window, |_, window, cx| {
         request_pane.update(cx, |pane, cx| {
             pane.show_body_tab(cx);
             pane.set_body_mode_for_test(BodyMode::Json, window, cx);
         });
+    })
+    .expect("switch to JSON body mode");
+    wait_idle(cx, window, &store).await;
+
+    cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
         assert_eq!(window.find("format-body-button").disabled(), Some(true));
 
-        let json_editor = request_pane.read(cx).json_editor().clone();
-        json_editor.update(cx, |editor, cx| {
+        let body_editor = request_pane.read(cx).body_editor().clone();
+        body_editor.update(cx, |editor, cx| {
             editor.set_value("{\"x\":1}", window, cx);
         });
         window.render_frame(cx);
@@ -2169,42 +2173,79 @@ async fn request_pane_interactive_rows_and_in_session_body_mode_preservation(
             request_pane.read(cx).collect_request(cx).body,
             RequestBody::Json("{\n  \"x\": 1\n}".to_owned())
         );
+    })
+    .expect("format JSON body");
+    wait_idle(cx, window, &store).await;
 
-        // Switch to XML, enter XML, switch to Plain Text, enter text, switch back to JSON.
+    // Switch to XML, enter XML, switch to Plain Text, enter text, then switch back to JSON & XML.
+    cx.update_window(window, |_, window, cx| {
         request_pane.update(cx, |pane, cx| {
             pane.set_body_mode_for_test(BodyMode::Xml, window, cx);
         });
-        let xml_editor = request_pane.read(cx).xml_editor().clone();
-        xml_editor.update(cx, |editor, cx| {
+    })
+    .expect("switch to XML body mode");
+    wait_idle(cx, window, &store).await;
+
+    cx.update_window(window, |_, window, cx| {
+        let body_editor = request_pane.read(cx).body_editor().clone();
+        body_editor.update(cx, |editor, cx| {
             editor.set_value("<root/>", window, cx);
         });
         request_pane.update(cx, |pane, cx| {
             pane.set_body_mode_for_test(BodyMode::Text, window, cx);
         });
-        let text_editor = request_pane.read(cx).text_editor().clone();
-        text_editor.update(cx, |editor, cx| {
+    })
+    .expect("edit XML and switch to Text body mode");
+    wait_idle(cx, window, &store).await;
+
+    cx.update_window(window, |_, window, cx| {
+        let body_editor = request_pane.read(cx).body_editor().clone();
+        body_editor.update(cx, |editor, cx| {
             editor.set_value("notes", window, cx);
         });
-
         request_pane.update(cx, |pane, cx| {
             pane.set_body_mode_for_test(BodyMode::Json, window, cx);
         });
+    })
+    .expect("edit Text and switch back to JSON body mode");
+    wait_idle(cx, window, &store).await;
+
+    cx.update_window(window, |_, window, cx| {
         assert_eq!(
             request_pane.read(cx).collect_request(cx).body,
             RequestBody::Json("{\n  \"x\": 1\n}".to_owned()),
-            "JSON buffer should be preserved across in-session body mode switches"
+            "JSON body should be restored from SQLite across body mode switches"
         );
-
         request_pane.update(cx, |pane, cx| {
             pane.set_body_mode_for_test(BodyMode::Xml, window, cx);
         });
+    })
+    .expect("verify restored JSON and switch back to XML");
+    wait_idle(cx, window, &store).await;
+
+    cx.update_window(window, |_, _, cx| {
         assert_eq!(
             request_pane.read(cx).collect_request(cx).body,
             RequestBody::Xml("<root/>".to_owned()),
-            "XML buffer should be preserved across in-session body mode switches"
+            "XML body should be restored from SQLite across body mode switches"
         );
     })
-    .expect("verify body mode preservation and format button");
+    .expect("verify restored XML body");
+
+    // Verify all three body modes survive reopening SQLite directly.
+    let mut reopened = CollectionStore::open(&db_path).expect("reopen sqlite");
+    assert_eq!(
+        reopened
+            .switch_request_body_mode(request_id, BodyMode::Text)
+            .expect("load persisted text body"),
+        RequestBody::Text("notes".to_owned())
+    );
+    assert_eq!(
+        reopened
+            .switch_request_body_mode(request_id, BodyMode::Json)
+            .expect("load persisted json body"),
+        RequestBody::Json("{\n  \"x\": 1\n}".to_owned())
+    );
 }
 
 #[gpui_kit::test]
@@ -2254,12 +2295,12 @@ async fn workspace_imports_and_exports_postman_collections_through_store(cx: &mu
         method: Method::POST,
         url: "https://api.example.test/widgets?limit=10".to_owned(),
         headers: vec![
-            HeaderRow {
+            KeyValue {
                 enabled: true,
                 name: "X-Api-Key".to_owned(),
                 value: "token-1".to_owned(),
             },
-            HeaderRow {
+            KeyValue {
                 enabled: false,
                 name: "X-Disabled".to_owned(),
                 value: "ignored".to_owned(),
@@ -2374,7 +2415,7 @@ async fn workspace_reports_validation_errors_and_handles_lazy_sidebar_actions(
     let second_request = Request {
         method: Method::POST,
         url: "https://example.test/second".to_owned(),
-        headers: vec![HeaderRow {
+        headers: vec![KeyValue {
             enabled: true,
             name: "X-Lazy".to_owned(),
             value: "yes".to_owned(),
@@ -2382,13 +2423,13 @@ async fn workspace_reports_validation_errors_and_handles_lazy_sidebar_actions(
         body: RequestBody::Json("{\"lazy\":true}".to_owned()),
     };
     let second = CollectionRequest::new(collection.id, "Second", 1, second_request.clone());
-    let (first_id, second_id) = (first.node.id, second.node.id);
+    let (first_id, second_id) = (first.summary.id, second.summary.id);
 
     let (_dir, _db_path, window, workspace) = open_test_workspace_with_seed(cx, |store| {
         store
             .save_collection(
                 &collection,
-                &[first.node.clone(), second.node.clone()],
+                &[first.summary.clone(), second.summary.clone()],
                 &[first, second],
                 &[],
             )

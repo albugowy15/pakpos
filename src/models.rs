@@ -17,7 +17,7 @@ use reqwest::{
     Url,
     header::{HeaderName, HeaderValue},
 };
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 use crate::config::SUPPORTED_METHODS;
 
@@ -29,28 +29,15 @@ pub fn parse_supported_method(value: &str) -> Result<Method, ValidationError> {
         .ok_or_else(|| ValidationError::UnsupportedMethod(value.to_owned()))
 }
 
-fn serialize_method<S: serde::Serializer>(
-    method: &Method,
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
-    serializer.serialize_str(method.as_str())
-}
-
-fn deserialize_method<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Method, D::Error> {
-    let value = String::deserialize(deserializer)?;
-    parse_supported_method(&value).map_err(serde::de::Error::custom)
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HeaderRow {
+/// An enabled/disabled key-value row shared by HTTP headers and URL-encoded form fields.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KeyValue {
     pub enabled: bool,
     pub name: String,
     pub value: String,
 }
 
-impl HeaderRow {
+impl KeyValue {
     pub fn enabled(name: impl Into<String>, value: impl Into<String>) -> Self {
         Self {
             enabled: true,
@@ -59,52 +46,106 @@ impl HeaderRow {
         }
     }
 
-    fn is_blank(&self) -> bool {
+    pub(crate) fn is_blank_header(&self) -> bool {
         self.name.trim().is_empty() && self.value.is_empty()
+    }
+
+    pub(crate) fn is_blank_field(&self) -> bool {
+        self.name.is_empty() && self.value.is_empty()
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "mode", content = "content", rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BodyMode {
+    #[default]
+    None,
+    Json,
+    Xml,
+    FormUrlEncoded,
+    Multipart,
+    Text,
+}
+
+impl BodyMode {
+    pub const ALL: [Self; 6] = [
+        Self::None,
+        Self::Json,
+        Self::Xml,
+        Self::FormUrlEncoded,
+        Self::Multipart,
+        Self::Text,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Json => "json",
+            Self::Xml => "xml",
+            Self::FormUrlEncoded => "form_urlencoded",
+            Self::Multipart => "multipart",
+            Self::Text => "text",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "none" => Some(Self::None),
+            "json" => Some(Self::Json),
+            "xml" => Some(Self::Xml),
+            "form_urlencoded" => Some(Self::FormUrlEncoded),
+            "multipart" => Some(Self::Multipart),
+            "text" => Some(Self::Text),
+            _ => None,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::Json => "JSON",
+            Self::Xml => "XML",
+            Self::FormUrlEncoded => "Form Url Encoded",
+            Self::Multipart => "Form Multipart",
+            Self::Text => "Plain Text",
+        }
+    }
+
+    pub const fn from_body(body: &RequestBody) -> Self {
+        body.mode()
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum RequestBody {
     #[default]
     None,
     Json(String),
     Xml(String),
-    FormUrlEncoded(Vec<FormField>),
+    FormUrlEncoded(Vec<KeyValue>),
     Text(String),
     Multipart(Vec<MultipartField>),
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FormField {
-    pub enabled: bool,
-    pub name: String,
-    pub value: String,
-}
-
-impl FormField {
-    pub fn enabled(name: impl Into<String>, value: impl Into<String>) -> Self {
-        Self {
-            enabled: true,
-            name: name.into(),
-            value: value.into(),
+impl RequestBody {
+    pub const fn mode(&self) -> BodyMode {
+        match self {
+            Self::None => BodyMode::None,
+            Self::Json(_) => BodyMode::Json,
+            Self::Xml(_) => BodyMode::Xml,
+            Self::FormUrlEncoded(_) => BodyMode::FormUrlEncoded,
+            Self::Text(_) => BodyMode::Text,
+            Self::Multipart(_) => BodyMode::Multipart,
         }
     }
-
-    fn is_blank(&self) -> bool {
-        self.name.is_empty() && self.value.is_empty()
-    }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", content = "value", rename_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MultipartValue {
     Text(String),
     File(PathBuf),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MultipartField {
     pub enabled: bool,
     pub name: String,
@@ -138,15 +179,11 @@ impl MultipartField {
 }
 
 /// A request as edited and persisted by Pakpos.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Request {
-    #[serde(
-        serialize_with = "serialize_method",
-        deserialize_with = "deserialize_method"
-    )]
     pub method: Method,
     pub url: String,
-    pub headers: Vec<HeaderRow>,
+    pub headers: Vec<KeyValue>,
     pub body: RequestBody,
 }
 
@@ -160,12 +197,12 @@ impl Request {
         self.url.truncate(end);
         self.url.drain(..start);
         self.headers
-            .retain(|header| header.enabled && !header.is_blank());
+            .retain(|header| header.enabled && !header.is_blank_header());
         if let RequestBody::Multipart(fields) = &mut self.body {
             fields.retain(|field| field.enabled && !field.is_blank());
         }
         if let RequestBody::FormUrlEncoded(fields) = &mut self.body {
-            fields.retain(|field| field.enabled && !field.is_blank());
+            fields.retain(|field| field.enabled && !field.is_blank_field());
         }
         Ok(self)
     }
@@ -192,7 +229,7 @@ impl Request {
         }
 
         for (index, header) in self.headers.iter().enumerate() {
-            if header.is_blank() || !header.enabled {
+            if header.is_blank_header() || !header.enabled {
                 continue;
             }
             let row = index + 1;
@@ -224,7 +261,7 @@ impl Request {
             RequestBody::Multipart(fields) => {
                 if self.headers.iter().any(|header| {
                     header.enabled
-                        && !header.is_blank()
+                        && !header.is_blank_header()
                         && header.name.eq_ignore_ascii_case("content-type")
                 }) {
                     return Err(ValidationError::MultipartContentType);
@@ -541,23 +578,15 @@ mod tests {
     }
 
     #[test]
-    fn request_methods_keep_the_uppercase_string_serialization() {
+    fn request_methods_and_body_modes_round_trip() {
         assert_eq!(Request::default().method, Method::GET);
         for method in &SUPPORTED_METHODS {
-            let request = Request {
-                method: method.clone(),
-                ..Request::default()
-            };
-            let value = serde_json::to_value(&request).unwrap();
-            assert_eq!(
-                value,
-                serde_json::json!({
-                    "method": method.as_str(), "url": "", "headers": [], "body": { "mode": "none" }
-                })
-            );
-            assert_eq!(serde_json::from_value::<Request>(value).unwrap(), request);
             assert_eq!(parse_supported_method(method.as_str()).unwrap(), *method);
         }
+        for mode in BodyMode::ALL {
+            assert_eq!(BodyMode::parse(mode.as_str()), Some(mode));
+        }
+        assert_eq!(BodyMode::parse("unknown"), None);
     }
 
     #[test]
@@ -569,9 +598,6 @@ mod tests {
                 parse_supported_method(value),
                 Err(ValidationError::UnsupportedMethod(value.into()))
             );
-            let mut serialized = serde_json::to_value(Request::default()).unwrap();
-            serialized["method"] = value.into();
-            assert!(serde_json::from_value::<Request>(serialized).is_err());
         }
         let request = Request {
             method: Method::OPTIONS,
@@ -626,7 +652,7 @@ mod tests {
     fn validation_reuses_url_headers_and_multipart_buffers() {
         let request = Request {
             url: "  https://example.com/path?a=1&b=2  ".into(),
-            headers: vec![HeaderRow::default(), HeaderRow::enabled("X-Test", "yes")],
+            headers: vec![KeyValue::default(), KeyValue::enabled("X-Test", "yes")],
             body: RequestBody::Multipart(vec![
                 MultipartField::text("", ""),
                 MultipartField::text("field", "value"),
@@ -668,13 +694,13 @@ mod tests {
     fn keeps_enabled_duplicate_headers_in_order() {
         let mut value = request("http://localhost:3000");
         value.headers = vec![
-            HeaderRow::enabled("X-Tag", "first"),
-            HeaderRow {
+            KeyValue::enabled("X-Tag", "first"),
+            KeyValue {
                 enabled: false,
                 name: "X-Skip".to_owned(),
                 value: "no".to_owned(),
             },
-            HeaderRow::enabled("X-Tag", "second"),
+            KeyValue::enabled("X-Tag", "second"),
         ];
         let request = value.validated().unwrap();
         assert_eq!(request.headers.len(), 2);
@@ -685,7 +711,7 @@ mod tests {
     #[test]
     fn rejects_invalid_header_values() {
         let mut value = request("https://example.com");
-        value.headers = vec![HeaderRow::enabled("X-Test", "bad\0value")];
+        value.headers = vec![KeyValue::enabled("X-Test", "bad\0value")];
         assert_eq!(
             value.validated().unwrap_err(),
             ValidationError::InvalidHeaderValue { row: 1 }
@@ -713,22 +739,22 @@ mod tests {
     fn validation_filters_disabled_and_blank_urlencoded_fields() {
         let mut value = request("https://example.com/form");
         value.body = RequestBody::FormUrlEncoded(vec![
-            FormField::enabled("tag", "one"),
-            FormField {
+            KeyValue::enabled("tag", "one"),
+            KeyValue {
                 enabled: false,
                 name: "hidden".to_owned(),
                 value: "ignored".to_owned(),
             },
-            FormField::default(),
-            FormField::enabled("tag", "two words"),
+            KeyValue::default(),
+            KeyValue::enabled("tag", "two words"),
         ]);
 
         let request = value.validated().unwrap();
         assert_eq!(
             request.body,
             RequestBody::FormUrlEncoded(vec![
-                FormField::enabled("tag", "one"),
-                FormField::enabled("tag", "two words"),
+                KeyValue::enabled("tag", "one"),
+                KeyValue::enabled("tag", "two words"),
             ])
         );
     }
@@ -774,7 +800,7 @@ mod tests {
     #[test]
     fn rejects_manual_multipart_content_type() {
         let mut value = request("https://example.com/upload");
-        value.headers = vec![HeaderRow::enabled("Content-Type", "multipart/form-data")];
+        value.headers = vec![KeyValue::enabled("Content-Type", "multipart/form-data")];
         value.body = RequestBody::Multipart(vec![MultipartField::text("name", "Pakpos")]);
 
         assert_eq!(

@@ -16,32 +16,20 @@ use gpui_kit::{
 use pakpos::collections::CollectionSummary;
 use uuid::Uuid;
 
-use crate::store::WorkspaceStore;
+use crate::store::{WorkspaceEvent, WorkspaceStore};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct CollectionChoice {
-    pub(crate) id: Uuid,
-    pub(crate) name: SharedString,
-}
-
-impl From<&CollectionSummary> for CollectionChoice {
-    fn from(summary: &CollectionSummary) -> Self {
-        Self {
-            id: summary.id,
-            name: summary.name.clone().into(),
-        }
-    }
-}
+pub(crate) struct CollectionChoice(CollectionSummary);
 
 impl SelectItem for CollectionChoice {
     type Value = Uuid;
 
     fn title(&self) -> SharedString {
-        self.name.clone()
+        self.0.name.clone().into()
     }
 
     fn value(&self) -> &Self::Value {
-        &self.id
+        &self.0.id
     }
 }
 
@@ -51,15 +39,12 @@ pub(crate) enum HeaderEvent {
     ImportPostman,
     ExportPostman,
     SelectCollection(CollectionSummary),
-    ToggleLayout,
     CloseWindow,
 }
 
 pub(crate) struct HeaderBarView {
     store: Entity<WorkspaceStore>,
     collection_select: Entity<SelectState<SearchableVec<CollectionChoice>>>,
-    cached_choices: Vec<CollectionChoice>,
-    side_by_side: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -104,30 +89,37 @@ impl HeaderBarView {
                 if let Some(collection) = chosen {
                     cx.emit(HeaderEvent::SelectCollection(collection));
                 } else {
-                    this.sync_from_store(window, cx);
+                    this.sync_selected(window, cx);
                 }
             },
         );
 
-        let store_sub = cx.observe_in(&store, window, |this, _, window, cx| {
-            this.sync_from_store(window, cx);
-            cx.notify();
-        });
+        let store_sub = cx.subscribe_in(
+            &store,
+            window,
+            |this, _, event: &WorkspaceEvent, window, cx| match event {
+                WorkspaceEvent::CollectionsUpdated => {
+                    this.sync_items(window, cx);
+                    this.sync_selected(window, cx);
+                    cx.notify();
+                }
+                WorkspaceEvent::CollectionOpened => {
+                    this.sync_selected(window, cx);
+                    cx.notify();
+                }
+                WorkspaceEvent::LayoutChanged => cx.notify(),
+                _ => {}
+            },
+        );
 
         let mut view = Self {
             store,
             collection_select,
-            cached_choices: Vec::new(),
-            side_by_side: false,
             _subscriptions: vec![select_sub, store_sub],
         };
-        view.sync_from_store(window, cx);
+        view.sync_items(window, cx);
+        view.sync_selected(window, cx);
         view
-    }
-
-    pub(crate) fn set_side_by_side(&mut self, side_by_side: bool, cx: &mut Context<Self>) {
-        self.side_by_side = side_by_side;
-        cx.notify();
     }
 
     pub(crate) fn focus_collection_picker(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -142,24 +134,22 @@ impl HeaderBarView {
         &self.collection_select
     }
 
-    fn sync_from_store(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (choices, active_id) = {
-            let store = self.store.read(cx);
-            let choices: Vec<CollectionChoice> = store
-                .collections()
-                .iter()
-                .map(CollectionChoice::from)
-                .collect();
-            (choices, store.active_collection_id())
-        };
+    fn sync_items(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let choices: Vec<CollectionChoice> = self
+            .store
+            .read(cx)
+            .collections()
+            .iter()
+            .cloned()
+            .map(CollectionChoice)
+            .collect();
+        self.collection_select.update(cx, |select, cx| {
+            select.set_items(SearchableVec::new(choices), window, cx);
+        });
+    }
 
-        if choices != self.cached_choices {
-            self.cached_choices = choices.clone();
-            self.collection_select.update(cx, |select, cx| {
-                select.set_items(SearchableVec::new(choices), window, cx);
-            });
-        }
-
+    fn sync_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let active_id = self.store.read(cx).active_collection_id();
         let current_selected = self.collection_select.read(cx).selected_value().copied();
         if current_selected != active_id {
             self.collection_select
@@ -174,8 +164,10 @@ impl HeaderBarView {
 impl Render for HeaderBarView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let weak = cx.entity().downgrade();
-        let has_collections = !self.cached_choices.is_empty();
-        let side_by_side = self.side_by_side;
+        let (has_collections, side_by_side) = {
+            let store = self.store.read(cx);
+            (!store.collections().is_empty(), store.is_side_by_side())
+        };
         let layout_icon = if side_by_side {
             IconName::PanelBottom
         } else {
@@ -265,8 +257,8 @@ impl Render for HeaderBarView {
                                 .icon(layout_icon)
                                 .tooltip(layout_tooltip)
                                 .accessibility_label(layout_tooltip)
-                                .on_click(cx.listener(|_, _, _, cx| {
-                                    cx.emit(HeaderEvent::ToggleLayout);
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.store.update(cx, |store, cx| store.toggle_layout(cx));
                                 })),
                         ),
                     ),

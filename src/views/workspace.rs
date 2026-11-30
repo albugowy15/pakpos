@@ -19,16 +19,16 @@ use uuid::Uuid;
 use crate::{
     store::{PendingTransition, WorkspaceEvent, WorkspaceStore},
     views::{
-        CopyCurl, ExportPostman, FocusCollections, ImportPostman, NewCollection, NewRequest,
-        PasteCurl, SendRequest, TOAST_PLACEMENT, WORKSPACE_KEY_CONTEXT,
+        FocusCollections, NewCollection, NewRequest, SendRequest, TOAST_PLACEMENT,
+        WORKSPACE_KEY_CONTEXT,
         dialogs::{
             open_create_collection_dialog, open_delete_request_dialog, open_rename_request_dialog,
-            prompt_export_postman_file, prompt_import_postman_file,
+            prompt_export_postman_file, prompt_single_file,
         },
         header::{HeaderBarView, HeaderEvent},
         push_toast,
         request_pane::{RequestPaneEvent, RequestPaneView},
-        response_pane::{ResponsePaneEvent, ResponsePaneView},
+        response_pane::ResponsePaneView,
         sanitize_export_filename,
         sidebar::{SidebarEvent, SidebarView},
     },
@@ -77,7 +77,6 @@ pub struct WorkspaceView {
     request_pane: Entity<RequestPaneView>,
     response_pane: Entity<ResponsePaneView>,
     root_split_state: Entity<ResizableState>,
-    side_by_side: bool,
     allow_close: bool,
     focus_handle: FocusHandle,
     _subscriptions: Vec<Subscription>,
@@ -121,6 +120,7 @@ impl WorkspaceView {
             &store,
             window,
             |this, _, event: &WorkspaceEvent, window, cx| match event {
+                WorkspaceEvent::LayoutChanged => cx.notify(),
                 WorkspaceEvent::Toast { message, is_error } => {
                     push_toast(window, cx, message.clone(), *is_error);
                 }
@@ -135,7 +135,8 @@ impl WorkspaceView {
                     this.allow_close = true;
                     window.remove_window();
                 }
-                WorkspaceEvent::CollectionOpened
+                WorkspaceEvent::CollectionsUpdated
+                | WorkspaceEvent::CollectionOpened
                 | WorkspaceEvent::RequestActivated(_)
                 | WorkspaceEvent::ResponseUpdated => {}
             },
@@ -157,14 +158,6 @@ impl WorkspaceView {
                             cx,
                         );
                     });
-                }
-                HeaderEvent::ToggleLayout => {
-                    this.side_by_side = !this.side_by_side;
-                    let side_by_side = this.side_by_side;
-                    this.header.update(cx, |header, cx| {
-                        header.set_side_by_side(side_by_side, cx);
-                    });
-                    cx.notify();
                 }
                 HeaderEvent::CloseWindow => {
                     if this.handle_window_close(window, cx) {
@@ -213,29 +206,23 @@ impl WorkspaceView {
                         });
                     }
                 }
+                RequestPaneEvent::BodyModeChanged(mode) => {
+                    let active = this.capture_editor_if_active(cx);
+                    this.store.update(cx, |store, cx| {
+                        store.flush_and_transition(
+                            active,
+                            PendingTransition::SwitchBodyMode(*mode),
+                            cx,
+                        );
+                    });
+                }
                 RequestPaneEvent::SendRequested => {
                     if !window.has_active_dialog(cx) {
                         this.trigger_send(cx);
                     }
                 }
-                RequestPaneEvent::CancelRequested => {
-                    this.store.update(cx, |store, cx| store.cancel_request(cx));
-                }
                 RequestPaneEvent::CopyCurl => this.trigger_copy_curl(cx),
                 RequestPaneEvent::PasteCurl => this.trigger_paste_curl(window, cx),
-                RequestPaneEvent::Toast { message, is_error } => {
-                    push_toast(window, cx, message.clone(), *is_error);
-                }
-            },
-        ));
-
-        subscriptions.push(cx.subscribe_in(
-            &response_pane,
-            window,
-            |_, _, event: &ResponsePaneEvent, window, cx| match event {
-                ResponsePaneEvent::Toast { message, is_error } => {
-                    push_toast(window, cx, message.clone(), *is_error);
-                }
             },
         ));
 
@@ -249,7 +236,6 @@ impl WorkspaceView {
             request_pane,
             response_pane,
             root_split_state,
-            side_by_side: false,
             allow_close: false,
             focus_handle,
             _subscriptions: subscriptions,
@@ -324,12 +310,17 @@ impl WorkspaceView {
     }
 
     fn trigger_import_postman(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        prompt_import_postman_file(window, cx, |this, path, _, cx| {
-            let active = this.capture_editor_if_active(cx);
-            this.store.update(cx, |store, cx| {
-                store.flush_and_transition(active, PendingTransition::ImportPostman(path), cx);
-            });
-        });
+        prompt_single_file(
+            "Import Postman Collection",
+            window,
+            cx,
+            |this, path, _, cx| {
+                let active = this.capture_editor_if_active(cx);
+                this.store.update(cx, |store, cx| {
+                    store.flush_and_transition(active, PendingTransition::ImportPostman(path), cx);
+                });
+            },
+        );
     }
 
     fn trigger_export_postman(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -431,8 +422,8 @@ impl WorkspaceView {
     }
 
     #[cfg(test)]
-    pub(crate) fn is_side_by_side(&self) -> bool {
-        self.side_by_side
+    pub(crate) fn is_side_by_side(&self, cx: &gpui_kit::App) -> bool {
+        self.store.read(cx).is_side_by_side()
     }
 
     #[cfg(test)]
@@ -472,7 +463,7 @@ impl Render for WorkspaceView {
             window.viewport_size().width,
         ));
 
-        let main_split = if self.side_by_side {
+        let main_split = if self.store.read(cx).is_side_by_side() {
             h_resizable("main-split-horizontal")
                 .child(
                     resizable_panel()
@@ -526,18 +517,6 @@ impl Render for WorkspaceView {
                 if !window.has_active_dialog(cx) {
                     this.trigger_new_request(cx);
                 }
-            }))
-            .on_action(cx.listener(|this, _: &CopyCurl, _, cx| {
-                this.trigger_copy_curl(cx);
-            }))
-            .on_action(cx.listener(|this, _: &PasteCurl, window, cx| {
-                this.trigger_paste_curl(window, cx);
-            }))
-            .on_action(cx.listener(|this, _: &ImportPostman, window, cx| {
-                this.trigger_import_postman(window, cx);
-            }))
-            .on_action(cx.listener(|this, _: &ExportPostman, window, cx| {
-                this.trigger_export_postman(window, cx);
             }))
             .child(self.header.clone())
             .child(
@@ -736,7 +715,7 @@ mod tests {
 
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
-            assert!(workspace.read(cx).is_side_by_side());
+            assert!(workspace.read(cx).is_side_by_side(cx));
 
             window.drag(point(px(200.), px(200.)), point(px(900.), px(200.)), cx);
             window.render_frame(cx);
@@ -928,7 +907,7 @@ mod tests {
             assert_toast_in_bottom_right_corner(window, cx);
 
             // Overlay must not block pointer interactions on workspace controls outside the toast.
-            assert!(!workspace.read(cx).is_side_by_side());
+            assert!(!workspace.read(cx).is_side_by_side(cx));
             window.click("layout-toggle", cx);
         })
         .expect("verify initial bottom-right toast placement and click workspace control");
@@ -936,7 +915,7 @@ mod tests {
 
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
-            assert!(workspace.read(cx).is_side_by_side());
+            assert!(workspace.read(cx).is_side_by_side(cx));
             assert_toast_in_bottom_right_corner(window, cx);
         })
         .expect("verify workspace control click succeeded with toast visible");

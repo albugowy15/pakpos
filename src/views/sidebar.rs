@@ -112,6 +112,7 @@ fn method_badge_color(method: &Method, cx: &gpui_kit::App) -> gpui_kit::Hsla {
 
 struct SidebarRow {
     id: Uuid,
+    position: u32,
     method: Method,
     name: SharedString,
 }
@@ -128,22 +129,18 @@ impl Render for SidebarView {
                 Vec::new(),
             ),
             Some(session) => {
-                let mut rows: Vec<_> = session
+                let mut items: Vec<SidebarRow> = session
                     .request_items()
                     .filter(|item| matches_request_search(item.name, &self.applied_search))
-                    .map(|item| {
-                        (
-                            item.position,
-                            SidebarRow {
-                                id: item.id,
-                                method: item.method.clone(),
-                                name: SharedString::from(item.name.to_owned()),
-                            },
-                        )
+                    .map(|item| SidebarRow {
+                        id: item.id,
+                        position: item.position,
+                        method: item.method.clone(),
+                        name: SharedString::from(item.name.to_owned()),
                     })
                     .collect();
-                rows.sort_by_key(|(position, _)| *position);
-                let empty = if rows.is_empty() {
+                items.sort_by_key(|row| row.position);
+                let empty = if items.is_empty() {
                     Some(if self.applied_search.is_empty() {
                         "No requests yet. Use + to create an HTTP request."
                     } else {
@@ -152,7 +149,6 @@ impl Render for SidebarView {
                 } else {
                     None
                 };
-                let items: Vec<SidebarRow> = rows.into_iter().map(|(_, row)| row).collect();
                 (empty, session.active_request(), items)
             }
         };
@@ -392,11 +388,14 @@ mod tests {
                 )
             })
             .collect();
-        let seeded_ids: Vec<Uuid> = seeded_requests.iter().map(|req| req.node.id).collect();
+        let seeded_ids: Vec<Uuid> = seeded_requests.iter().map(|req| req.summary.id).collect();
         {
             let mut db = CollectionStore::open(&db_path).expect("seed test sqlite db");
-            let nodes: Vec<_> = seeded_requests.iter().map(|req| req.node.clone()).collect();
-            db.save_collection(&collection, &nodes, &seeded_requests, &[])
+            let summaries: Vec<_> = seeded_requests
+                .iter()
+                .map(|req| req.summary.clone())
+                .collect();
+            db.save_collection(&collection, &summaries, &seeded_requests, &[])
                 .expect("save seeded collection");
         }
 

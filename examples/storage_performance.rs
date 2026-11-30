@@ -13,7 +13,7 @@ use std::{
 
 use pakpos::{
     collections::{CollectionRequest, CollectionSummary},
-    models::{HeaderRow, Method, Request, RequestBody},
+    models::{KeyValue, Method, Request, RequestBody},
     storage::{CollectionStore, StorageError},
 };
 use uuid::Uuid;
@@ -220,20 +220,20 @@ impl Fixture {
                         method: Method::POST,
                         url: format!("https://example.invalid/items/{index}"),
                         headers: vec![
-                            HeaderRow::enabled("Accept", "application/json"),
-                            HeaderRow::enabled("X-Profile-Fixture", "storage"),
+                            KeyValue::enabled("Accept", "application/json"),
+                            KeyValue::enabled("X-Profile-Fixture", "storage"),
                         ],
                         body: RequestBody::Json(json_body.clone()),
                     },
                 )
             })
             .collect::<Vec<_>>();
-        let nodes = requests
+        let summaries = requests
             .iter()
-            .map(|request| request.node.clone())
+            .map(|request| request.summary.clone())
             .collect::<Vec<_>>();
-        let selected_request = requests[REQUEST_COUNT / 2].node.id;
-        store.save_collection(&collection, &nodes, &requests, &[])?;
+        let selected_request = requests[REQUEST_COUNT / 2].summary.id;
+        store.save_collection(&collection, &summaries, &requests, &[])?;
         drop(store);
 
         Ok(Self {

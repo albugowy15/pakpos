@@ -7,7 +7,7 @@
 //! the operation alive indefinitely.
 //!
 //! The caller must drive these async functions on a Tokio runtime away from the
-//! GTK main thread. HTTP error status codes are valid responses; [`RequestError`]
+//! GPUI UI thread. HTTP error status codes are valid responses; [`RequestError`]
 //! represents validation, cancellation, timeout, local-file, or transport
 //! failures instead.
 
@@ -229,7 +229,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::models::{HeaderRow, Method, Request, RequestBody};
+    use crate::models::{KeyValue, Method, Request, RequestBody};
     use crate::response::{ResponseBody, ResponseTextKind};
 
     fn response(preview: Vec<u8>, content_type: Option<&str>) -> ResponseData {
@@ -325,8 +325,8 @@ mod tests {
             method: Method::POST,
             url: format!("http://{address}/items?b=2&a=1"),
             headers: vec![
-                HeaderRow::enabled("X-Tag", "first"),
-                HeaderRow::enabled("X-Tag", "second"),
+                KeyValue::enabled("X-Tag", "first"),
+                KeyValue::enabled("X-Tag", "second"),
             ],
             body: RequestBody::Json("{\"sent\":true}".to_owned()),
         };
@@ -357,9 +357,9 @@ mod tests {
         for (body, expected_content_type, expected_body) in [
             (
                 RequestBody::FormUrlEncoded(vec![
-                    crate::models::FormField::enabled("name", "Pakpos"),
-                    crate::models::FormField::enabled("tag", "one two"),
-                    crate::models::FormField {
+                    KeyValue::enabled("name", "Pakpos"),
+                    KeyValue::enabled("tag", "one two"),
+                    KeyValue {
                         enabled: false,
                         name: "hidden".to_owned(),
                         value: "ignored".to_owned(),

@@ -5,8 +5,8 @@
 use std::ops::Range;
 
 use gpui_kit::{
-    AppContext as _, ClipboardItem, Context, Entity, EventEmitter, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, SharedString, Styled as _, Subscription, Window,
+    AppContext as _, ClipboardItem, Context, Entity, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, SharedString, Styled as _, Subscription, Window,
     component::{
         ActiveTheme as _, Disableable as _, IconName, WindowExt as _,
         button::{Button, ButtonVariants as _},
@@ -22,12 +22,11 @@ use gpui_kit::{
 use crate::{
     store::{WorkspaceEvent, WorkspaceStore},
     views::{
-        FoldAll, FoldSection, RESPONSE_PANE_KEY_CONTEXT, UnfoldAll, UnfoldSection,
+        RESPONSE_PANE_KEY_CONTEXT,
         folding::{
-            FoldSync, build_editor_context_menu, configure_foldable_editor, fold_all_sections,
-            fold_section_at_cursor, unfold_all_sections, unfold_section_at_cursor,
+            FoldSync, attach_fold_actions, build_editor_context_menu, configure_foldable_editor,
         },
-        response_language_for_content_type,
+        push_toast, response_language_for_content_type,
     },
 };
 
@@ -36,14 +35,6 @@ enum ResponseTab {
     #[default]
     Response,
     Headers,
-}
-
-#[derive(Debug, Clone)]
-pub(crate) enum ResponsePaneEvent {
-    Toast {
-        message: SharedString,
-        is_error: bool,
-    },
 }
 
 pub(crate) struct ResponsePaneView {
@@ -56,8 +47,6 @@ pub(crate) struct ResponsePaneView {
     last_revealed_search_match: Option<(String, Option<Range<usize>>)>,
     _subscriptions: Vec<Subscription>,
 }
-
-impl EventEmitter<ResponsePaneEvent> for ResponsePaneView {}
 
 impl ResponsePaneView {
     pub(crate) fn new(
@@ -210,7 +199,7 @@ impl ResponsePaneView {
         });
     }
 
-    fn copy_displayed_text(&mut self, cx: &mut Context<Self>) {
+    fn copy_displayed_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = match self.active_tab {
             ResponseTab::Response => self.body_editor.read(cx).value(),
             ResponseTab::Headers => self.headers_editor.read(cx).value(),
@@ -223,10 +212,7 @@ impl ResponsePaneView {
             ResponseTab::Response => "Copied the response body.",
             ResponseTab::Headers => "Copied the response headers.",
         };
-        cx.emit(ResponsePaneEvent::Toast {
-            message: label.into(),
-            is_error: false,
-        });
+        push_toast(window, cx, label, false);
     }
 
     #[cfg(test)]
@@ -290,10 +276,6 @@ impl Render for ResponsePaneView {
         let spacing = cx.theme().spacing_tokens();
         let body_menu_editor = self.body_editor.clone();
         let headers_menu_editor = self.headers_editor.clone();
-        let fold_editor = self.body_editor.clone();
-        let unfold_editor = self.body_editor.clone();
-        let fold_all_editor = self.body_editor.clone();
-        let unfold_all_editor = self.body_editor.clone();
 
         v_flex()
             .key_context(RESPONSE_PANE_KEY_CONTEXT)
@@ -356,8 +338,8 @@ impl Render for ResponsePaneView {
                                             .tooltip("Copy displayed response")
                                             .accessibility_label("Copy displayed response")
                                             .disabled(active_text_empty)
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.copy_displayed_text(cx);
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.copy_displayed_text(window, cx);
                                             })),
                                     ),
                             ),
@@ -370,52 +352,25 @@ impl Render for ResponsePaneView {
                     .w_full()
                     .p(spacing.md)
                     .child(match self.active_tab {
-                        ResponseTab::Response => div()
-                            .size_full()
-                            .on_action(move |_: &FoldSection, window, cx| {
-                                if !window.has_active_dialog(cx) {
-                                    fold_editor.update(cx, |state, cx| {
-                                        fold_section_at_cursor(state, window, cx);
-                                    });
-                                }
-                            })
-                            .on_action(move |_: &UnfoldSection, window, cx| {
-                                if !window.has_active_dialog(cx) {
-                                    unfold_editor.update(cx, |state, cx| {
-                                        unfold_section_at_cursor(state, cx);
-                                    });
-                                }
-                            })
-                            .on_action(move |_: &FoldAll, window, cx| {
-                                if !window.has_active_dialog(cx) {
-                                    fold_all_editor.update(cx, |state, cx| {
-                                        fold_all_sections(state, window, cx);
-                                    });
-                                }
-                            })
-                            .on_action(move |_: &UnfoldAll, window, cx| {
-                                if !window.has_active_dialog(cx) {
-                                    unfold_all_editor.update(cx, |state, cx| {
-                                        unfold_all_sections(state, cx);
-                                    });
-                                }
-                            })
-                            .child(
-                                Editor::new(&self.body_editor)
-                                    .readonly(true)
-                                    .h_full()
-                                    .aria_label("Response body")
-                                    .context_menu(move |_, _, cx| {
-                                        build_editor_context_menu(
-                                            &body_menu_editor,
-                                            false,
-                                            true,
-                                            true,
-                                            cx,
-                                        )
-                                    }),
-                            )
-                            .into_any_element(),
+                        ResponseTab::Response => {
+                            attach_fold_actions(div().size_full(), &self.body_editor)
+                                .child(
+                                    Editor::new(&self.body_editor)
+                                        .readonly(true)
+                                        .h_full()
+                                        .aria_label("Response body")
+                                        .context_menu(move |_, _, cx| {
+                                            build_editor_context_menu(
+                                                &body_menu_editor,
+                                                false,
+                                                true,
+                                                true,
+                                                cx,
+                                            )
+                                        }),
+                                )
+                                .into_any_element()
+                        }
                         ResponseTab::Headers => Editor::new(&self.headers_editor)
                             .readonly(true)
                             .h_full()

@@ -19,8 +19,8 @@ use crate::{
     collections::{CollectionRequest, CollectionSummary},
     config::POSTMAN_COLLECTION_SCHEMA,
     models::{
-        FormField, HeaderRow, MultipartField, MultipartValue, Request, RequestBody,
-        parse_supported_method,
+        KeyValue, MultipartField, MultipartValue, Request, RequestBody, parse_supported_method,
+        validate_json,
     },
 };
 
@@ -165,7 +165,7 @@ fn import_request(
     let headers = request
         .get("header")
         .and_then(Value::as_array)
-        .map(|headers| import_headers(headers))
+        .map(|headers| import_key_values(headers))
         .unwrap_or_default();
     let body = import_body(request.get("body"), &headers, source_directory);
     let name = item
@@ -252,15 +252,15 @@ fn string_or_joined(value: Option<&Value>, separator: &str) -> String {
     }
 }
 
-fn import_headers(headers: &[Value]) -> Vec<HeaderRow> {
-    headers
+fn import_key_values(items: &[Value]) -> Vec<KeyValue> {
+    items
         .iter()
         .filter_map(Value::as_object)
-        .filter_map(|header| {
-            Some(HeaderRow {
-                enabled: header.get("disabled").and_then(Value::as_bool) != Some(true),
-                name: header.get("key")?.as_str()?.to_owned(),
-                value: header
+        .filter_map(|item| {
+            Some(KeyValue {
+                enabled: item.get("disabled").and_then(Value::as_bool) != Some(true),
+                name: item.get("key")?.as_str()?.to_owned(),
+                value: item
                     .get("value")
                     .and_then(Value::as_str)
                     .unwrap_or_default()
@@ -270,11 +270,7 @@ fn import_headers(headers: &[Value]) -> Vec<HeaderRow> {
         .collect()
 }
 
-fn import_body(
-    body: Option<&Value>,
-    headers: &[HeaderRow],
-    source_directory: &Path,
-) -> RequestBody {
+fn import_body(body: Option<&Value>, headers: &[KeyValue], source_directory: &Path) -> RequestBody {
     let Some(body) = body.and_then(Value::as_object) else {
         return RequestBody::None;
     };
@@ -309,9 +305,7 @@ fn import_body(
             });
             if language_is_json
                 || content_type_is_json
-                || (language.is_none()
-                    && content_type.is_none()
-                    && serde_json::from_str::<Value>(raw).is_ok())
+                || (language.is_none() && content_type.is_none() && validate_json(raw).is_ok())
             {
                 RequestBody::Json(raw.to_owned())
             } else if language_is_xml || content_type_is_xml {
@@ -320,7 +314,7 @@ fn import_body(
                 RequestBody::Text(raw.to_owned())
             }
         }
-        Some("urlencoded") => RequestBody::FormUrlEncoded(import_urlencoded(
+        Some("urlencoded") => RequestBody::FormUrlEncoded(import_key_values(
             body.get("urlencoded")
                 .and_then(Value::as_array)
                 .map(Vec::as_slice)
@@ -335,24 +329,6 @@ fn import_body(
         Some(mode) if mode != "none" => RequestBody::None,
         _ => RequestBody::None,
     }
-}
-
-fn import_urlencoded(fields: &[Value]) -> Vec<FormField> {
-    fields
-        .iter()
-        .filter_map(Value::as_object)
-        .filter_map(|field| {
-            Some(FormField {
-                enabled: field.get("disabled").and_then(Value::as_bool) != Some(true),
-                name: field.get("key")?.as_str()?.to_owned(),
-                value: field
-                    .get("value")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned(),
-            })
-        })
-        .collect()
 }
 
 fn import_formdata(fields: &[Value], source_directory: &Path) -> Vec<MultipartField> {
@@ -399,20 +375,10 @@ fn export_request(request: &CollectionRequest, destination_directory: &Path) -> 
         .request
         .headers
         .iter()
-        .map(|header| {
-            let mut value = json!({
-                "key": header.name,
-                "value": header.value,
-                "type": "text",
-            });
-            if !header.enabled {
-                value["disabled"] = Value::Bool(true);
-            }
-            value
-        })
+        .map(export_key_value)
         .collect::<Vec<_>>();
     let mut exported = json!({
-        "name": request.node.name,
+        "name": request.summary.name,
         "request": {
             "method": request.request.method.as_str(),
             "header": headers,
@@ -435,7 +401,7 @@ fn export_request(request: &CollectionRequest, destination_directory: &Path) -> 
             "mode": "urlencoded",
             "urlencoded": fields
                 .iter()
-                .map(export_urlencoded)
+                .map(export_key_value)
                 .collect::<Vec<_>>(),
         })),
         RequestBody::Text(source) => Some(json!({
@@ -482,13 +448,13 @@ fn export_formdata(field: &MultipartField, destination_directory: &Path) -> Valu
     exported
 }
 
-fn export_urlencoded(field: &FormField) -> Value {
+fn export_key_value(item: &KeyValue) -> Value {
     let mut exported = json!({
-        "key": field.name,
-        "value": field.value,
+        "key": item.name,
+        "value": item.value,
         "type": "text",
     });
-    if !field.enabled {
+    if !item.enabled {
         exported["disabled"] = Value::Bool(true);
     }
     exported
@@ -525,7 +491,7 @@ mod tests {
             imported
                 .requests
                 .iter()
-                .map(|request| request.node.name.as_str())
+                .map(|request| request.summary.name.as_str())
                 .collect::<Vec<_>>(),
             ["First", "Second", "Third"]
         );
@@ -533,7 +499,7 @@ mod tests {
             imported
                 .requests
                 .iter()
-                .map(|request| request.node.position)
+                .map(|request| request.summary.position)
                 .collect::<Vec<_>>(),
             [0, 1, 2]
         );
@@ -656,9 +622,9 @@ mod tests {
         assert_eq!(
             imported.requests[0].request.body,
             RequestBody::FormUrlEncoded(vec![
-                FormField::enabled("name", "Pakpos"),
-                FormField::enabled("tag", "one two"),
-                FormField {
+                KeyValue::enabled("name", "Pakpos"),
+                KeyValue::enabled("tag", "one two"),
+                KeyValue {
                     enabled: false,
                     name: "ignored".to_owned(),
                     value: "value".to_owned(),
@@ -692,7 +658,7 @@ mod tests {
             Arc::new(Request {
                 method: Method::POST,
                 url: "https://example.com/upload?tag=one&tag=two".to_owned(),
-                headers: vec![HeaderRow {
+                headers: vec![KeyValue {
                     enabled: false,
                     name: "X-Test".to_owned(),
                     value: "value".to_owned(),

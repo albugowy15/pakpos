@@ -1,13 +1,13 @@
 //! Persistent collection domain values shared across application and storage.
 //!
-//! [`CollectionSummary`] identifies a collection, [`CollectionNode`] carries the
+//! [`CollectionSummary`] identifies a collection, [`RequestSummary`] carries the
 //! lightweight metadata needed by the sidebar, and [`CollectionRequest`] pairs a
-//! node with lazily loaded request details. UUIDs, rather than display names or
+//! summary with lazily loaded request details. UUIDs, rather than display names or
 //! list positions, are the stable identities.
 //!
-//! `CollectionNode::method` is a read-side cache used for list rendering. It is
+//! `RequestSummary::method` is a read-side cache used for list rendering. It is
 //! intentionally excluded from equality because method changes belong to the
-//! request detail record, not node-metadata dirty tracking.
+//! request detail record, not summary-metadata dirty tracking.
 
 use std::sync::Arc;
 
@@ -32,16 +32,16 @@ impl CollectionSummary {
 
 /// Lightweight metadata for a request belonging directly to a collection.
 #[derive(Debug, Clone)]
-pub struct CollectionNode {
+pub struct RequestSummary {
     pub id: Uuid,
     pub collection_id: Uuid,
     pub name: String,
     pub position: u32,
     /// Request method metadata used by the sidebar without loading request bodies.
-    pub method: Option<Method>,
+    pub method: Method,
 }
 
-impl PartialEq for CollectionNode {
+impl PartialEq for RequestSummary {
     fn eq(&self, other: &Self) -> bool {
         self.id == other.id
             && self.collection_id == other.collection_id
@@ -50,23 +50,28 @@ impl PartialEq for CollectionNode {
     }
 }
 
-impl Eq for CollectionNode {}
+impl Eq for RequestSummary {}
 
-impl CollectionNode {
-    pub fn request(collection_id: Uuid, name: impl Into<String>, position: u32) -> Self {
+impl RequestSummary {
+    pub fn new(
+        collection_id: Uuid,
+        name: impl Into<String>,
+        position: u32,
+        method: Method,
+    ) -> Self {
         Self {
             id: Uuid::new_v4(),
             collection_id,
             name: name.into(),
             position,
-            method: None,
+            method,
         }
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CollectionRequest {
-    pub node: CollectionNode,
+    pub summary: RequestSummary,
     /// Immutable details shared by the editor baseline and in-flight saves.
     pub request: Arc<Request>,
 }
@@ -78,9 +83,11 @@ impl CollectionRequest {
         position: u32,
         request: impl Into<Arc<Request>>,
     ) -> Self {
+        let request = request.into();
+        let method = request.method.clone();
         Self {
-            node: CollectionNode::request(collection_id, name, position),
-            request: request.into(),
+            summary: RequestSummary::new(collection_id, name, position, method),
+            request,
         }
     }
 }

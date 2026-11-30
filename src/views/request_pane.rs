@@ -10,7 +10,7 @@ use gpui_kit::{
     Subscription, Window,
     assets::IconName as LucideIcon,
     component::{
-        ActiveTheme as _, Disableable as _, IconName, WindowExt as _,
+        ActiveTheme as _, Disableable as _, IconName,
         button::{Button, ButtonVariants as _, DropdownButton},
         checkbox::Checkbox,
         h_flex,
@@ -28,18 +28,17 @@ use gpui_kit::{
 use pakpos::{
     body_format::{BodyFormat, format_body},
     config::{EDITOR_INDENT_WIDTH, EDITOR_TAB_WIDTH, SUPPORTED_METHODS},
-    models::{FormField, HeaderRow, Method, MultipartField, MultipartValue, Request, RequestBody},
+    models::{BodyMode, KeyValue, Method, MultipartField, MultipartValue, Request, RequestBody},
 };
 
 use crate::{
     store::{WorkspaceEvent, WorkspaceStore},
     views::{
-        FoldAll, FoldSection, UnfoldAll, UnfoldSection,
-        dialogs::prompt_multipart_file,
+        dialogs::prompt_single_file,
         folding::{
-            FoldSync, build_editor_context_menu, configure_foldable_editor, fold_all_sections,
-            fold_section_at_cursor, unfold_all_sections, unfold_section_at_cursor,
+            FoldSync, attach_fold_actions, build_editor_context_menu, configure_foldable_editor,
         },
+        push_toast,
     },
 };
 
@@ -55,50 +54,6 @@ impl SelectItem for MethodChoice {
 
     fn value(&self) -> &Self::Value {
         &self.0
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum BodyMode {
-    #[default]
-    None,
-    Json,
-    Xml,
-    FormUrlEncoded,
-    Multipart,
-    Text,
-}
-
-impl BodyMode {
-    pub(crate) const ALL: [Self; 6] = [
-        Self::None,
-        Self::Json,
-        Self::Xml,
-        Self::FormUrlEncoded,
-        Self::Multipart,
-        Self::Text,
-    ];
-
-    pub(crate) fn label(self) -> &'static str {
-        match self {
-            Self::None => "None",
-            Self::Json => "JSON",
-            Self::Xml => "XML",
-            Self::FormUrlEncoded => "Form Url Encoded",
-            Self::Multipart => "Form Multipart",
-            Self::Text => "Plain Text",
-        }
-    }
-
-    pub(crate) fn from_body(body: &RequestBody) -> Self {
-        match body {
-            RequestBody::None => Self::None,
-            RequestBody::Json(_) => Self::Json,
-            RequestBody::Xml(_) => Self::Xml,
-            RequestBody::FormUrlEncoded(_) => Self::FormUrlEncoded,
-            RequestBody::Multipart(_) => Self::Multipart,
-            RequestBody::Text(_) => Self::Text,
-        }
     }
 }
 
@@ -122,6 +77,15 @@ enum MultipartKind {
     #[default]
     Text,
     File,
+}
+
+impl MultipartKind {
+    fn value_placeholder(self) -> &'static str {
+        match self {
+            Self::Text => "Text value",
+            Self::File => "File path",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -154,32 +118,158 @@ struct KeyValueRow {
     enabled: bool,
     name: Entity<InputState>,
     value: Entity<InputState>,
-    _subscriptions: Vec<Subscription>,
+    _subscriptions: [Subscription; 2],
+}
+
+impl KeyValueRow {
+    fn new(
+        id: u64,
+        enabled: bool,
+        placeholders: (&'static str, &'static str),
+        initial: (&str, &str),
+        window: &mut Window,
+        cx: &mut Context<RequestPaneView>,
+    ) -> Self {
+        let (name_placeholder, value_placeholder) = placeholders;
+        let (name_text, value_text) = initial;
+        let name = cx.new(|cx| {
+            let mut input = InputState::new(window, cx).placeholder(name_placeholder);
+            if !name_text.is_empty() {
+                input.set_value(name_text.to_owned(), window, cx);
+            }
+            input
+        });
+        let value = cx.new(|cx| {
+            let mut input = InputState::new(window, cx).placeholder(value_placeholder);
+            if !value_text.is_empty() {
+                input.set_value(value_text.to_owned(), window, cx);
+            }
+            input
+        });
+        let subscriptions = [
+            RequestPaneView::subscribe_row_input(&name, window, cx),
+            RequestPaneView::subscribe_row_input(&value, window, cx),
+        ];
+        Self {
+            id,
+            enabled,
+            name,
+            value,
+            _subscriptions: subscriptions,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct KeyValueListSpec {
+    scroll_id: &'static str,
+    row_prefix: &'static str,
+    enabled_prefix: &'static str,
+    remove_prefix: &'static str,
+    add_button_id: &'static str,
+    add_label: &'static str,
+    name_placeholder: &'static str,
+    name_aria: &'static str,
+    value_aria: &'static str,
+    enabled_label: &'static str,
+    remove_label: &'static str,
+}
+
+const HEADERS_SPEC: KeyValueListSpec = KeyValueListSpec {
+    scroll_id: "headers-rows-scroll",
+    row_prefix: "header-row",
+    enabled_prefix: "header-enabled",
+    remove_prefix: "header-remove",
+    add_button_id: "add-header",
+    add_label: "Add header",
+    name_placeholder: "Header name",
+    name_aria: "Header name",
+    value_aria: "Header value",
+    enabled_label: "Send this header",
+    remove_label: "Remove header",
+};
+
+const FORM_SPEC: KeyValueListSpec = KeyValueListSpec {
+    scroll_id: "form-rows-scroll",
+    row_prefix: "form-row",
+    enabled_prefix: "form-enabled",
+    remove_prefix: "form-remove",
+    add_button_id: "add-form-field",
+    add_label: "Add field",
+    name_placeholder: "Key",
+    name_aria: "Form field key",
+    value_aria: "Form field value",
+    enabled_label: "Send this form field",
+    remove_label: "Remove form field",
+};
+
+struct KeyValueList {
+    spec: KeyValueListSpec,
+    rows: Vec<KeyValueRow>,
+}
+
+impl KeyValueList {
+    fn new(spec: KeyValueListSpec) -> Self {
+        Self {
+            spec,
+            rows: Vec::new(),
+        }
+    }
+
+    fn push_row(
+        &mut self,
+        id: u64,
+        enabled: bool,
+        name_text: &str,
+        value_text: &str,
+        window: &mut Window,
+        cx: &mut Context<RequestPaneView>,
+    ) {
+        self.rows.push(KeyValueRow::new(
+            id,
+            enabled,
+            (self.spec.name_placeholder, "Value"),
+            (name_text, value_text),
+            window,
+            cx,
+        ));
+    }
+
+    fn collect(&self, cx: &App) -> Vec<KeyValue> {
+        self.rows
+            .iter()
+            .map(|row| KeyValue {
+                enabled: row.enabled,
+                name: row.name.read(cx).value().to_string(),
+                value: row.value.read(cx).value().to_string(),
+            })
+            .collect()
+    }
 }
 
 struct MultipartRow {
-    id: u64,
-    enabled: bool,
-    name: Entity<InputState>,
+    row: KeyValueRow,
     kind_select: Entity<SelectState<SearchableVec<MultipartKindChoice>>>,
-    kind: MultipartKind,
-    value: Entity<InputState>,
-    _subscriptions: Vec<Subscription>,
+    _kind_sub: Subscription,
 }
 
-type FoldSyncGetter = fn(&mut RequestPaneView) -> &mut FoldSync;
+impl MultipartRow {
+    fn kind(&self, cx: &App) -> MultipartKind {
+        self.kind_select
+            .read(cx)
+            .selected_value()
+            .copied()
+            .unwrap_or_default()
+    }
+}
 
 #[derive(Debug, Clone)]
 pub(crate) enum RequestPaneEvent {
     AutosaveRequested,
+    BodyModeChanged(BodyMode),
     SendRequested,
-    CancelRequested,
     CopyCurl,
     PasteCurl,
-    Toast {
-        message: SharedString,
-        is_error: bool,
-    },
 }
 
 pub(crate) struct RequestPaneView {
@@ -188,21 +278,33 @@ pub(crate) struct RequestPaneView {
     url_input: Entity<InputState>,
     active_tab: RequestTab,
     next_row_id: u64,
-    headers: Vec<KeyValueRow>,
+    headers: KeyValueList,
     body_mode_select: Entity<SelectState<SearchableVec<BodyModeChoice>>>,
     body_mode: BodyMode,
-    json_editor: Entity<EditorState>,
-    xml_editor: Entity<EditorState>,
-    text_editor: Entity<EditorState>,
-    json_folds: FoldSync,
-    xml_folds: FoldSync,
-    text_folds: FoldSync,
-    form_rows: Vec<KeyValueRow>,
+    body_editor: Entity<EditorState>,
+    body_folds: FoldSync,
+    form_rows: KeyValueList,
     multipart_rows: Vec<MultipartRow>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl EventEmitter<RequestPaneEvent> for RequestPaneView {}
+
+fn text_body_config(
+    mode: BodyMode,
+) -> Option<(&'static str, BodyFormat, &'static str, &'static str)> {
+    match mode {
+        BodyMode::Json => Some(("json", BodyFormat::Json, "JSON request body", "Format JSON")),
+        BodyMode::Xml => Some(("xml", BodyFormat::Xml, "XML request body", "Format XML")),
+        BodyMode::Text => Some((
+            "text",
+            BodyFormat::Auto,
+            "Text request body",
+            "Format body (JSON or XML)",
+        )),
+        BodyMode::None | BodyMode::FormUrlEncoded | BodyMode::Multipart => None,
+    }
+}
 
 impl RequestPaneView {
     pub(crate) fn new(
@@ -238,9 +340,8 @@ impl RequestPaneView {
             state
         });
 
-        let json_editor = build_body_editor("json", window, cx);
-        let xml_editor = build_body_editor("xml", window, cx);
-        let text_editor = build_body_editor("text", window, cx);
+        let body_editor = build_body_editor("text", window, cx);
+        let body_folds = FoldSync::new(body_editor.clone());
 
         let mut subscriptions = Vec::new();
         subscriptions.push(cx.observe(&store, |_, _, cx| cx.notify()));
@@ -283,44 +384,31 @@ impl RequestPaneView {
         subscriptions.push(cx.subscribe_in(
             &body_mode_select,
             window,
-            |this, _, event: &SelectEvent<SearchableVec<BodyModeChoice>>, _, cx| {
+            |this, _, event: &SelectEvent<SearchableVec<BodyModeChoice>>, window, cx| {
                 if let SelectEvent::Confirm(Some(mode)) = event {
-                    this.body_mode = *mode;
-                    cx.emit(RequestPaneEvent::AutosaveRequested);
-                    cx.notify();
+                    this.handle_body_mode_selected(*mode, window, cx);
                 }
             },
         ));
 
-        let editor_bindings: [(&Entity<EditorState>, FoldSyncGetter); 3] = [
-            (&json_editor, Self::json_folds_mut),
-            (&xml_editor, Self::xml_folds_mut),
-            (&text_editor, Self::text_folds_mut),
-        ];
-        for (editor, get_sync) in editor_bindings {
-            subscriptions.push(cx.subscribe_in(
-                editor,
-                window,
-                move |this, _, event: &InputEvent, _, cx| match event {
-                    InputEvent::Change => {
-                        get_sync(this).refresh_after_edit(get_sync, cx);
-                        cx.notify();
-                    }
-                    InputEvent::Blur => cx.emit(RequestPaneEvent::AutosaveRequested),
-                    InputEvent::PressEnter {
-                        secondary: true, ..
-                    } => cx.emit(RequestPaneEvent::SendRequested),
-                    _ => {}
-                },
-            ));
-            subscriptions.push(cx.observe(editor, move |this, _, cx| {
-                get_sync(this).enforce_cached_candidates(cx);
-            }));
-        }
-
-        let json_folds = FoldSync::new(json_editor.clone());
-        let xml_folds = FoldSync::new(xml_editor.clone());
-        let text_folds = FoldSync::new(text_editor.clone());
+        subscriptions.push(cx.subscribe_in(
+            &body_editor,
+            window,
+            |this, _, event: &InputEvent, _, cx| match event {
+                InputEvent::Change => {
+                    this.body_folds.refresh_after_edit(Self::body_folds_mut, cx);
+                    cx.notify();
+                }
+                InputEvent::Blur => cx.emit(RequestPaneEvent::AutosaveRequested),
+                InputEvent::PressEnter {
+                    secondary: true, ..
+                } => cx.emit(RequestPaneEvent::SendRequested),
+                _ => {}
+            },
+        ));
+        subscriptions.push(cx.observe(&body_editor, |this, _, cx| {
+            this.body_folds.enforce_cached_candidates(cx);
+        }));
 
         let mut view = Self {
             store,
@@ -328,22 +416,16 @@ impl RequestPaneView {
             url_input,
             active_tab: RequestTab::Headers,
             next_row_id: 1,
-            headers: Vec::new(),
+            headers: KeyValueList::new(HEADERS_SPEC),
             body_mode_select,
             body_mode: BodyMode::None,
-            json_editor,
-            xml_editor,
-            text_editor,
-            json_folds,
-            xml_folds,
-            text_folds,
-            form_rows: Vec::new(),
+            body_editor,
+            body_folds,
+            form_rows: KeyValueList::new(FORM_SPEC),
             multipart_rows: Vec::new(),
             _subscriptions: subscriptions,
         };
-        view.push_header_row(true, "", "", window, cx);
-        view.push_form_row(true, "", "", window, cx);
-        view.push_multipart_row(true, "", MultipartKind::Text, "", window, cx);
+        view.push_kv_row(Self::headers_mut, true, "", "", window, cx);
         view
     }
 
@@ -355,6 +437,18 @@ impl RequestPaneView {
         let id = self.next_row_id;
         self.next_row_id = self.next_row_id.wrapping_add(1);
         id
+    }
+
+    fn headers_mut(&mut self) -> &mut KeyValueList {
+        &mut self.headers
+    }
+
+    fn form_rows_mut(&mut self) -> &mut KeyValueList {
+        &mut self.form_rows
+    }
+
+    fn body_folds_mut(&mut self) -> &mut FoldSync {
+        &mut self.body_folds
     }
 
     fn subscribe_row_input(
@@ -375,8 +469,9 @@ impl RequestPaneView {
         )
     }
 
-    fn push_header_row(
+    fn push_kv_row(
         &mut self,
+        get_list: fn(&mut Self) -> &mut KeyValueList,
         enabled: bool,
         name_text: &str,
         value_text: &str,
@@ -384,67 +479,24 @@ impl RequestPaneView {
         cx: &mut Context<Self>,
     ) {
         let id = self.alloc_row_id();
-        let name = cx.new(|cx| {
-            let mut input = InputState::new(window, cx).placeholder("Header name");
-            if !name_text.is_empty() {
-                input.set_value(name_text.to_owned(), window, cx);
-            }
-            input
-        });
-        let value = cx.new(|cx| {
-            let mut input = InputState::new(window, cx).placeholder("Value");
-            if !value_text.is_empty() {
-                input.set_value(value_text.to_owned(), window, cx);
-            }
-            input
-        });
-        let subs = vec![
-            Self::subscribe_row_input(&name, window, cx),
-            Self::subscribe_row_input(&value, window, cx),
-        ];
-        self.headers.push(KeyValueRow {
-            id,
-            enabled,
-            name,
-            value,
-            _subscriptions: subs,
-        });
+        get_list(self).push_row(id, enabled, name_text, value_text, window, cx);
     }
 
-    fn push_form_row(
+    fn apply_kv_list(
         &mut self,
-        enabled: bool,
-        name_text: &str,
-        value_text: &str,
+        get_list: fn(&mut Self) -> &mut KeyValueList,
+        items: &[KeyValue],
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let id = self.alloc_row_id();
-        let name = cx.new(|cx| {
-            let mut input = InputState::new(window, cx).placeholder("Key");
-            if !name_text.is_empty() {
-                input.set_value(name_text.to_owned(), window, cx);
+        get_list(self).rows.clear();
+        if items.is_empty() {
+            self.push_kv_row(get_list, true, "", "", window, cx);
+        } else {
+            for item in items {
+                self.push_kv_row(get_list, item.enabled, &item.name, &item.value, window, cx);
             }
-            input
-        });
-        let value = cx.new(|cx| {
-            let mut input = InputState::new(window, cx).placeholder("Value");
-            if !value_text.is_empty() {
-                input.set_value(value_text.to_owned(), window, cx);
-            }
-            input
-        });
-        let subs = vec![
-            Self::subscribe_row_input(&name, window, cx),
-            Self::subscribe_row_input(&value, window, cx),
-        ];
-        self.form_rows.push(KeyValueRow {
-            id,
-            enabled,
-            name,
-            value,
-            _subscriptions: subs,
-        });
+        }
     }
 
     fn push_multipart_row(
@@ -457,24 +509,14 @@ impl RequestPaneView {
         cx: &mut Context<Self>,
     ) {
         let id = self.alloc_row_id();
-        let name = cx.new(|cx| {
-            let mut input = InputState::new(window, cx).placeholder("Field name");
-            if !name_text.is_empty() {
-                input.set_value(name_text.to_owned(), window, cx);
-            }
-            input
-        });
-        let placeholder = match kind {
-            MultipartKind::Text => "Text value",
-            MultipartKind::File => "File path",
-        };
-        let value = cx.new(|cx| {
-            let mut input = InputState::new(window, cx).placeholder(placeholder);
-            if !value_text.is_empty() {
-                input.set_value(value_text.to_owned(), window, cx);
-            }
-            input
-        });
+        let row = KeyValueRow::new(
+            id,
+            enabled,
+            ("Field name", kind.value_placeholder()),
+            (name_text, value_text),
+            window,
+            cx,
+        );
         let kind_select = cx.new(|cx| {
             let items = SearchableVec::new(vec![
                 MultipartKindChoice(MultipartKind::Text),
@@ -491,13 +533,9 @@ impl RequestPaneView {
                 let SelectEvent::Confirm(Some(new_kind)) = event else {
                     return;
                 };
-                if let Some(row) = this.multipart_rows.iter_mut().find(|r| r.id == id) {
-                    row.kind = *new_kind;
-                    let placeholder = match new_kind {
-                        MultipartKind::Text => "Text value",
-                        MultipartKind::File => "File path",
-                    };
-                    row.value.update(cx, |input, cx| {
+                if let Some(item) = this.multipart_rows.iter().find(|r| r.row.id == id) {
+                    let placeholder = new_kind.value_placeholder();
+                    item.row.value.update(cx, |input, cx| {
                         input.set_placeholder(placeholder, window, cx);
                     });
                     cx.emit(RequestPaneEvent::AutosaveRequested);
@@ -505,20 +543,55 @@ impl RequestPaneView {
                 }
             },
         );
-        let subs = vec![
-            Self::subscribe_row_input(&name, window, cx),
-            Self::subscribe_row_input(&value, window, cx),
-            kind_sub,
-        ];
         self.multipart_rows.push(MultipartRow {
-            id,
-            enabled,
-            name,
+            row,
             kind_select,
-            kind,
-            value,
-            _subscriptions: subs,
+            _kind_sub: kind_sub,
         });
+    }
+
+    fn handle_body_mode_selected(
+        &mut self,
+        next_mode: BodyMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if next_mode == self.body_mode {
+            return;
+        }
+        if self.store.read(cx).active_request_id().is_some() {
+            // Keep `self.body_mode` at the outgoing mode until WorkspaceStore
+            // collects and persists the outgoing body and loads `next_mode`.
+            cx.emit(RequestPaneEvent::BodyModeChanged(next_mode));
+        } else {
+            self.apply_local_body_mode(next_mode, window, cx);
+        }
+    }
+
+    /// Switches body mode locally when no persisted request is active (such as
+    /// in an empty collection or standalone pane tests).
+    fn apply_local_body_mode(
+        &mut self,
+        mode: BodyMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.body_mode = mode;
+        if let Some((lang, _, _, _)) = text_body_config(mode) {
+            self.body_editor.update(cx, |editor, cx| {
+                editor.unfold_all(cx);
+                editor.set_highlighter(lang, cx);
+            });
+            self.body_folds
+                .refresh_after_programmatic_update(Self::body_folds_mut, cx);
+        }
+        if mode == BodyMode::FormUrlEncoded && self.form_rows.rows.is_empty() {
+            self.push_kv_row(Self::form_rows_mut, true, "", "", window, cx);
+        }
+        if mode == BodyMode::Multipart && self.multipart_rows.is_empty() {
+            self.push_multipart_row(true, "", MultipartKind::Text, "", window, cx);
+        }
+        cx.notify();
     }
 
     pub(crate) fn collect_request(&self, cx: &App) -> Request {
@@ -529,47 +602,30 @@ impl RequestPaneView {
             .cloned()
             .unwrap_or(Method::GET);
         let url = self.url_input.read(cx).value().to_string();
-        let headers = self
-            .headers
-            .iter()
-            .map(|row| HeaderRow {
-                enabled: row.enabled,
-                name: row.name.read(cx).value().to_string(),
-                value: row.value.read(cx).value().to_string(),
-            })
-            .collect();
+        let headers = self.headers.collect(cx);
         let body = match self.body_mode {
             BodyMode::None => RequestBody::None,
-            BodyMode::Json => RequestBody::Json(self.json_editor.read(cx).value().to_string()),
-            BodyMode::Xml => RequestBody::Xml(self.xml_editor.read(cx).value().to_string()),
-            BodyMode::FormUrlEncoded => RequestBody::FormUrlEncoded(
-                self.form_rows
-                    .iter()
-                    .map(|row| FormField {
-                        enabled: row.enabled,
-                        name: row.name.read(cx).value().to_string(),
-                        value: row.value.read(cx).value().to_string(),
-                    })
-                    .collect(),
-            ),
+            BodyMode::Json => RequestBody::Json(self.body_editor.read(cx).value().to_string()),
+            BodyMode::Xml => RequestBody::Xml(self.body_editor.read(cx).value().to_string()),
+            BodyMode::Text => RequestBody::Text(self.body_editor.read(cx).value().to_string()),
+            BodyMode::FormUrlEncoded => RequestBody::FormUrlEncoded(self.form_rows.collect(cx)),
             BodyMode::Multipart => RequestBody::Multipart(
                 self.multipart_rows
                     .iter()
-                    .map(|row| MultipartField {
-                        enabled: row.enabled,
-                        name: row.name.read(cx).value().to_string(),
-                        value: match row.kind {
+                    .map(|item| MultipartField {
+                        enabled: item.row.enabled,
+                        name: item.row.name.read(cx).value().to_string(),
+                        value: match item.kind(cx) {
                             MultipartKind::Text => {
-                                MultipartValue::Text(row.value.read(cx).value().to_string())
+                                MultipartValue::Text(item.row.value.read(cx).value().to_string())
                             }
                             MultipartKind::File => MultipartValue::File(PathBuf::from(
-                                row.value.read(cx).value().as_str(),
+                                item.row.value.read(cx).value().as_str(),
                             )),
                         },
                     })
                     .collect(),
             ),
-            BodyMode::Text => RequestBody::Text(self.text_editor.read(cx).value().to_string()),
         };
 
         Request {
@@ -593,70 +649,53 @@ impl RequestPaneView {
             input.set_value(request.url.clone(), window, cx);
         });
 
-        self.headers.clear();
-        if request.headers.is_empty() {
-            self.push_header_row(true, "", "", window, cx);
-        } else {
-            for header in &request.headers {
-                self.push_header_row(header.enabled, &header.name, &header.value, window, cx);
-            }
-        }
+        self.apply_kv_list(Self::headers_mut, &request.headers, window, cx);
 
-        let mode = BodyMode::from_body(&request.body);
+        let mode = request.body.mode();
         self.body_mode = mode;
         self.body_mode_select.update(cx, |select, cx| {
             select.set_selected_value(&mode, window, cx);
         });
 
-        let (json_text, xml_text, text_text, form_fields, multipart_fields) = match &request.body {
-            RequestBody::None => ("", "", "", &[][..], &[][..]),
-            RequestBody::Json(body) => (body.as_str(), "", "", &[][..], &[][..]),
-            RequestBody::Xml(body) => ("", body.as_str(), "", &[][..], &[][..]),
-            RequestBody::Text(body) => ("", "", body.as_str(), &[][..], &[][..]),
-            RequestBody::FormUrlEncoded(fields) => ("", "", "", fields.as_slice(), &[][..]),
-            RequestBody::Multipart(fields) => ("", "", "", &[][..], fields.as_slice()),
+        let (editor_lang, editor_text) = match &request.body {
+            RequestBody::Json(body) => ("json", body.as_str()),
+            RequestBody::Xml(body) => ("xml", body.as_str()),
+            RequestBody::Text(body) => ("text", body.as_str()),
+            RequestBody::None | RequestBody::FormUrlEncoded(_) | RequestBody::Multipart(_) => {
+                ("text", "")
+            }
         };
+        self.body_editor.update(cx, |editor, cx| {
+            editor.unfold_all(cx);
+            editor.set_highlighter(editor_lang, cx);
+            editor.set_value(editor_text, window, cx);
+        });
+        self.body_folds
+            .refresh_after_programmatic_update(Self::body_folds_mut, cx);
 
-        self.json_editor.update(cx, |editor, cx| {
-            editor.unfold_all(cx);
-            editor.set_value(json_text, window, cx);
-        });
-        self.xml_editor.update(cx, |editor, cx| {
-            editor.unfold_all(cx);
-            editor.set_value(xml_text, window, cx);
-        });
-        self.text_editor.update(cx, |editor, cx| {
-            editor.unfold_all(cx);
-            editor.set_value(text_text, window, cx);
-        });
-        self.json_folds
-            .refresh_after_programmatic_update(Self::json_folds_mut, cx);
-        self.xml_folds
-            .refresh_after_programmatic_update(Self::xml_folds_mut, cx);
-        self.text_folds
-            .refresh_after_programmatic_update(Self::text_folds_mut, cx);
-
-        self.form_rows.clear();
-        if form_fields.is_empty() {
-            self.push_form_row(true, "", "", window, cx);
-        } else {
-            for field in form_fields {
-                self.push_form_row(field.enabled, &field.name, &field.value, window, cx);
+        match &request.body {
+            RequestBody::FormUrlEncoded(fields) => {
+                self.apply_kv_list(Self::form_rows_mut, fields, window, cx);
+            }
+            _ => {
+                self.form_rows.rows.clear();
             }
         }
 
         self.multipart_rows.clear();
-        if multipart_fields.is_empty() {
-            self.push_multipart_row(true, "", MultipartKind::Text, "", window, cx);
-        } else {
-            for field in multipart_fields {
-                let (kind, value) = match &field.value {
-                    MultipartValue::Text(text) => (MultipartKind::Text, text.clone()),
-                    MultipartValue::File(path) => {
-                        (MultipartKind::File, path.to_string_lossy().into_owned())
-                    }
-                };
-                self.push_multipart_row(field.enabled, &field.name, kind, &value, window, cx);
+        if let RequestBody::Multipart(fields) = &request.body {
+            if fields.is_empty() {
+                self.push_multipart_row(true, "", MultipartKind::Text, "", window, cx);
+            } else {
+                for field in fields {
+                    let (kind, value) = match &field.value {
+                        MultipartValue::Text(text) => (MultipartKind::Text, text.clone()),
+                        MultipartValue::File(path) => {
+                            (MultipartKind::File, path.to_string_lossy().into_owned())
+                        }
+                    };
+                    self.push_multipart_row(field.enabled, &field.name, kind, &value, window, cx);
+                }
             }
         }
 
@@ -664,72 +703,32 @@ impl RequestPaneView {
     }
 
     pub(crate) fn format_active_body(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (editor, format, get_sync): (Entity<EditorState>, BodyFormat, FoldSyncGetter) =
-            match self.body_mode {
-                BodyMode::Json => (
-                    self.json_editor.clone(),
-                    BodyFormat::Json,
-                    Self::json_folds_mut,
-                ),
-                BodyMode::Xml => (
-                    self.xml_editor.clone(),
-                    BodyFormat::Xml,
-                    Self::xml_folds_mut,
-                ),
-                BodyMode::Text => (
-                    self.text_editor.clone(),
-                    BodyFormat::Auto,
-                    Self::text_folds_mut,
-                ),
-                _ => return,
-            };
-        let current = editor.read(cx).value();
+        let Some((_, format, _, _)) = text_body_config(self.body_mode) else {
+            return;
+        };
+        let current = self.body_editor.read(cx).value();
         match format_body(current.as_str(), format, EDITOR_INDENT_WIDTH) {
             Ok(formatted) => {
                 if formatted != current.as_str() {
-                    editor.update(cx, |state, cx| {
+                    self.body_editor.update(cx, |state, cx| {
                         state.unfold_all(cx);
                         state.replace_all(formatted, window, cx);
                     });
-                    get_sync(self).refresh_after_programmatic_update(get_sync, cx);
+                    self.body_folds
+                        .refresh_after_programmatic_update(Self::body_folds_mut, cx);
                     cx.emit(RequestPaneEvent::AutosaveRequested);
                     cx.notify();
                 }
             }
             Err(error) => {
-                cx.emit(RequestPaneEvent::Toast {
-                    message: format!("Could not format body: {error}").into(),
-                    is_error: true,
-                });
+                push_toast(window, cx, format!("Could not format body: {error}"), true);
             }
         }
     }
 
-    fn json_folds_mut(&mut self) -> &mut FoldSync {
-        &mut self.json_folds
-    }
-
-    fn xml_folds_mut(&mut self) -> &mut FoldSync {
-        &mut self.xml_folds
-    }
-
-    fn text_folds_mut(&mut self) -> &mut FoldSync {
-        &mut self.text_folds
-    }
-
     #[cfg(test)]
-    pub(crate) fn json_editor(&self) -> &Entity<EditorState> {
-        &self.json_editor
-    }
-
-    #[cfg(test)]
-    pub(crate) fn xml_editor(&self) -> &Entity<EditorState> {
-        &self.xml_editor
-    }
-
-    #[cfg(test)]
-    pub(crate) fn text_editor(&self) -> &Entity<EditorState> {
-        &self.text_editor
+    pub(crate) fn body_editor(&self) -> &Entity<EditorState> {
+        &self.body_editor
     }
 
     #[cfg(test)]
@@ -745,7 +744,7 @@ impl RequestPaneView {
 
     #[cfg(test)]
     pub(crate) fn first_header_row_id(&self) -> Option<u64> {
-        self.headers.first().map(|row| row.id)
+        self.headers.rows.first().map(|row| row.id)
     }
 
     #[cfg(test)]
@@ -755,33 +754,39 @@ impl RequestPaneView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.body_mode = mode;
         self.body_mode_select.update(cx, |select, cx| {
             select.set_selected_value(&mode, window, cx);
         });
-        cx.notify();
+        self.handle_body_mode_selected(mode, window, cx);
     }
 
-    fn render_headers_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_key_value_tab(
+        &self,
+        get_list: fn(&mut Self) -> &mut KeyValueList,
+        list: &KeyValueList,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let spec = list.spec;
         let mono_font = cx.theme().mono_font_family.clone();
-        v_flex().size_full().p_3().child(render_key_value_list(
-            "headers-rows-scroll",
-            !self.headers.is_empty(),
-            self.headers.iter().map(|row| {
+        render_key_value_list(
+            spec.scroll_id,
+            !list.rows.is_empty(),
+            list.rows.iter().map(|row| {
                 let row_id = row.id;
                 let enabled = row.enabled;
                 h_flex()
-                    .id(("header-row", row_id as usize))
+                    .id((spec.row_prefix, row_id as usize))
                     .w_full()
                     .items_center()
                     .gap_2()
                     .child(
-                        Checkbox::new(("header-enabled", row_id as usize))
+                        Checkbox::new((spec.enabled_prefix, row_id as usize))
                             .checked(enabled)
-                            .tooltip("Send this header")
-                            .accessibility_label("Send this header")
+                            .tooltip(spec.enabled_label)
+                            .accessibility_label(spec.enabled_label)
                             .on_click(cx.listener(move |this, checked, _, cx| {
-                                if let Some(item) = this.headers.iter_mut().find(|r| r.id == row_id)
+                                if let Some(item) =
+                                    get_list(this).rows.iter_mut().find(|r| r.id == row_id)
                                 {
                                     item.enabled = *checked;
                                     cx.emit(RequestPaneEvent::AutosaveRequested);
@@ -793,176 +798,75 @@ impl RequestPaneView {
                         div().flex_1().min_w_0().child(
                             Input::new(&row.name)
                                 .font_family(mono_font.clone())
-                                .aria_label("Header name"),
+                                .aria_label(spec.name_aria),
                         ),
                     )
                     .child(
                         div().flex_1().min_w_0().child(
                             Input::new(&row.value)
                                 .font_family(mono_font.clone())
-                                .aria_label("Header value"),
+                                .aria_label(spec.value_aria),
                         ),
                     )
                     .child(
-                        Button::new(("header-remove", row_id as usize))
+                        Button::new((spec.remove_prefix, row_id as usize))
                             .ghost()
                             .icon(LucideIcon::Trash)
-                            .tooltip("Remove header")
-                            .accessibility_label("Remove header")
+                            .tooltip(spec.remove_label)
+                            .accessibility_label(spec.remove_label)
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.headers.retain(|r| r.id != row_id);
+                                get_list(this).rows.retain(|r| r.id != row_id);
                                 cx.emit(RequestPaneEvent::AutosaveRequested);
                                 cx.notify();
                             })),
                     )
             }),
-            Button::new("add-header")
+            Button::new(spec.add_button_id)
                 .outline()
                 .icon(IconName::Plus)
-                .label("Add header")
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.push_header_row(true, "", "", window, cx);
+                .label(spec.add_label)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.push_kv_row(get_list, true, "", "", window, cx);
                     cx.emit(RequestPaneEvent::AutosaveRequested);
                     cx.notify();
                 })),
-        ))
+        )
     }
 
     fn render_body_editor(
         &self,
-        editor: &Entity<EditorState>,
         aria_label: &'static str,
         format_label: &'static str,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let is_empty = editor.read(cx).value().is_empty();
+        let is_empty = self.body_editor.read(cx).value().is_empty();
         let spacing = cx.theme().spacing_tokens();
-        let fold_editor = editor.clone();
-        let unfold_editor = editor.clone();
-        let fold_all_editor = editor.clone();
-        let unfold_all_editor = editor.clone();
-        let menu_editor = editor.clone();
-        div()
-            .relative()
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .on_action(move |_: &FoldSection, window, cx| {
-                if !window.has_active_dialog(cx) {
-                    fold_editor.update(cx, |state, cx| {
-                        fold_section_at_cursor(state, window, cx);
-                    });
-                }
-            })
-            .on_action(move |_: &UnfoldSection, window, cx| {
-                if !window.has_active_dialog(cx) {
-                    unfold_editor.update(cx, |state, cx| {
-                        unfold_section_at_cursor(state, cx);
-                    });
-                }
-            })
-            .on_action(move |_: &FoldAll, window, cx| {
-                if !window.has_active_dialog(cx) {
-                    fold_all_editor.update(cx, |state, cx| {
-                        fold_all_sections(state, window, cx);
-                    });
-                }
-            })
-            .on_action(move |_: &UnfoldAll, window, cx| {
-                if !window.has_active_dialog(cx) {
-                    unfold_all_editor.update(cx, |state, cx| {
-                        unfold_all_sections(state, cx);
-                    });
-                }
-            })
-            .child(
-                Editor::new(editor)
-                    .h_full()
-                    .aria_label(aria_label)
-                    .context_menu(move |_, _, cx| {
-                        build_editor_context_menu(&menu_editor, true, false, true, cx)
-                    }),
-            )
-            .child(
-                div().absolute().bottom(spacing.md).right(spacing.lg).child(
-                    Button::new("format-body-button")
-                        .outline()
-                        .icon(IconName::FileText)
-                        .label("Format")
-                        .tooltip(format_label)
-                        .accessibility_label(format_label)
-                        .disabled(is_empty)
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.format_active_body(window, cx);
-                        })),
-                ),
-            )
-    }
-
-    fn render_form_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let mono_font = cx.theme().mono_font_family.clone();
-        render_key_value_list(
-            "form-rows-scroll",
-            !self.form_rows.is_empty(),
-            self.form_rows.iter().map(|row| {
-                let row_id = row.id;
-                let enabled = row.enabled;
-                h_flex()
-                    .id(("form-row", row_id as usize))
-                    .w_full()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        Checkbox::new(("form-enabled", row_id as usize))
-                            .checked(enabled)
-                            .tooltip("Send this form field")
-                            .accessibility_label("Send this form field")
-                            .on_click(cx.listener(move |this, checked, _, cx| {
-                                if let Some(item) =
-                                    this.form_rows.iter_mut().find(|r| r.id == row_id)
-                                {
-                                    item.enabled = *checked;
-                                    cx.emit(RequestPaneEvent::AutosaveRequested);
-                                    cx.notify();
-                                }
-                            })),
-                    )
-                    .child(
-                        div().flex_1().min_w_0().child(
-                            Input::new(&row.name)
-                                .font_family(mono_font.clone())
-                                .aria_label("Form field key"),
-                        ),
-                    )
-                    .child(
-                        div().flex_1().min_w_0().child(
-                            Input::new(&row.value)
-                                .font_family(mono_font.clone())
-                                .aria_label("Form field value"),
-                        ),
-                    )
-                    .child(
-                        Button::new(("form-remove", row_id as usize))
-                            .ghost()
-                            .icon(LucideIcon::Trash)
-                            .tooltip("Remove form field")
-                            .accessibility_label("Remove form field")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.form_rows.retain(|r| r.id != row_id);
-                                cx.emit(RequestPaneEvent::AutosaveRequested);
-                                cx.notify();
-                            })),
-                    )
-            }),
-            Button::new("add-form-field")
-                .outline()
-                .icon(IconName::Plus)
-                .label("Add field")
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.push_form_row(true, "", "", window, cx);
-                    cx.emit(RequestPaneEvent::AutosaveRequested);
-                    cx.notify();
-                })),
+        let menu_editor = self.body_editor.clone();
+        attach_fold_actions(
+            div().relative().flex_1().min_h_0().w_full(),
+            &self.body_editor,
+        )
+        .child(
+            Editor::new(&self.body_editor)
+                .h_full()
+                .aria_label(aria_label)
+                .context_menu(move |_, _, cx| {
+                    build_editor_context_menu(&menu_editor, true, false, true, cx)
+                }),
+        )
+        .child(
+            div().absolute().bottom(spacing.md).right(spacing.lg).child(
+                Button::new("format-body-button")
+                    .outline()
+                    .icon(IconName::FileText)
+                    .label("Format")
+                    .tooltip(format_label)
+                    .accessibility_label(format_label)
+                    .disabled(is_empty)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.format_active_body(window, cx);
+                    })),
+            ),
         )
     }
 
@@ -971,11 +875,11 @@ impl RequestPaneView {
         render_key_value_list(
             "multipart-rows-scroll",
             !self.multipart_rows.is_empty(),
-            self.multipart_rows.iter().map(|row| {
-                let row_id = row.id;
-                let enabled = row.enabled;
-                let is_file = row.kind == MultipartKind::File;
-                let value_input = row.value.clone();
+            self.multipart_rows.iter().map(|item| {
+                let row_id = item.row.id;
+                let enabled = item.row.enabled;
+                let is_file = item.kind(cx) == MultipartKind::File;
+                let value_input = item.row.value.clone();
                 h_flex()
                     .id(("multipart-row", row_id as usize))
                     .w_full()
@@ -987,10 +891,10 @@ impl RequestPaneView {
                             .tooltip("Send this multipart field")
                             .accessibility_label("Send this multipart field")
                             .on_click(cx.listener(move |this, checked, _, cx| {
-                                if let Some(item) =
-                                    this.multipart_rows.iter_mut().find(|r| r.id == row_id)
+                                if let Some(entry) =
+                                    this.multipart_rows.iter_mut().find(|r| r.row.id == row_id)
                                 {
-                                    item.enabled = *checked;
+                                    entry.row.enabled = *checked;
                                     cx.emit(RequestPaneEvent::AutosaveRequested);
                                     cx.notify();
                                 }
@@ -998,21 +902,21 @@ impl RequestPaneView {
                     )
                     .child(
                         div().flex_1().min_w_0().child(
-                            Input::new(&row.name)
+                            Input::new(&item.row.name)
                                 .font_family(mono_font.clone())
                                 .aria_label("Multipart field name"),
                         ),
                     )
                     .child(
                         div().w(px(96.)).flex_shrink_0().child(
-                            Select::new(&row.kind_select)
+                            Select::new(&item.kind_select)
                                 .id(("multipart-kind", row_id as usize))
                                 .accessibility_label("Multipart field type"),
                         ),
                     )
                     .child(
                         div().flex_1().min_w_0().child(
-                            Input::new(&row.value)
+                            Input::new(&item.row.value)
                                 .font_family(mono_font.clone())
                                 .aria_label("Multipart field value"),
                         ),
@@ -1025,16 +929,21 @@ impl RequestPaneView {
                                 .accessibility_label("Choose multipart file")
                                 .on_click(cx.listener(move |_, _, window, cx| {
                                     let value_input = value_input.clone();
-                                    prompt_multipart_file(window, cx, move |path, window, cx| {
-                                        value_input.update(cx, |input, cx| {
-                                            input.set_value(
-                                                path.to_string_lossy().into_owned(),
-                                                window,
-                                                cx,
-                                            );
-                                        });
-                                        cx.emit(RequestPaneEvent::AutosaveRequested);
-                                    });
+                                    prompt_single_file(
+                                        "Choose multipart file",
+                                        window,
+                                        cx,
+                                        move |_, path, window, cx| {
+                                            value_input.update(cx, |input, cx| {
+                                                input.set_value(
+                                                    path.to_string_lossy().into_owned(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            });
+                                            cx.emit(RequestPaneEvent::AutosaveRequested);
+                                        },
+                                    );
                                 })),
                         )
                     })
@@ -1045,7 +954,7 @@ impl RequestPaneView {
                             .tooltip("Remove multipart field")
                             .accessibility_label("Remove multipart field")
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.multipart_rows.retain(|r| r.id != row_id);
+                                this.multipart_rows.retain(|r| r.row.id != row_id);
                                 cx.emit(RequestPaneEvent::AutosaveRequested);
                                 cx.notify();
                             })),
@@ -1087,21 +996,15 @@ impl RequestPaneView {
                     .text_color(muted_fg)
                     .child("This request has no body.")
                     .into_any_element(),
-                BodyMode::Json => self
-                    .render_body_editor(&self.json_editor, "JSON request body", "Format JSON", cx)
+                BodyMode::Json | BodyMode::Xml | BodyMode::Text => {
+                    let (_, _, aria_label, format_label) =
+                        text_body_config(self.body_mode).expect("text body mode");
+                    self.render_body_editor(aria_label, format_label, cx)
+                        .into_any_element()
+                }
+                BodyMode::FormUrlEncoded => self
+                    .render_key_value_tab(Self::form_rows_mut, &self.form_rows, cx)
                     .into_any_element(),
-                BodyMode::Xml => self
-                    .render_body_editor(&self.xml_editor, "XML request body", "Format XML", cx)
-                    .into_any_element(),
-                BodyMode::Text => self
-                    .render_body_editor(
-                        &self.text_editor,
-                        "Text request body",
-                        "Format body (JSON or XML)",
-                        cx,
-                    )
-                    .into_any_element(),
-                BodyMode::FormUrlEncoded => self.render_form_tab(cx).into_any_element(),
                 BodyMode::Multipart => self.render_multipart_tab(cx).into_any_element(),
             })
     }
@@ -1154,22 +1057,9 @@ fn build_body_editor(
 
 impl Render for RequestPaneView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.active_tab == RequestTab::Body {
-            match self.body_mode {
-                BodyMode::Json => {
-                    self.json_folds
-                        .schedule_post_render_if_needed(Self::json_folds_mut, window, cx)
-                }
-                BodyMode::Xml => {
-                    self.xml_folds
-                        .schedule_post_render_if_needed(Self::xml_folds_mut, window, cx)
-                }
-                BodyMode::Text => {
-                    self.text_folds
-                        .schedule_post_render_if_needed(Self::text_folds_mut, window, cx)
-                }
-                BodyMode::None | BodyMode::FormUrlEncoded | BodyMode::Multipart => {}
-            }
+        if self.active_tab == RequestTab::Body && text_body_config(self.body_mode).is_some() {
+            self.body_folds
+                .schedule_post_render_if_needed(Self::body_folds_mut, window, cx);
         }
         let is_running = self.store.read(cx).is_request_running();
         let weak = cx.entity().downgrade();
@@ -1211,8 +1101,8 @@ impl Render for RequestPaneView {
                             .danger()
                             .icon(IconName::Close)
                             .label("Cancel")
-                            .on_click(cx.listener(|_, _, _, cx| {
-                                cx.emit(RequestPaneEvent::CancelRequested);
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.store.update(cx, |store, cx| store.cancel_request(cx));
                             }))
                             .into_any_element()
                     } else {
@@ -1280,7 +1170,11 @@ impl Render for RequestPaneView {
                     .min_h_0()
                     .w_full()
                     .child(match self.active_tab {
-                        RequestTab::Headers => self.render_headers_tab(cx).into_any_element(),
+                        RequestTab::Headers => v_flex()
+                            .size_full()
+                            .p_3()
+                            .child(self.render_key_value_tab(Self::headers_mut, &self.headers, cx))
+                            .into_any_element(),
                         RequestTab::Body => self.render_body_tab(cx).into_any_element(),
                     }),
             )
@@ -1511,8 +1405,10 @@ mod tests {
                 add_button_id: "add-header",
                 enabled_prefix: "header-enabled",
                 remove_prefix: "header-remove",
-                row_ids: |view| view.headers.iter().map(|row| row.id).collect(),
-                push_row: |view, window, cx| view.push_header_row(true, "", "", window, cx),
+                row_ids: |view| view.headers.rows.iter().map(|row| row.id).collect(),
+                push_row: |view, window, cx| {
+                    view.push_kv_row(RequestPaneView::headers_mut, true, "", "", window, cx)
+                },
             },
         );
     }
@@ -1536,8 +1432,10 @@ mod tests {
                 add_button_id: "add-form-field",
                 enabled_prefix: "form-enabled",
                 remove_prefix: "form-remove",
-                row_ids: |view| view.form_rows.iter().map(|row| row.id).collect(),
-                push_row: |view, window, cx| view.push_form_row(true, "", "", window, cx),
+                row_ids: |view| view.form_rows.rows.iter().map(|row| row.id).collect(),
+                push_row: |view, window, cx| {
+                    view.push_kv_row(RequestPaneView::form_rows_mut, true, "", "", window, cx)
+                },
             },
         );
     }
@@ -1561,7 +1459,7 @@ mod tests {
                 add_button_id: "add-multipart-field",
                 enabled_prefix: "multipart-enabled",
                 remove_prefix: "multipart-remove",
-                row_ids: |view| view.multipart_rows.iter().map(|row| row.id).collect(),
+                row_ids: |view| view.multipart_rows.iter().map(|item| item.row.id).collect(),
                 push_row: |view, window, cx| {
                     view.push_multipart_row(true, "", MultipartKind::Text, "", window, cx);
                 },

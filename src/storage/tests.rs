@@ -1,9 +1,8 @@
 //! Persistence contract tests.
 //!
 //! Each test uses an isolated in-memory or temporary SQLite database to exercise
-//! transactions, lazy reads, cascading deletes, restart persistence, private
-//! file modes, and lossless Linux path storage. These tests intentionally call
-//! the repository API rather than duplicating its SQL assumptions.
+//! transactions, lazy reads, per-mode body persistence, cascading deletes,
+//! restart persistence, private file modes, and lossless Linux path storage.
 
 use super::*;
 
@@ -16,8 +15,8 @@ fn request(url: &str) -> Request {
         method: Method::POST,
         url: url.to_owned(),
         headers: vec![
-            HeaderRow::enabled("X-Tag", "first"),
-            HeaderRow {
+            KeyValue::enabled("X-Tag", "first"),
+            KeyValue {
                 enabled: false,
                 name: "X-Tag".to_owned(),
                 value: "second".to_owned(),
@@ -41,7 +40,7 @@ fn saves_lists_and_loads_a_request() {
     store
         .save_collection(
             &collection,
-            std::slice::from_ref(&request.node),
+            std::slice::from_ref(&request.summary),
             std::slice::from_ref(&request),
             &[],
         )
@@ -49,9 +48,9 @@ fn saves_lists_and_loads_a_request() {
 
     assert_eq!(store.list_collections().unwrap(), vec![collection.clone()]);
     let items = store.list_requests(collection.id).unwrap();
-    assert_eq!(items, vec![request.node.clone()]);
-    assert_eq!(items[0].method, Some(Method::POST));
-    assert_eq!(store.load_request(request.node.id).unwrap(), request);
+    assert_eq!(items, vec![request.summary.clone()]);
+    assert_eq!(items[0].method, Method::POST);
+    assert_eq!(store.load_request(request.summary.id).unwrap(), request);
 }
 
 #[test]
@@ -67,7 +66,7 @@ fn stores_only_the_latest_text_response_and_cascades_on_request_delete() {
     store
         .save_collection(
             &collection,
-            std::slice::from_ref(&request.node),
+            std::slice::from_ref(&request.summary),
             std::slice::from_ref(&request),
             &[],
         )
@@ -102,15 +101,18 @@ fn stores_only_the_latest_text_response_and_cascades_on_request_delete() {
 
     assert!(
         store
-            .replace_response(request.node.id, Some(&response))
+            .replace_response(request.summary.id, Some(&response))
             .unwrap()
     );
-    let loaded = store.load_response(request.node.id).unwrap().unwrap();
+    let loaded = store.load_response(request.summary.id).unwrap().unwrap();
     assert_eq!(loaded.status, 200);
     assert_eq!(loaded.reason, "OK");
     assert_eq!(loaded.elapsed, Duration::from_millis(125));
     assert_eq!(loaded.body_size, 11);
     assert_eq!(loaded.headers.len(), 3);
+    assert_eq!(loaded.headers[1].name, "x-repeat");
+    assert_eq!(loaded.headers[1].value, "one");
+    assert_eq!(loaded.headers[2].value, "two");
     let ResponseBody::Text { text, notices, .. } = loaded.body else {
         panic!("stored text response expected");
     };
@@ -128,9 +130,9 @@ fn stores_only_the_latest_text_response_and_cascades_on_request_delete() {
         ..response
     };
     store
-        .replace_response(request.node.id, Some(&replacement))
+        .replace_response(request.summary.id, Some(&replacement))
         .unwrap();
-    let loaded = store.load_response(request.node.id).unwrap().unwrap();
+    let loaded = store.load_response(request.summary.id).unwrap().unwrap();
     assert_eq!(loaded.status, 201);
     assert_eq!(loaded.headers.len(), 1);
     assert_eq!(loaded.headers[0].name, "x-latest");
@@ -144,14 +146,14 @@ fn stores_only_the_latest_text_response_and_cascades_on_request_delete() {
     };
     assert!(
         !store
-            .replace_response(request.node.id, Some(&downloaded))
+            .replace_response(request.summary.id, Some(&downloaded))
             .unwrap()
     );
-    assert!(store.load_response(request.node.id).unwrap().is_none());
+    assert!(store.load_response(request.summary.id).unwrap().is_none());
 
     store
         .replace_response(
-            request.node.id,
+            request.summary.id,
             Some(&ResponseData {
                 body: ResponseBody::Empty,
                 ..downloaded
@@ -159,9 +161,9 @@ fn stores_only_the_latest_text_response_and_cascades_on_request_delete() {
         )
         .unwrap();
     store
-        .save_collection(&collection, &[], &[], &[request.node.id])
+        .save_collection(&collection, &[], &[], &[request.summary.id])
         .unwrap();
-    assert!(store.load_response(request.node.id).unwrap().is_none());
+    assert!(store.load_response(request.summary.id).unwrap().is_none());
 }
 
 #[cfg(feature = "storage-profiling")]
@@ -226,12 +228,12 @@ fn saves_multipart_paths_and_order_losslessly() {
     store
         .save_collection(
             &collection,
-            std::slice::from_ref(&request.node),
+            std::slice::from_ref(&request.summary),
             std::slice::from_ref(&request),
             &[],
         )
         .unwrap();
-    assert_eq!(store.load_request(request.node.id).unwrap(), request);
+    assert_eq!(store.load_request(request.summary.id).unwrap(), request);
 }
 
 #[test]
@@ -244,9 +246,9 @@ fn saves_textual_body_modes_losslessly() {
         0,
         Request {
             body: RequestBody::FormUrlEncoded(vec![
-                FormField::enabled("name", "Pakpos"),
-                FormField::enabled("tag", "one"),
-                FormField {
+                KeyValue::enabled("name", "Pakpos"),
+                KeyValue::enabled("tag", "one"),
+                KeyValue {
                     enabled: false,
                     name: "tag".to_owned(),
                     value: "two".to_owned(),
@@ -277,15 +279,124 @@ fn saves_textual_body_modes_losslessly() {
     store
         .save_collection(
             &collection,
-            &[form.node.clone(), text.node.clone(), xml.node.clone()],
+            &[
+                form.summary.clone(),
+                text.summary.clone(),
+                xml.summary.clone(),
+            ],
             &[form.clone(), text.clone(), xml.clone()],
             &[],
         )
         .unwrap();
 
-    assert_eq!(store.load_request(form.node.id).unwrap(), form);
-    assert_eq!(store.load_request(text.node.id).unwrap(), text);
-    assert_eq!(store.load_request(xml.node.id).unwrap(), xml);
+    assert_eq!(store.load_request(form.summary.id).unwrap(), form);
+    assert_eq!(store.load_request(text.summary.id).unwrap(), text);
+    assert_eq!(store.load_request(xml.summary.id).unwrap(), xml);
+}
+
+#[test]
+fn switching_body_modes_preserves_every_mode_in_sqlite_and_cascades_on_delete() {
+    let mut store = CollectionStore::open_in_memory().unwrap();
+    let collection = collection("Modes");
+    let mut req = CollectionRequest::new(
+        collection.id,
+        "Multi-mode",
+        0,
+        Request {
+            method: Method::POST,
+            url: "https://example.com/multi".to_owned(),
+            headers: vec![KeyValue::enabled("X-Keep", "yes")],
+            body: RequestBody::Json("{\"a\": 1}".to_owned()),
+        },
+    );
+    let id = req.summary.id;
+    store
+        .save_collection(&collection, &[], std::slice::from_ref(&req), &[])
+        .unwrap();
+
+    // Switch to XML (starts empty), save XML.
+    assert_eq!(
+        store.switch_request_body_mode(id, BodyMode::Xml).unwrap(),
+        RequestBody::Xml(String::new())
+    );
+    std::sync::Arc::make_mut(&mut req.request).body = RequestBody::Xml("<root/>".to_owned());
+    store
+        .save_collection(&collection, &[], std::slice::from_ref(&req), &[])
+        .unwrap();
+
+    // Switch to Text, save Text.
+    assert_eq!(
+        store.switch_request_body_mode(id, BodyMode::Text).unwrap(),
+        RequestBody::Text(String::new())
+    );
+    std::sync::Arc::make_mut(&mut req.request).body = RequestBody::Text("plain note".to_owned());
+    store
+        .save_collection(&collection, &[], std::slice::from_ref(&req), &[])
+        .unwrap();
+
+    // Switch to FormUrlEncoded, save form fields.
+    assert_eq!(
+        store
+            .switch_request_body_mode(id, BodyMode::FormUrlEncoded)
+            .unwrap(),
+        RequestBody::FormUrlEncoded(Vec::new())
+    );
+    let form_fields = vec![KeyValue::enabled("k", "v")];
+    std::sync::Arc::make_mut(&mut req.request).body =
+        RequestBody::FormUrlEncoded(form_fields.clone());
+    store
+        .save_collection(&collection, &[], std::slice::from_ref(&req), &[])
+        .unwrap();
+
+    // Switch to Multipart, save multipart fields.
+    let mp_fields = vec![MultipartField::text("part", "data")];
+    std::sync::Arc::make_mut(&mut req.request).body = RequestBody::Multipart(mp_fields.clone());
+    store
+        .save_collection(&collection, &[], std::slice::from_ref(&req), &[])
+        .unwrap();
+
+    // Switch to None, then back through every previously saved mode.
+    assert_eq!(
+        store.switch_request_body_mode(id, BodyMode::None).unwrap(),
+        RequestBody::None
+    );
+    assert_eq!(
+        store.switch_request_body_mode(id, BodyMode::Json).unwrap(),
+        RequestBody::Json("{\"a\": 1}".to_owned())
+    );
+    assert_eq!(
+        store.switch_request_body_mode(id, BodyMode::Xml).unwrap(),
+        RequestBody::Xml("<root/>".to_owned())
+    );
+    assert_eq!(
+        store.switch_request_body_mode(id, BodyMode::Text).unwrap(),
+        RequestBody::Text("plain note".to_owned())
+    );
+    assert_eq!(
+        store
+            .switch_request_body_mode(id, BodyMode::FormUrlEncoded)
+            .unwrap(),
+        RequestBody::FormUrlEncoded(form_fields)
+    );
+    assert_eq!(
+        store
+            .switch_request_body_mode(id, BodyMode::Multipart)
+            .unwrap(),
+        RequestBody::Multipart(mp_fields)
+    );
+
+    // Deleting the request cascades all saved per-mode bodies and fields.
+    store.save_collection(&collection, &[], &[], &[id]).unwrap();
+    let body_rows: i64 = store
+        .connection()
+        .query_row("SELECT COUNT(*) FROM request_bodies", [], |row| row.get(0))
+        .unwrap();
+    let field_rows: i64 = store
+        .connection()
+        .query_row("SELECT COUNT(*) FROM request_fields", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(body_rows, 0);
+    assert_eq!(field_rows, 0);
 }
 
 #[test]
@@ -304,12 +415,12 @@ fn saves_non_utf8_linux_file_paths_losslessly() {
     store
         .save_collection(
             &collection,
-            std::slice::from_ref(&request.node),
+            std::slice::from_ref(&request.summary),
             std::slice::from_ref(&request),
             &[],
         )
         .unwrap();
-    assert_eq!(store.load_request(request.node.id).unwrap(), request);
+    assert_eq!(store.load_request(request.summary.id).unwrap(), request);
 }
 
 #[test]
@@ -325,34 +436,31 @@ fn request_listing_does_not_deserialize_request_details() {
     store
         .save_collection(
             &collection,
-            std::slice::from_ref(&request.node),
+            std::slice::from_ref(&request.summary),
             std::slice::from_ref(&request),
             &[],
         )
         .unwrap();
+    // Corrupt the active body_mode column to an invalid value bypass-tested via
+    // a broken response/body lookup; listing only reads id/name/position/method.
     store
         .connection()
-        .execute(
-            "UPDATE requests SET body_mode = 'multipart' WHERE node_id = ?1",
-            [request.node.id.to_string()],
-        )
+        .execute("PRAGMA ignore_check_constraints = ON", [])
         .unwrap();
     store
         .connection()
         .execute(
-            "INSERT INTO multipart_fields
-                (request_id, position, enabled, name, value_kind, value)
-             VALUES (?1, 0, 1, 'broken', 'text', x'FF')",
-            [request.node.id.to_string()],
+            "UPDATE requests SET body_mode = 'corrupt' WHERE id = ?1",
+            [request.summary.id.to_string()],
         )
         .unwrap();
 
     assert_eq!(
         store.list_requests(collection.id).unwrap(),
-        vec![request.node.clone()]
+        vec![request.summary.clone()]
     );
     assert!(matches!(
-        store.load_request(request.node.id),
+        store.load_request(request.summary.id),
         Err(StorageError::InvalidData { .. })
     ));
 }
@@ -376,7 +484,7 @@ fn updating_one_request_does_not_rewrite_another() {
     store
         .save_collection(
             &collection,
-            &[first.node.clone(), second.node.clone()],
+            &[first.summary.clone(), second.summary.clone()],
             &[first.clone(), second.clone()],
             &[],
         )
@@ -386,11 +494,11 @@ fn updating_one_request_does_not_rewrite_another() {
         .save_collection(&collection, &[], std::slice::from_ref(&first), &[])
         .unwrap();
 
-    assert_eq!(store.load_request(second.node.id).unwrap(), second);
+    assert_eq!(store.load_request(second.summary.id).unwrap(), second);
 }
 
 #[test]
-fn renaming_a_request_updates_only_its_node() {
+fn renaming_a_request_updates_only_its_metadata() {
     let mut store = CollectionStore::open_in_memory().unwrap();
     let collection = collection("API");
     let request = CollectionRequest::new(
@@ -402,19 +510,19 @@ fn renaming_a_request_updates_only_its_node() {
     store
         .save_collection(
             &collection,
-            std::slice::from_ref(&request.node),
+            std::slice::from_ref(&request.summary),
             std::slice::from_ref(&request),
             &[],
         )
         .unwrap();
-    let mut renamed = request.node.clone();
+    let mut renamed = request.summary.clone();
     renamed.name = "After".to_owned();
     store
         .save_collection(&collection, std::slice::from_ref(&renamed), &[], &[])
         .unwrap();
 
-    let loaded = store.load_request(request.node.id).unwrap();
-    assert_eq!(loaded.node.name, "After");
+    let loaded = store.load_request(request.summary.id).unwrap();
+    assert_eq!(loaded.summary.name, "After");
     assert_eq!(loaded.request, request.request);
 }
 
@@ -422,14 +530,13 @@ fn renaming_a_request_updates_only_its_node() {
 fn failed_save_rolls_back_all_changes() {
     let mut store = CollectionStore::open_in_memory().unwrap();
     let collection = collection("Rollback");
-    let request = CollectionRequest::new(collection.id, "Orphan", 0, Request::default());
-    // The details reference a missing metadata row, failing after the collection insert.
-
-    assert!(
-        store
-            .save_collection(&collection, &[], std::slice::from_ref(&request), &[])
-            .is_err()
-    );
+    let missing = RequestSummary::new(collection.id, "Orphan", 0, Method::GET);
+    // Updating metadata for a missing request fails after the collection insert
+    // and must roll back the entire transaction.
+    assert!(matches!(
+        store.save_collection(&collection, std::slice::from_ref(&missing), &[], &[]),
+        Err(StorageError::RequestNotFound(_))
+    ));
     assert!(store.list_collections().unwrap().is_empty());
 }
 
@@ -446,18 +553,18 @@ fn deletion_cascades_to_request_details() {
     store
         .save_collection(
             &collection,
-            std::slice::from_ref(&request.node),
+            std::slice::from_ref(&request.summary),
             std::slice::from_ref(&request),
             &[],
         )
         .unwrap();
     store
-        .save_collection(&collection, &[], &[], &[request.node.id])
+        .save_collection(&collection, &[], &[], &[request.summary.id])
         .unwrap();
 
     assert!(store.list_requests(collection.id).unwrap().is_empty());
     assert!(matches!(
-        store.load_request(request.node.id),
+        store.load_request(request.summary.id),
         Err(StorageError::RequestNotFound(_))
     ));
 }
@@ -485,20 +592,20 @@ fn persists_across_reopen() {
         store
             .save_collection(
                 &collection,
-                std::slice::from_ref(&request.node),
+                std::slice::from_ref(&request.summary),
                 std::slice::from_ref(&request),
                 &[],
             )
             .unwrap();
         store
-            .replace_response(request.node.id, Some(&response))
+            .replace_response(request.summary.id, Some(&response))
             .unwrap();
     }
     {
         let store = CollectionStore::open(&path).unwrap();
         assert_eq!(store.list_collections().unwrap(), vec![collection]);
-        assert_eq!(store.load_request(request.node.id).unwrap(), request);
-        let loaded_response = store.load_response(request.node.id).unwrap().unwrap();
+        assert_eq!(store.load_request(request.summary.id).unwrap(), request);
+        let loaded_response = store.load_response(request.summary.id).unwrap().unwrap();
         assert_eq!(loaded_response.status, 204);
         assert_eq!(loaded_response.reason, "No Content");
         assert!(matches!(loaded_response.body, ResponseBody::Empty));
@@ -546,7 +653,7 @@ fn loads_a_complete_collection_snapshot_for_export() {
     store
         .save_collection(
             &collection,
-            &[first.node.clone(), second.node.clone()],
+            &[first.summary.clone(), second.summary.clone()],
             &[first.clone(), second.clone()],
             &[],
         )
@@ -560,18 +667,50 @@ fn loads_a_complete_collection_snapshot_for_export() {
 }
 
 #[test]
-fn initializes_the_flat_schema_directly() {
+fn initializes_the_six_table_schema_directly() {
     let store = CollectionStore::open_in_memory().unwrap();
+    let mut tables = store
+        .connection()
+        .prepare("SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name")
+        .unwrap();
+    let table_names = tables
+        .query_map([], |row| row.get::<_, String>(0))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(
+        table_names,
+        [
+            "application_settings",
+            "collections",
+            "request_bodies",
+            "request_fields",
+            "requests",
+            "responses",
+        ]
+    );
+
     let mut columns = store
         .connection()
-        .prepare("SELECT name FROM pragma_table_info('collection_nodes') ORDER BY cid")
+        .prepare("SELECT name FROM pragma_table_info('requests') ORDER BY cid")
         .unwrap();
     let columns = columns
         .query_map([], |row| row.get::<_, String>(0))
         .unwrap()
         .collect::<Result<Vec<_>, _>>()
         .unwrap();
-    assert_eq!(columns, ["id", "collection_id", "name", "position"]);
+    assert_eq!(
+        columns,
+        [
+            "id",
+            "collection_id",
+            "name",
+            "position",
+            "method",
+            "url",
+            "body_mode"
+        ]
+    );
     assert_eq!(store.most_recently_opened_collection().unwrap(), None);
 }
 
@@ -580,7 +719,7 @@ fn failed_initialization_rolls_back_created_tables() {
     let mut connection = Connection::open_in_memory().unwrap();
     // An existing table blocks creation of the ordering index midway through setup.
     connection
-        .execute_batch("CREATE TABLE collection_nodes_order (id TEXT)")
+        .execute_batch("CREATE TABLE requests_order (id TEXT)")
         .unwrap();
     assert!(initialize(&mut connection).is_err());
     let table_count: u32 = connection
@@ -592,7 +731,7 @@ fn failed_initialization_rolls_back_created_tables() {
         .unwrap();
     assert_eq!(table_count, 1);
     connection
-        .execute_batch("DROP TABLE collection_nodes_order")
+        .execute_batch("DROP TABLE requests_order")
         .unwrap();
     initialize(&mut connection).unwrap();
     initialize(&mut connection).unwrap();

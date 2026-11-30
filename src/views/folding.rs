@@ -8,8 +8,10 @@
 use std::{cmp::Reverse, rc::Rc, time::Duration};
 
 use gpui_kit::{
-    App, Context, Entity, IntoElement, ParentElement as _, Styled as _, Task, Window,
+    App, Context, Div, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
+    Styled as _, Task, Window,
     component::{
+        WindowExt as _,
         input::{Copy, Cut, EditorState, FoldRange, Paste, Position, Search, SelectAll},
         native_menu::NativeMenu,
     },
@@ -36,10 +38,10 @@ pub(crate) fn fold_ranges_for_text(text: &str, language: &str) -> Vec<FoldRange>
     }
 
     let mut raw = match language.to_ascii_lowercase().as_str() {
-        "json" | "jsonc" => json_bracket_ranges(text),
+        "json" | "jsonc" => bracket_ranges(text, false),
         "xml" => markup_tag_ranges(text, false),
         "html" => markup_tag_ranges(text, true),
-        "css" | "javascript" | "js" => brace_and_bracket_ranges(text),
+        "css" | "javascript" | "js" => bracket_ranges(text, true),
         _ => indentation_ranges(text, line_count),
     };
 
@@ -51,48 +53,7 @@ pub(crate) fn fold_ranges_for_text(text: &str, language: &str) -> Vec<FoldRange>
     raw
 }
 
-fn json_bracket_ranges(text: &str) -> Vec<FoldRange> {
-    let mut ranges = Vec::new();
-    let mut stack = Vec::new();
-    let mut in_string = false;
-    let mut escaped = false;
-    let mut line = 0usize;
-
-    for ch in text.chars() {
-        if ch == '\n' {
-            line += 1;
-        }
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_string = false;
-            }
-            continue;
-        }
-        match ch {
-            '"' => in_string = true,
-            '{' | '[' => stack.push((ch, line)),
-            '}' | ']' => {
-                if let Some((open, start)) = stack.pop() {
-                    if matches!((open, ch), ('{', '}') | ('[', ']')) {
-                        if line >= start + 2 {
-                            ranges.push(FoldRange::new(start, line));
-                        }
-                    } else {
-                        stack.clear();
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    ranges
-}
-
-fn brace_and_bracket_ranges(text: &str) -> Vec<FoldRange> {
+fn bracket_ranges(text: &str, supports_comments_and_alt_quotes: bool) -> Vec<FoldRange> {
     let mut ranges = Vec::new();
     let mut stack = Vec::new();
     let mut chars = text.chars().peekable();
@@ -129,15 +90,16 @@ fn brace_and_bracket_ranges(text: &str) -> Vec<FoldRange> {
             continue;
         }
         match ch {
-            '/' if chars.peek() == Some(&'/') => {
+            '/' if supports_comments_and_alt_quotes && chars.peek() == Some(&'/') => {
                 chars.next();
                 in_line_comment = true;
             }
-            '/' if chars.peek() == Some(&'*') => {
+            '/' if supports_comments_and_alt_quotes && chars.peek() == Some(&'*') => {
                 chars.next();
                 in_block_comment = true;
             }
-            '"' | '\'' | '`' => quote = Some(ch),
+            '"' => quote = Some('"'),
+            '\'' | '`' if supports_comments_and_alt_quotes => quote = Some(ch),
             '{' | '[' => stack.push((ch, line)),
             '}' | ']' => {
                 if let Some((open, start)) = stack.pop() {
@@ -545,6 +507,44 @@ pub(crate) fn fold_all_sections(
 /// Expands every folded range in `editor`.
 pub(crate) fn unfold_all_sections(editor: &mut EditorState, cx: &mut Context<EditorState>) {
     editor.unfold_all(cx);
+}
+
+/// Attaches Pakpos's fold/unfold GPUI action handlers to an editor container,
+/// ignoring actions while a modal dialog is open.
+pub(crate) fn attach_fold_actions(container: Div, editor: &Entity<EditorState>) -> Div {
+    let fold_editor = editor.clone();
+    let unfold_editor = editor.clone();
+    let fold_all_editor = editor.clone();
+    let unfold_all_editor = editor.clone();
+    container
+        .on_action(move |_: &FoldSection, window, cx| {
+            if !window.has_active_dialog(cx) {
+                fold_editor.update(cx, |state, cx| {
+                    fold_section_at_cursor(state, window, cx);
+                });
+            }
+        })
+        .on_action(move |_: &UnfoldSection, window, cx| {
+            if !window.has_active_dialog(cx) {
+                unfold_editor.update(cx, |state, cx| {
+                    unfold_section_at_cursor(state, cx);
+                });
+            }
+        })
+        .on_action(move |_: &FoldAll, window, cx| {
+            if !window.has_active_dialog(cx) {
+                fold_all_editor.update(cx, |state, cx| {
+                    fold_all_sections(state, window, cx);
+                });
+            }
+        })
+        .on_action(move |_: &UnfoldAll, window, cx| {
+            if !window.has_active_dialog(cx) {
+                unfold_all_editor.update(cx, |state, cx| {
+                    unfold_all_sections(state, cx);
+                });
+            }
+        })
 }
 
 /// Builds Pakpos's editor context menu with clipboard, optional Find, and line

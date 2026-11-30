@@ -29,7 +29,7 @@ mime_guess = "2.0.5"
 html5gum = { version = "0.8.4", default-features = false }
 roxmltree = "0.21.1"
 percent-encoding = "2.3.2"
-serde = { version = "1.0.229", features = ["derive"] }
+serde = "1.0.229"
 serde_json = "1.0.151"
 shell-words = "1.1.1"
 tokio = { version = "1.53.1", features = ["macros", "rt", "sync", "time"] }
