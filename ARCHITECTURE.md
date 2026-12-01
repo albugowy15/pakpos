@@ -29,8 +29,8 @@ WorkspaceStore GPUI model (`src/store.rs`)
   |                      |                      |
   v                      v                      v
 Domain & Session      HTTP (`src/net.rs`)   SQLite (`src/storage/`)
-(`src/models.rs`,     + `src/response.rs`   + `src/postman.rs`
- `src/session.rs`,
+(`src/models.rs`,     + `src/response.rs`   + `src/interchange.rs`
+ `src/session.rs`,                            (`postman.rs`, `openapi.rs`)
  `src/curl.rs`)
 ```
 
@@ -63,12 +63,14 @@ Subscribed GPUI views synchronize and re-render
 Pure conversion and formatting modules sit in the GPUI-independent library crate:
 
 ```text
-Request <-> cURL text                 `src/curl.rs`
-Native collection <-> Postman JSON    `src/postman.rs`
-HTTP bytes -> response presentation   `src/response.rs`
-JSON/XML lossless body formatting     `src/body_format.rs`
-Single-line HTML indentation          `src/html_format.rs`
-Open-collection aggregate             `src/session.rs`
+Request <-> cURL text                                   `src/curl.rs`
+Native collection <-> Postman v2.1 JSON                 `src/postman.rs`
+Native collection <-> Swagger 2.0 / OpenAPI 3.0 & 3.1   `src/openapi.rs`
+Auto-detect, JSON/YAML parsing & unified interchange    `src/interchange.rs`
+HTTP bytes -> response presentation                     `src/response.rs`
+JSON/XML lossless body formatting                       `src/body_format.rs`
+Single-line HTML indentation                            `src/html_format.rs`
+Open-collection aggregate                               `src/session.rs`
 ```
 
 The most important separation is:
@@ -94,9 +96,9 @@ The most important separation is:
 
 These rules are intentional. Treat a change that violates one of them as an architecture change, not a local implementation detail.
 
-1. `src/lib.rs` and every module it contains (`models`, `collections`, `session`, `storage`, `net`, `response`, `curl`, `postman`, `body_format`, `html_format`, `config`) must remain completely independent of GPUI.
+1. `src/lib.rs` and every module it contains (`models`, `collections`, `session`, `storage`, `net`, `response`, `curl`, `postman`, `openapi`, `interchange`, `body_format`, `html_format`, `config`) must remain completely independent of GPUI.
 2. Pakpos targets Linux Wayland only. Never enable `gpui-kit`'s `x11` feature or link X11 libraries.
-3. All SQLite, filesystem, Postman import/export, and HTTP work runs off the GPUI foreground thread inside `WorkspaceStore` (SQLite/Postman on `cx.background_executor().spawn(...)`, HTTP on a dedicated `"pakpos-http"` worker thread). Views must never open SQLite or invoke `net::execute` directly.
+3. All SQLite, filesystem, specification import/export, and HTTP work runs off the GPUI foreground thread (SQLite and file/interchange I/O on `cx.background_executor().spawn(...)`, HTTP requests on `"pakpos-http"` and remote spec URL fetches on `"pakpos-spec-fetch"` dedicated worker threads). Views must never open SQLite or invoke `net::execute` / `net::fetch_spec_text` synchronously on the UI thread.
 4. No `rusqlite::Connection` crosses threads; every storage task opens its own short-lived `CollectionStore` on its worker thread.
 5. The editable, persisted, and send-time request type is the same `Request` domain model. Do not introduce parallel draft/request DTOs without a strong reason.
 6. Collection metadata is loaded eagerly only when needed; request details are loaded lazily on selection.
@@ -106,7 +108,7 @@ These rules are intentional. Treat a change that violates one of them as an arch
 10. The response preview limit (5 MiB) is enforced before constructing an unbounded string, JSON tree, or editor buffer.
 11. Only the current response is retained in memory; SQLite stores at most one eligible latest response per request UUID (empty or in-memory text only; never downloads or file-backed previews).
 12. cURL imports are parsed as data and are never executed by a shell.
-13. Postman JSON is an interchange format, not the native storage model.
+13. Postman JSON and Swagger/OpenAPI JSON/YAML are interchange formats, not the native storage model. Only local JSON Pointer `$ref`s (`#/...`) are resolved during import.
 14. Application secrets may exist in request data. Request values must not be logged or uploaded.
 15. Programmatic UI updates (such as switching requests) must use `set_value` / `set_selected_value` so they do not synthesize false edit/autosave events or pollute the undo stack.
 
@@ -123,8 +125,10 @@ body_format
 collections
 config
 curl
+interchange
 models
 net
+openapi
 postman
 response
 session
@@ -177,6 +181,8 @@ Declares the two GPUI binary modules:
 │   │   └── tests.rs                  isolated temporary-SQLite persistence tests
 │   ├── curl.rs                       cURL import/export conversion
 │   ├── postman.rs                    Postman v2.1 import/export conversion
+│   ├── openapi.rs                    Swagger 2.0 & OpenAPI 3.0/3.1 import and OpenAPI 3.0/3.1 export
+│   ├── interchange.rs                JSON/YAML parsing, format auto-detection, preview & unified dispatch
 │   ├── store.rs                      WorkspaceStore GPUI model entity and async workflows
 │   └── views/
 │       ├── mod.rs                    actions, keybindings, toasts, MIME->syntect language mapping
@@ -186,12 +192,17 @@ Declares the two GPUI binary modules:
 │       ├── request_pane.rs           RequestPaneView (method, URL, Send/Cancel, headers, 6 body modes)
 │       ├── response_pane.rs          ResponsePaneView (Response/Headers tabs, summary, search, copy, editors)
 │       ├── folding.rs                language-aware FoldRange extraction, FoldSync, fold actions & context menus
-│       ├── dialogs.rs                modal dialogs and XDG Desktop Portal file pickers
+│       ├── dialogs.rs                modal dialog launchers, AlertDialog, and XDG Desktop Portal file pickers
+│       ├── import_dialog.rs          unified ImportCollectionDialogView (File/URL/Paste + live spec preview)
+│       ├── export_dialog.rs          unified ExportCollectionDialogView (Postman/OpenAPI format & JSON/YAML)
 │       └── tests.rs                  helper unit tests and headless #[gpui_kit::test] UI tests
 ├── tests/
 │   ├── allocation_regressions.rs     allocation-count regression test
-│   ├── postman_interoperability.rs   fixture/schema/wire interoperability tests
-│   └── fixtures/postman/             offline Postman fixtures and official schema
+│   ├── postman_interoperability.rs   Postman fixture/schema/wire interoperability tests
+│   ├── openapi_interoperability.rs   Swagger/OpenAPI fixture/schema/wire interoperability tests
+│   └── fixtures/
+│       ├── postman/                  offline Postman fixtures and official Draft 4 schema
+│       └── openapi/                  offline Swagger/OpenAPI YAML fixtures and official 3.0 & 3.1 schemas
 └── .github/workflows/
     ├── ci.yml                        format, Clippy, test, release-build checks
     └── release.yml                   tagged Linux Wayland build and GitHub release workflow
@@ -236,19 +247,19 @@ Collections are flat ordered request lists identified by UUIDs. `CollectionSessi
 `src/views/` composes the window out of focused GPUI `Render` entities built on `gpui-kit` (Wayland-only, with `component`, `assets`, and `syntect` features):
 
 - **`WorkspaceView` (`workspace.rs`):** Owns child view entities, wires all event subscriptions, syncs light/dark theme via `window.observe_window_appearance` -> `Theme::sync_system_appearance`, registers flush-on-close on both `window.on_window_should_close` and `TitleBar::on_close_window`, hosts `h_resizable`/`v_resizable` panes driven by `WorkspaceStore::is_side_by_side`, and dispatches workspace GPUI shortcut actions (`SendRequest` / `Ctrl+Enter`, `FocusCollections` / `Ctrl+O`, `NewCollection` / `Ctrl+N`, `NewRequest` / `Ctrl+Shift+N`).
-- **`HeaderBarView` (`header.rs`):** Renders `TitleBar` with the left collection menu (New Collection, Import/Export Postman), centered UUID-keyed collection `Select` (updated reactively on `WorkspaceEvent::CollectionsUpdated` / `CollectionOpened`), and right stacked/side-by-side layout toggle bound directly to `WorkspaceStore::toggle_layout`.
+- **`HeaderBarView` (`header.rs`):** Renders `TitleBar` with the left collection menu (New Collection, Import Collection, Export Collection), centered UUID-keyed collection `Select` (updated reactively on `WorkspaceEvent::CollectionsUpdated` / `CollectionOpened`), and right stacked/side-by-side layout toggle bound directly to `WorkspaceStore::toggle_layout`.
 - **`SidebarView` (`sidebar.rs`):** Renders the Enter/blur-only search `Input`, `+` new-request button, scrollable request list with method badges, row context menus (Rename, Duplicate, Copy as cURL, Delete), and empty-space context menu (New HTTP Request).
 - **`RequestPaneView` (`request_pane.rs`):** Owns method `Select`, monospace URL `Input`, Send `DropdownButton` (Copy/Paste cURL) or Cancel button, Headers/Body `TabBar`, a unified `KeyValueList` UI model for Headers and Form URL Encoded (with `MultipartRow` composing `KeyValueRow`), and a single `body_editor: Entity<EditorState>` + `FoldSync` that switches `syntect` highlighting dynamically while SQLite persists inactive body modes (`request_bodies` and `request_fields`) so zero inactive drafts or idle rows stay in memory. Includes a bottom-right Format button using `EditorState::replace_all` (single undoable edit). Both `ctrl-enter` on the workspace and `InputEvent::PressEnter { secondary: true, .. }` trigger send when no modal dialog is open.
 - **`ResponsePaneView` (`response_pane.rs`):** Renders Response/Headers `TabBar`, status/elapsed/size summary suffix, Find (`Ctrl+F`) and Copy buttons, and read-only searchable `Editor` views with dynamic MIME-to-`syntect` language selection (`json`, `xml`, `html`, `css`, `javascript`, `text`), language-aware code folding on the response body, automatic unfolding when search navigates to a match inside a collapsed section, and search reset when switching or updating responses.
 - **`folding.rs`:** Computes language-aware `FoldRange` candidates (JSON `{}`/`[]`, XML/HTML tags, CSS/JS blocks, and plain-text indentation), keeps them synchronized with `EditorState` via `FoldSync`, installs inline clickable `⋯` fold placeholders, shares `attach_fold_actions` across request and response editors (`Ctrl+Alt+Left`/`Right` and `+Shift`), and builds Pakpos's editor right-click `NativeMenu`.
-- **`dialogs.rs`:** Composes modal `Dialog` via shared `open_name_dialog` (Create Collection, Rename Request), `AlertDialog` with destructive confirm styling (Delete Request), and Linux XDG Desktop Portal file pickers (`prompt_single_file`, `prompt_export_postman_file`).
+- **`dialogs.rs`, `import_dialog.rs`, `export_dialog.rs`:** Composes modal `Dialog` via shared `open_name_dialog` (Create Collection, Rename Request), `AlertDialog` with destructive confirm styling (Delete Request), unified `ImportCollectionDialogView` (File/URL/Paste tabs, off-thread auto-detection & live preview, editable collection name, OpenAPI/Swagger server & base URL override), unified `ExportCollectionDialogView` (Postman v2.1 / OpenAPI 3.1 / OpenAPI 3.0 + JSON/YAML selector with live filename preview), and Linux XDG Desktop Portal file pickers (`prompt_single_file`, `prompt_export_file`).
 
 ## 9. HTTP, response, storage, and interchange adapters
 
 - **`src/net.rs`:** Races cancellation against a 30-second timeout with `tokio::select!`, validates once, disables automatic redirects, uses Rustls TLS, streams multipart uploads, and feeds chunks into `ResponseBodyCollector`.
 - **`src/response.rs`:** Streams attachments, binary bodies, and text above the 5 MiB preview limit into collision-safe partial files inside XDG Downloads, cleans up abandoned partials on `Drop`, decodes supported text charsets with notices, pretty-prints valid complete JSON, and indents complete single-line HTML while preserving scripts/styles/`<pre>`.
 - **`src/storage/`:** Remains one transactional collection repository separating the public SQLite store (`mod.rs`), 6-table `STRICT` schema initialization (`schema.rs`: `collections`, `requests`, `request_bodies`, `request_fields`, `responses`, `application_settings`), errors (`error.rs`), and tests (`tests.rs`). Uses embedded SQLite (`rusqlite` `bundled` feature) at `$XDG_DATA_HOME/pakpos/pakpos.sqlite3` (fallback `$HOME/.local/share/pakpos/pakpos.sqlite3`) with `0700`/`0600` permissions, foreign keys enabled, and a 2-second busy timeout. `save_collection` is the atomic persistence boundary and writes only the active body mode so inactive modes survive switches and restarts; `switch_request_body_mode` atomically updates `requests.body_mode` and loads the target mode's stored content. `responses` stores at most one eligible latest response per request UUID (empty or in-memory text only; never downloads or file-backed previews) with headers and notices encoded as JSON columns.
-- **`src/curl.rs` & `src/postman.rs`:** Shell-free `shell-words` cURL parsing/formatting and Postman Collection v2.1 import/export with folder flattening, relative multipart path resolution/rebasing, and offline official-schema verification in tests.
+- **`src/curl.rs`, `src/postman.rs`, `src/openapi.rs`, & `src/interchange.rs`:** Shell-free `shell-words` cURL parsing/formatting, Postman Collection v2.1 import/export (folder flattening, relative multipart path resolution/rebasing), Swagger 2.0 & OpenAPI 3.0/3.1 import (JSON & YAML with local `$ref` resolution, schema skeleton synthesis, security schemes, and server variable resolution), OpenAPI 3.0.3 & 3.1.0 export (JSON & YAML with `0o600` atomic writes), and offline official-schema verification in tests.
 
 ## 10. Crates and native dependencies
 
@@ -261,7 +272,7 @@ Collections are flat ordered request lists identified by UUIDs. `CollectionSessi
 | `rustls`                                                                                | `0.23.45`, `default-features = false`, features `ring`, `std`, `tls12`                     | Rustls TLS provider (`ring`) used by `reqwest`                                                                |
 | `tokio`                                                                                 | `1.53.1`, features `macros`, `rt`, `sync`, `time`                                          | Per-request current-thread async runtime, timeout, and oneshot cancellation                                   |
 | `rusqlite`                                                                              | `0.40.2`, `default-features = false`, feature `bundled`                                    | Embedded SQLite storage without a system SQLite requirement                                                   |
-| `serde` / `serde_json`                                                                  | `1.0`                                                                                      | Domain serialization, streaming JSON validation, pretty-printing, Postman JSON                                |
+| `serde` / `serde_json` (`preserve_order`) / `serde-saphyr`                              | `1.0` / `1.3.0`                                                                            | Domain serialization, streaming JSON validation, order-preserving JSON & pure-Rust budgeted YAML 1.2 parsing/export |
 | `uuid`, `url`, `shell-words`, `mime_guess`, `percent-encoding`, `roxmltree`, `html5gum` | locked in `Cargo.lock`                                                                     | IDs, URL parsing, shell-free cURL tokenization, MIME inference, URL decoding, XML/HTML parsing and formatting |
 
 ### Development-only crates
@@ -308,4 +319,4 @@ ldd target/release/pakpos | grep -E 'libX11|libxcb|xkbcommon-x11'
 | Add a modal dialog or XDG file picker                             | `src/views/dialogs.rs`                                     | `views/workspace.rs` or `views/request_pane.rs`                   |
 | Change HTTP transport or response classification/downloads        | `src/net.rs`, `src/response.rs`                            | `models.rs`, `views/response_pane.rs`                             |
 | Change SQLite schema or persistence queries                       | `src/storage/schema.rs`, `src/storage/mod.rs`              | `src/storage/tests.rs`                                            |
-| Change cURL or Postman interchange                                | `src/curl.rs`, `src/postman.rs`                            | `tests/postman_interoperability.rs`                               |
+| Change cURL, Postman, or OpenAPI/Swagger interchange              | `src/curl.rs`, `src/postman.rs`, `src/openapi.rs`, `src/interchange.rs` | `tests/{postman,openapi}_interoperability.rs`, `views/{import,export}_dialog.rs` |

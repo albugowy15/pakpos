@@ -33,7 +33,7 @@ Pakpos started after Postman consumed **nearly 2 GB of RAM** during my everyday 
 | **Runtime**         | Bundled Chromium / Node.js web stack             | Native Rust + GPU-accelerated GPUI on Wayland                   |
 | **Account & Cloud** | Account prompts, cloud workspaces, sync overhead | **Zero accounts**, zero telemetry, 100% offline-first           |
 | **Memory Approach** | Heavy multi-process browser tabs                 | Lazy request loading, bounded 5 MiB preview, streamed transfers |
-| **Data Ownership**  | Proprietary or cloud-synced workspaces           | Single local SQLite DB (`0600`) + Postman v2.1 import/export    |
+| **Data Ownership**  | Proprietary or cloud-synced workspaces           | Single local SQLite DB (`0600`) + Postman / OpenAPI / Swagger interchange |
 | **Scope**           | All-in-one API platform & collaboration suite    | Fast, distraction-free daily HTTP testing                       |
 
 Pakpos isn't trying to replace an entire enterprise API platform. It is built for developers like me who want an instant, native Linux tool for composing, sending, inspecting, and saving HTTP requests without trading away gigabytes of memory or local control.
@@ -72,7 +72,7 @@ Pakpos isn't trying to replace an entire enterprise API platform. It is built fo
 - **No Save button required**: text edits autosave on focus loss, while discrete actions (method, toggles, renames, duplicates, deletes) persist immediately.
 - **Fast at scale**: opening a 1,000-request collection reads metadata in a single query (`~2–3.5 ms` in the [`storage_performance`](examples/storage_performance.rs) benchmark) without loading unrelated request bodies.
 - **cURL import & export**: copy any request as a shell-safe cURL command, or paste a cURL command to fill the editor (parsed strictly as data — never executed through a shell).
-- **Postman Collection v2.1 interoperability**: import existing Postman collections (flattening nested folders into clean request lists) and export any Pakpos collection back to Postman v2.1 JSON via native file dialogs.
+- **Postman, Swagger 2.0, and OpenAPI 3.0 / 3.1 interoperability**: import collections from local files, HTTP(S) URLs, or pasted JSON/YAML with automatic format detection, live preview, server/base-URL selection, local `$ref` resolution, and schema skeleton synthesis; export any collection back to **Postman Collection v2.1 (JSON)** or **OpenAPI 3.1 / 3.0 (JSON or YAML)** with private `0600` file writes.
 
 ![Pakpos collections](https://github.com/user-attachments/assets/fbd7a0d0-5f38-41e4-85b9-9ef630aa996a)
 ![Pakpos context menu](https://github.com/user-attachments/assets/695c23b5-ad19-48f6-875a-1ec775074d0d)
@@ -178,7 +178,7 @@ Pakpos splits its codebase cleanly into a **GPUI-independent Rust library (`src/
 | **Syntax Highlighting**  | **`syntect`** (via `gpui-kit`)                                                                  | Fast highlighting for JSON, XML, HTML, CSS, and JavaScript in editors & previews             |
 | **HTTP & TLS**           | **`reqwest`** + **`rustls`** (`ring`) + **`tokio`**                                             | Streaming HTTP/HTTPS client & multipart uploads on a dedicated `"pakpos-http"` worker thread |
 | **Local Storage**        | **SQLite** via **`rusqlite`** (`bundled`)                                                       | Embedded strict-schema database with transactional writes & lazy loading off the UI thread   |
-| **Parsing & Formatting** | **`serde`**, **`serde_json`**, **`roxmltree`**, **`html5gum`**, **`shell-words`**               | Lossless JSON/XML formatting, HTML indentation, Postman v2.1 conversion, safe cURL parsing   |
+| **Parsing & Formatting** | **`serde`**, **`serde_json`**, **`serde-saphyr`**, **`roxmltree`**, **`html5gum`**, **`shell-words`** | Lossless JSON/XML formatting, HTML indentation, Postman v2.1 & OpenAPI/Swagger (JSON/YAML) conversion, safe cURL parsing |
 | **Linux Integration**    | **XDG Base Dir** & **`xdg-desktop-portal`**                                                     | Standard `~/.local/share/pakpos` paths, Downloads streaming, and native open/save dialogs    |
 
 Want to explore the architecture in depth? Read [`ARCHITECTURE.md`](ARCHITECTURE.md).
@@ -199,7 +199,7 @@ Want to explore the architecture in depth? Read [`ARCHITECTURE.md`](ARCHITECTURE
 
 - All collections, requests, and eligible latest text responses stay on your machine in `$XDG_DATA_HOME/pakpos/pakpos.sqlite3` (or `~/.local/share/pakpos/pakpos.sqlite3`).
 - Pakpos restricts its data directory (`0700`) and database file (`0600`) to the current user, never logs stored request values, and never syncs or uploads your data.
-- Note that saved requests, responses, and Postman exports are stored as **plaintext** (including any bearer tokens, API keys, or cookies you enter).
+- Note that saved requests, responses, and exported Postman/OpenAPI files are stored as **plaintext** (including any bearer tokens, API keys, or cookies you enter).
 
 ## Contributing
 
