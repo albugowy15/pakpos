@@ -284,7 +284,7 @@ impl ImportCollectionDialogView {
         }
     }
 
-    pub(crate) fn browse_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn browse_file(window: &mut Window, cx: &mut Context<Self>) {
         prompt_single_file(
             "Select Collection or API Specification",
             window,
@@ -575,8 +575,8 @@ fn source_tab(icon: IconName, label: &'static str, aria_label: &'static str) -> 
     )
 }
 
-impl Render for ImportCollectionDialogView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+impl ImportCollectionDialogView {
+    fn render_file_source_tab(&self, is_loading: bool, cx: &Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let spacing = theme.spacing_tokens();
         let radius = theme.radius;
@@ -585,128 +585,244 @@ impl Render for ImportCollectionDialogView {
         let border = theme.border;
         let secondary_bg = theme.secondary;
         let mono_font = theme.mono_font_family.clone();
+        let path_display = self
+            .selected_file_path
+            .as_ref()
+            .map(|path| path.display().to_string());
 
-        let entity = cx.entity().downgrade();
-        let tab_entity = entity.clone();
+        v_flex()
+            .gap(spacing.sm)
+            .child(div().text_xs().text_color(muted_fg).child(
+                "Auto-detects Postman v2.1, OpenAPI 3.0 / 3.1, and Swagger 2.0 (JSON or YAML).",
+            ))
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap(spacing.sm)
+                    .child(
+                        div()
+                            .id("import-selected-file")
+                            .flex_1()
+                            .min_w_0()
+                            .px(spacing.sm)
+                            .py(spacing.xs)
+                            .rounded(radius)
+                            .bg(secondary_bg)
+                            .border_1()
+                            .border_color(border)
+                            .text_xs()
+                            .font_family(mono_font)
+                            .text_color(if path_display.is_some() { fg } else { muted_fg })
+                            .truncate()
+                            .child(path_display.unwrap_or_else(|| "No file selected".to_owned())),
+                    )
+                    .child(
+                        Button::new("import-browse-file")
+                            .outline()
+                            .icon(IconName::FolderOpen)
+                            .label("Browse File…")
+                            .disabled(is_loading)
+                            .on_click(cx.listener(|_, _, window, cx| {
+                                Self::browse_file(window, cx);
+                            })),
+                    ),
+            )
+    }
+
+    fn render_url_source_tab(&self, is_loading: bool, cx: &Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let spacing = theme.spacing_tokens();
+        let muted_fg = theme.muted_foreground;
+        let mono_font = theme.mono_font_family.clone();
+        let url_empty = self.url_input.read(cx).value().trim().is_empty();
+
+        v_flex()
+            .gap(spacing.sm)
+            .child(Label::new("Specification URL"))
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap(spacing.sm)
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            Input::new(&self.url_input)
+                                .id("import-spec-url")
+                                .font_family(mono_font)
+                                .aria_label("Specification URL")
+                                .disabled(is_loading),
+                        ),
+                    )
+                    .child(if is_loading {
+                        Button::new("import-cancel-fetch")
+                            .outline()
+                            .label("Cancel")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.cancel_active_op(cx);
+                            }))
+                    } else {
+                        Button::new("import-fetch-url")
+                            .outline()
+                            .icon(IconName::Globe)
+                            .label("Fetch")
+                            .disabled(url_empty)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.fetch_url(window, cx);
+                            }))
+                    }),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(muted_fg)
+                    .child("Fetches an HTTP or HTTPS JSON/YAML spec (up to 10 MiB)."),
+            )
+    }
+
+    fn render_paste_source_tab(&self, cx: &Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let spacing = theme.spacing_tokens();
+        let mono_font = theme.mono_font_family.clone();
+
+        v_flex()
+            .gap(spacing.sm)
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .child(Label::new("Specification JSON or YAML"))
+                    .child(
+                        Button::new("import-paste-clipboard")
+                            .ghost()
+                            .small()
+                            .icon(IconName::Copy)
+                            .label("Paste from Clipboard")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.paste_from_clipboard(window, cx);
+                            })),
+                    ),
+            )
+            .child(
+                Textarea::new(&self.paste_input)
+                    .h(px(140.))
+                    .font_family(mono_font)
+                    .aria_label("Specification JSON or YAML"),
+            )
+    }
+
+    fn render_spec_preview(&self, parsed: &ParsedSpec, cx: &Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let spacing = theme.spacing_tokens();
+        let radius = theme.radius;
+        let muted_fg = theme.muted_foreground;
+        let border = theme.border;
+        let secondary_bg = theme.secondary;
+        let mono_font = theme.mono_font_family.clone();
+
+        let preview = parsed.preview();
+        let noun = if preview.request_count == 1 {
+            "request"
+        } else {
+            "requests"
+        };
+        let request_summary = format!("{} {noun}", preview.request_count);
+        let is_openapi = preview.format.is_openapi_family();
+        let has_multiple_servers = preview.servers.len() > 1;
+
+        let mut preview_box = v_flex()
+            .id("import-spec-preview")
+            .w_full()
+            .gap(spacing.sm)
+            .p(spacing.md)
+            .rounded(radius)
+            .bg(secondary_bg)
+            .border_1()
+            .border_color(border)
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap(spacing.sm)
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap(spacing.xs)
+                            .child(format_tag(preview.format))
+                            .child(
+                                Tag::secondary()
+                                    .outline()
+                                    .small()
+                                    .child(preview.encoding.label()),
+                            ),
+                    )
+                    .child(div().text_xs().text_color(muted_fg).child(request_summary)),
+            )
+            .child(
+                v_flex()
+                    .gap(spacing.xs)
+                    .child(Label::new("Collection name"))
+                    .child(
+                        Input::new(&self.collection_name_input)
+                            .id("import-collection-name")
+                            .aria_label("Collection name"),
+                    ),
+            );
+
+        if is_openapi {
+            if has_multiple_servers {
+                preview_box = preview_box.child(
+                    v_flex().gap(spacing.xs).child(Label::new("Server")).child(
+                        Select::new(&self.server_select)
+                            .id("import-server-select")
+                            .accessibility_label("Specification server"),
+                    ),
+                );
+            }
+            preview_box = preview_box.child(
+                v_flex()
+                    .gap(spacing.xs)
+                    .child(Label::new("Base URL"))
+                    .child(
+                        Input::new(&self.base_url_input)
+                            .id("import-base-url")
+                            .font_family(mono_font)
+                            .aria_label("Base URL"),
+                    ),
+            );
+        }
+
+        if !preview.warnings.is_empty() {
+            preview_box = preview_box
+                .child(Alert::warning("import-spec-warnings", preview.warnings.join(" ")).small());
+        }
+
+        preview_box
+    }
+}
+
+impl Render for ImportCollectionDialogView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let spacing = theme.spacing_tokens();
+        let radius = theme.radius;
+        let muted_fg = theme.muted_foreground;
+        let border = theme.border;
+        let secondary_bg = theme.secondary;
+
+        let tab_entity = cx.entity().downgrade();
         let is_loading = self.loading_message.is_some();
 
         let source_section = match self.active_tab {
-            ImportSourceTab::File => {
-                let path_display = self
-                    .selected_file_path
-                    .as_ref()
-                    .map(|path| path.display().to_string());
-                v_flex()
-                    .gap(spacing.sm)
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(muted_fg)
-                            .child("Auto-detects Postman v2.1, OpenAPI 3.0 / 3.1, and Swagger 2.0 (JSON or YAML)."),
-                    )
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .items_center()
-                            .gap(spacing.sm)
-                            .child(
-                                div()
-                                    .id("import-selected-file")
-                                    .flex_1()
-                                    .min_w_0()
-                                    .px(spacing.sm)
-                                    .py(spacing.xs)
-                                    .rounded(radius)
-                                    .bg(secondary_bg)
-                                    .border_1()
-                                    .border_color(border)
-                                    .text_xs()
-                                    .font_family(mono_font.clone())
-                                    .text_color(if path_display.is_some() { fg } else { muted_fg })
-                                    .truncate()
-                                    .child(path_display.unwrap_or_else(|| "No file selected".to_owned())),
-                            )
-                            .child(
-                                Button::new("import-browse-file")
-                                    .outline()
-                                    .icon(IconName::FolderOpen)
-                                    .label("Browse File…")
-                                    .disabled(is_loading)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.browse_file(window, cx);
-                                    })),
-                            ),
-                    )
-            }
-            ImportSourceTab::Url => {
-                let url_empty = self.url_input.read(cx).value().trim().is_empty();
-                v_flex()
-                    .gap(spacing.sm)
-                    .child(Label::new("Specification URL"))
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .items_center()
-                            .gap(spacing.sm)
-                            .child(
-                                div().flex_1().min_w_0().child(
-                                    Input::new(&self.url_input)
-                                        .id("import-spec-url")
-                                        .font_family(mono_font.clone())
-                                        .aria_label("Specification URL")
-                                        .disabled(is_loading),
-                                ),
-                            )
-                            .child(if is_loading {
-                                Button::new("import-cancel-fetch")
-                                    .outline()
-                                    .label("Cancel")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.cancel_active_op(cx);
-                                    }))
-                            } else {
-                                Button::new("import-fetch-url")
-                                    .outline()
-                                    .icon(IconName::Globe)
-                                    .label("Fetch")
-                                    .disabled(url_empty)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.fetch_url(window, cx);
-                                    }))
-                            }),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(muted_fg)
-                            .child("Fetches an HTTP or HTTPS JSON/YAML spec (up to 10 MiB)."),
-                    )
-            }
-            ImportSourceTab::Paste => v_flex()
-                .gap(spacing.sm)
-                .child(
-                    h_flex()
-                        .w_full()
-                        .items_center()
-                        .justify_between()
-                        .child(Label::new("Specification JSON or YAML"))
-                        .child(
-                            Button::new("import-paste-clipboard")
-                                .ghost()
-                                .small()
-                                .icon(IconName::Copy)
-                                .label("Paste from Clipboard")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.paste_from_clipboard(window, cx);
-                                })),
-                        ),
-                )
-                .child(
-                    Textarea::new(&self.paste_input)
-                        .h(px(140.))
-                        .font_family(mono_font.clone())
-                        .aria_label("Specification JSON or YAML"),
-                ),
+            ImportSourceTab::File => self
+                .render_file_source_tab(is_loading, cx)
+                .into_any_element(),
+            ImportSourceTab::Url => self
+                .render_url_source_tab(is_loading, cx)
+                .into_any_element(),
+            ImportSourceTab::Paste => self.render_paste_source_tab(cx).into_any_element(),
         };
 
         let mut content = v_flex()
@@ -756,86 +872,7 @@ impl Render for ImportCollectionDialogView {
         }
 
         if let Some(parsed) = &self.parsed_spec {
-            let preview = parsed.preview();
-            let noun = if preview.request_count == 1 {
-                "request"
-            } else {
-                "requests"
-            };
-            let request_summary = format!("{} {noun}", preview.request_count);
-            let is_openapi = preview.format.is_openapi_family();
-            let has_multiple_servers = preview.servers.len() > 1;
-
-            let mut preview_box = v_flex()
-                .id("import-spec-preview")
-                .w_full()
-                .gap(spacing.sm)
-                .p(spacing.md)
-                .rounded(radius)
-                .bg(secondary_bg)
-                .border_1()
-                .border_color(border)
-                .child(
-                    h_flex()
-                        .w_full()
-                        .items_center()
-                        .justify_between()
-                        .gap(spacing.sm)
-                        .child(
-                            h_flex()
-                                .items_center()
-                                .gap(spacing.xs)
-                                .child(format_tag(preview.format))
-                                .child(
-                                    Tag::secondary()
-                                        .outline()
-                                        .small()
-                                        .child(preview.encoding.label()),
-                                ),
-                        )
-                        .child(div().text_xs().text_color(muted_fg).child(request_summary)),
-                )
-                .child(
-                    v_flex()
-                        .gap(spacing.xs)
-                        .child(Label::new("Collection name"))
-                        .child(
-                            Input::new(&self.collection_name_input)
-                                .id("import-collection-name")
-                                .aria_label("Collection name"),
-                        ),
-                );
-
-            if is_openapi {
-                if has_multiple_servers {
-                    preview_box = preview_box.child(
-                        v_flex().gap(spacing.xs).child(Label::new("Server")).child(
-                            Select::new(&self.server_select)
-                                .id("import-server-select")
-                                .accessibility_label("Specification server"),
-                        ),
-                    );
-                }
-                preview_box = preview_box.child(
-                    v_flex()
-                        .gap(spacing.xs)
-                        .child(Label::new("Base URL"))
-                        .child(
-                            Input::new(&self.base_url_input)
-                                .id("import-base-url")
-                                .font_family(mono_font)
-                                .aria_label("Base URL"),
-                        ),
-                );
-            }
-
-            if !preview.warnings.is_empty() {
-                preview_box = preview_box.child(
-                    Alert::warning("import-spec-warnings", preview.warnings.join(" ")).small(),
-                );
-            }
-
-            content = content.child(preview_box);
+            content = content.child(self.render_spec_preview(parsed, cx));
         }
 
         content

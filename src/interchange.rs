@@ -15,25 +15,35 @@ use serde::{
     de::{self, MapAccess, SeqAccess, Visitor},
 };
 use serde_json::{Map, Number, Value};
+use thiserror::Error;
 use url::Url;
 
 use crate::{
     collections::{CollectionRequest, CollectionSummary},
     config::SPEC_IMPORT_MAX_BYTES,
-    openapi::{self, OpenApiExportVersion, OpenApiImportOptions, OpenApiVersion, ServerChoice},
-    postman::{self, ImportedCollection},
+    openapi::{
+        self, OpenApiError, OpenApiExportVersion, OpenApiImportOptions, OpenApiVersion,
+        ServerChoice,
+    },
+    postman::{self, ImportedCollection, PostmanError},
 };
 
 /// Detected specification format of an imported collection or API spec.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SpecFormat {
+    /// Postman Collection v2.1 JSON document.
     PostmanV21,
+    /// Swagger 2.0 specification.
     Swagger20,
+    /// OpenAPI 3.0.x specification.
     OpenApi30,
+    /// OpenAPI 3.1.x specification.
     OpenApi31,
 }
 
 impl SpecFormat {
+    /// Returns the full human-readable format name.
+    #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
             Self::PostmanV21 => "Postman Collection v2.1",
@@ -43,6 +53,8 @@ impl SpecFormat {
         }
     }
 
+    /// Returns a compact format label suitable for badges and summaries.
+    #[must_use]
     pub const fn short_label(self) -> &'static str {
         match self {
             Self::PostmanV21 => "Postman v2.1",
@@ -52,6 +64,8 @@ impl SpecFormat {
         }
     }
 
+    /// Returns `true` for Swagger 2.0, OpenAPI 3.0, and OpenAPI 3.1 formats.
+    #[must_use]
     pub const fn is_openapi_family(self) -> bool {
         matches!(self, Self::Swagger20 | Self::OpenApi30 | Self::OpenApi31)
     }
@@ -60,12 +74,16 @@ impl SpecFormat {
 /// Wire text encoding used for importing or exporting a specification.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum TextEncoding {
+    /// UTF-8 JSON document encoding.
     #[default]
     Json,
+    /// UTF-8 YAML 1.2 document encoding.
     Yaml,
 }
 
 impl TextEncoding {
+    /// Returns the display label (`"JSON"` or `"YAML"`).
+    #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
             Self::Json => "JSON",
@@ -77,15 +95,21 @@ impl TextEncoding {
 /// Supported collection export formats.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ExportFormat {
+    /// Postman Collection v2.1 (JSON only).
     #[default]
     PostmanV21,
+    /// OpenAPI 3.1.0 (JSON or YAML).
     OpenApi31,
+    /// OpenAPI 3.0.3 (JSON or YAML).
     OpenApi30,
 }
 
 impl ExportFormat {
+    /// All export formats in dialog selection order.
     pub const ALL: [Self; 3] = [Self::PostmanV21, Self::OpenApi31, Self::OpenApi30];
 
+    /// Returns the human-readable export format title.
+    #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
             Self::PostmanV21 => "Postman Collection v2.1",
@@ -94,6 +118,8 @@ impl ExportFormat {
         }
     }
 
+    /// Returns a short description shown in the export dialog.
+    #[must_use]
     pub const fn description(self) -> &'static str {
         match self {
             Self::PostmanV21 => {
@@ -104,10 +130,14 @@ impl ExportFormat {
         }
     }
 
+    /// Returns `true` if this format supports YAML output in addition to JSON.
+    #[must_use]
     pub const fn supports_yaml(self) -> bool {
         matches!(self, Self::OpenApi31 | Self::OpenApi30)
     }
 
+    /// Resolves the actual output encoding, coercing Postman exports to [`TextEncoding::Json`].
+    #[must_use]
     pub const fn effective_encoding(self, requested: TextEncoding) -> TextEncoding {
         if self.supports_yaml() {
             requested
@@ -116,6 +146,8 @@ impl ExportFormat {
         }
     }
 
+    /// Returns the default filename extension (without leading dot) for this format and encoding.
+    #[must_use]
     pub const fn default_extension(self, encoding: TextEncoding) -> &'static str {
         match (self, self.effective_encoding(encoding)) {
             (Self::PostmanV21, _) => "postman_collection.json",
@@ -128,8 +160,14 @@ impl ExportFormat {
 /// Provenance of an imported document used for relative path or server URL resolution.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ImportSourceContext {
-    File { directory: PathBuf },
+    /// Loaded from a local file whose parent directory resolves relative paths.
+    File {
+        /// Parent directory of the imported file.
+        directory: PathBuf,
+    },
+    /// Fetched from a remote HTTP(S) URL used to resolve relative OpenAPI server URLs.
     Url(Url),
+    /// Pasted directly into the dialog with no filesystem or URL origin.
     Pasted,
 }
 
@@ -152,21 +190,32 @@ impl ImportSourceContext {
 /// Preview metadata shown in the Import Collection dialog before committing to SQLite.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImportPreview {
+    /// Auto-detected interchange specification format.
     pub format: SpecFormat,
+    /// Detected source encoding (JSON or YAML).
     pub encoding: TextEncoding,
+    /// Raw version string extracted from the spec, if present.
     pub spec_version: Option<String>,
+    /// Suggested collection name derived from document metadata.
     pub default_collection_name: String,
+    /// Number of supported requests that will be imported.
     pub request_count: usize,
+    /// Number of requests skipped due to unsupported HTTP methods.
     pub skipped_method_count: usize,
+    /// Resolved server base URL options discovered in OpenAPI/Swagger specs.
     pub servers: Vec<ServerChoice>,
+    /// Default base URL prefilled for OpenAPI/Swagger imports.
     pub default_base_url: String,
+    /// Non-fatal notices collected during inspection.
     pub warnings: Vec<String>,
 }
 
 /// User-editable overrides chosen in the Import Collection dialog.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ImportOptions {
+    /// Optional replacement for the imported collection's display name.
     pub collection_name: Option<String>,
+    /// Optional replacement for the OpenAPI/Swagger server base URL.
     pub base_url: Option<String>,
 }
 
@@ -179,6 +228,8 @@ pub struct ParsedSpec {
 }
 
 impl ParsedSpec {
+    /// Returns the preview metadata computed during [`inspect_spec`].
+    #[must_use]
     pub fn preview(&self) -> &ImportPreview {
         &self.preview
     }
@@ -187,39 +238,61 @@ impl ParsedSpec {
 /// Result of converting a specification into a Pakpos collection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImportOutcome {
+    /// Converted flat collection and ordered requests.
     pub collection: ImportedCollection,
+    /// Detected source format.
     pub format: SpecFormat,
+    /// Non-fatal warnings encountered during conversion.
     pub warnings: Vec<String>,
 }
 
 /// Result of serializing a Pakpos collection to an interchange format.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExportOutcome {
+    /// Serialized JSON or YAML document text.
     pub content: String,
+    /// Requested export format.
     pub format: ExportFormat,
+    /// Effective text encoding emitted in [`Self::content`].
     pub encoding: TextEncoding,
+    /// Non-fatal warnings (e.g. skipped duplicate OpenAPI operations).
     pub warnings: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct InterchangeError(String);
+/// Errors produced by unified collection/specification inspection, import, or export.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum InterchangeError {
+    /// An OpenAPI / Swagger inspection, import, or export error.
+    #[error("{0}")]
+    OpenApi(#[from] OpenApiError),
+    /// A Postman Collection v2.1 inspection, import, or export error.
+    #[error("{0}")]
+    Postman(#[from] PostmanError),
+    /// A document-level parsing, size-limit, format-detection, or serialization error.
+    #[error("{0}")]
+    InvalidFormat(String),
+}
 
 impl InterchangeError {
     fn new(message: impl Into<String>) -> Self {
-        Self(message.into())
+        Self::InvalidFormat(message.into())
     }
 }
-
-impl fmt::Display for InterchangeError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for InterchangeError {}
 
 /// Sanitizes a collection name into a safe suggested export filename for the
 /// chosen format and encoding.
+///
+/// # Examples
+///
+/// ```
+/// use pakpos::interchange::{ExportFormat, TextEncoding, suggested_export_filename};
+///
+/// assert_eq!(
+///     suggested_export_filename("Pet Store / v1", ExportFormat::OpenApi31, TextEncoding::Yaml),
+///     "Pet Store - v1.openapi.yaml"
+/// );
+/// ```
+#[must_use]
 pub fn suggested_export_filename(
     collection_name: &str,
     format: ExportFormat,
@@ -237,6 +310,12 @@ pub fn suggested_export_filename(
 
 /// Parses and inspects a raw JSON or YAML specification string, automatically
 /// detecting Postman v2.1, Swagger 2.0, OpenAPI 3.0, or OpenAPI 3.1.
+///
+/// # Errors
+///
+/// Returns [`InterchangeError`] if `source` exceeds [`SPEC_IMPORT_MAX_BYTES`],
+/// is invalid JSON/YAML, is not a top-level object, fails format-specific
+/// validation, or matches no supported specification format.
 pub fn inspect_spec(
     source: &str,
     context: ImportSourceContext,
@@ -249,11 +328,8 @@ pub fn inspect_spec(
     };
 
     // 1. OpenAPI 3.0 / 3.1 or Swagger 2.0.
-    if let Some((version, raw_version)) =
-        openapi::detect_version(&root).map_err(|error| InterchangeError::new(error.to_string()))?
-    {
-        let inspection = openapi::inspect_document(&root, context.origin_url())
-            .map_err(|error| InterchangeError::new(error.to_string()))?;
+    if let Some((version, raw_version)) = openapi::detect_version(&root)? {
+        let inspection = openapi::inspect_document(&root, context.origin_url())?;
         let format = match version {
             OpenApiVersion::Swagger20 => SpecFormat::Swagger20,
             OpenApiVersion::V30 => SpecFormat::OpenApi30,
@@ -279,8 +355,7 @@ pub fn inspect_spec(
 
     // 2. Postman Collection v2.1.
     if looks_like_postman(object) {
-        let inspection = postman::inspect_value(&root)
-            .map_err(|error| InterchangeError::new(error.to_string()))?;
+        let inspection = postman::inspect_value(&root)?;
         let mut warnings = Vec::new();
         if inspection.skipped_method_count > 0 {
             let noun = if inspection.skipped_method_count == 1 {
@@ -318,6 +393,11 @@ pub fn inspect_spec(
 
 /// Converts a previously inspected [`ParsedSpec`] into a Pakpos collection
 /// using the user's overrides.
+///
+/// # Errors
+///
+/// Returns [`InterchangeError`] if the underlying Postman or OpenAPI converter
+/// rejects the specification.
 pub fn convert_parsed_spec(
     parsed: &ParsedSpec,
     options: &ImportOptions,
@@ -328,8 +408,7 @@ pub fn convert_parsed_spec(
                 &parsed.root,
                 parsed.context.source_directory(),
                 options.collection_name.as_deref(),
-            )
-            .map_err(|error| InterchangeError::new(error.to_string()))?;
+            )?;
             Ok(ImportOutcome {
                 collection,
                 format: SpecFormat::PostmanV21,
@@ -345,8 +424,7 @@ pub fn convert_parsed_spec(
                 &parsed.root,
                 parsed.context.origin_url(),
                 &openapi_options,
-            )
-            .map_err(|error| InterchangeError::new(error.to_string()))?;
+            )?;
             Ok(ImportOutcome {
                 collection: result.collection,
                 format: parsed.preview.format,
@@ -358,6 +436,10 @@ pub fn convert_parsed_spec(
 
 /// Convenience helper that parses, auto-detects, and converts a specification
 /// in one step.
+///
+/// # Errors
+///
+/// Returns [`InterchangeError`] if parsing, format detection, or conversion fails.
 pub fn import_spec(
     source: &str,
     context: ImportSourceContext,
@@ -368,6 +450,11 @@ pub fn import_spec(
 }
 
 /// Exports a Pakpos collection in the selected format and encoding.
+///
+/// # Errors
+///
+/// Returns [`InterchangeError`] if exporting to Postman JSON or serializing the
+/// generated OpenAPI document as JSON or YAML fails.
 pub fn export_collection(
     collection: &CollectionSummary,
     requests: &[CollectionRequest],
@@ -376,44 +463,32 @@ pub fn export_collection(
     destination_directory: &Path,
 ) -> Result<ExportOutcome, InterchangeError> {
     let effective_encoding = format.effective_encoding(encoding);
-    match format {
+    let openapi_target = match format {
         ExportFormat::PostmanV21 => {
-            let content = postman::export_collection(collection, requests, destination_directory)
-                .map_err(|error| InterchangeError::new(error.to_string()))?;
-            Ok(ExportOutcome {
+            let content = postman::export_collection(collection, requests, destination_directory)?;
+            return Ok(ExportOutcome {
                 content,
                 format,
                 encoding: TextEncoding::Json,
                 warnings: Vec::new(),
-            })
+            });
         }
-        ExportFormat::OpenApi30 | ExportFormat::OpenApi31 => {
-            let target = match format {
-                ExportFormat::OpenApi30 => OpenApiExportVersion::V30,
-                ExportFormat::OpenApi31 => OpenApiExportVersion::V31,
-                ExportFormat::PostmanV21 => unreachable!(),
-            };
-            let exported = openapi::export_document(collection, requests, target);
-            let content = match effective_encoding {
-                TextEncoding::Json => {
-                    serde_json::to_string_pretty(&exported.value).map_err(|error| {
-                        InterchangeError::new(format!("Could not create JSON: {error}"))
-                    })?
-                }
-                TextEncoding::Yaml => {
-                    serde_saphyr::to_string(&exported.value).map_err(|error| {
-                        InterchangeError::new(format!("Could not create YAML: {error}"))
-                    })?
-                }
-            };
-            Ok(ExportOutcome {
-                content,
-                format,
-                encoding: effective_encoding,
-                warnings: exported.warnings,
-            })
-        }
-    }
+        ExportFormat::OpenApi30 => OpenApiExportVersion::V30,
+        ExportFormat::OpenApi31 => OpenApiExportVersion::V31,
+    };
+    let exported = openapi::export_document(collection, requests, openapi_target);
+    let content = match effective_encoding {
+        TextEncoding::Json => serde_json::to_string_pretty(&exported.value)
+            .map_err(|error| InterchangeError::new(format!("Could not create JSON: {error}")))?,
+        TextEncoding::Yaml => serde_saphyr::to_string(&exported.value)
+            .map_err(|error| InterchangeError::new(format!("Could not create YAML: {error}")))?,
+    };
+    Ok(ExportOutcome {
+        content,
+        format,
+        encoding: effective_encoding,
+        warnings: exported.warnings,
+    })
 }
 
 fn looks_like_postman(root: &Map<String, Value>) -> bool {
@@ -432,6 +507,11 @@ fn looks_like_postman(root: &Map<String, Value>) -> bool {
 /// Parses a JSON or YAML document string into an order-preserving
 /// `serde_json::Value` while enforcing [`SPEC_IMPORT_MAX_BYTES`] and YAML
 /// resource budgets.
+///
+/// # Errors
+///
+/// Returns [`InterchangeError::InvalidFormat`] if `source` exceeds
+/// [`SPEC_IMPORT_MAX_BYTES`], is empty, or fails both JSON and YAML parsing.
 pub fn parse_document(source: &str) -> Result<(Value, TextEncoding), InterchangeError> {
     if source.len() > SPEC_IMPORT_MAX_BYTES {
         return Err(InterchangeError::new(format!(
@@ -537,9 +617,7 @@ impl<'de> Visitor<'de> for YamlJsonVisitor {
     }
 
     fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E> {
-        Ok(Number::from_f64(v)
-            .map(Value::Number)
-            .unwrap_or_else(|| Value::String(v.to_string())))
+        Ok(Number::from_f64(v).map_or_else(|| Value::String(v.to_string()), Value::Number))
     }
 
     fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
@@ -666,7 +744,7 @@ mod tests {
 
     #[test]
     fn parses_openapi_yaml_with_unquoted_integer_response_status_keys() {
-        let yaml = r#"
+        let yaml = r"
 openapi: 3.0.3
 info:
   title: Status Keys API
@@ -682,7 +760,7 @@ paths:
           description: OK
         404:
           description: Not Found
-"#;
+";
         let parsed = inspect_spec(yaml, ImportSourceContext::Pasted).unwrap();
         assert_eq!(parsed.preview().format, SpecFormat::OpenApi30);
         assert_eq!(parsed.preview().encoding, TextEncoding::Yaml);
@@ -699,7 +777,7 @@ paths:
 
     #[test]
     fn preserves_yaml_12_strict_booleans_like_no_and_on() {
-        let yaml = r#"
+        let yaml = r"
 openapi: 3.1.0
 info:
   title: Country API
@@ -717,7 +795,7 @@ paths:
               code: NO
               state: on
               active: true
-"#;
+";
         let outcome =
             import_spec(yaml, ImportSourceContext::Pasted, &ImportOptions::default()).unwrap();
         let RequestBody::Json(body) = &outcome.collection.requests[0].request.body else {

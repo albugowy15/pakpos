@@ -106,134 +106,23 @@ impl WorkspaceView {
         let root_split_state = cx.new(|_| ResizableState::default());
         let focus_handle = cx.focus_handle();
 
-        let mut subscriptions = Vec::new();
-        subscriptions.push(cx.observe(&root_split_state, |_, _, cx| cx.notify()));
-
-        subscriptions.push(window.observe_window_appearance(|window, cx| {
-            Theme::sync_system_appearance(Some(window), cx);
-        }));
-
         let weak = cx.entity().downgrade();
         window.on_window_should_close(cx, move |window, cx| {
             weak.update(cx, |this, cx| this.handle_window_close(window, cx))
                 .unwrap_or(true)
         });
 
-        subscriptions.push(cx.subscribe_in(
+        let subscriptions = Self::wire_subscriptions(
             &store,
-            window,
-            |this, _, event: &WorkspaceEvent, window, cx| match event {
-                WorkspaceEvent::LayoutChanged => cx.notify(),
-                WorkspaceEvent::Toast { message, is_error } => {
-                    push_toast(window, cx, message.clone(), *is_error);
-                }
-                WorkspaceEvent::CopyToClipboard { text, toast } => {
-                    cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
-                    push_toast(window, cx, toast.clone(), false);
-                }
-                WorkspaceEvent::OpenCreateCollectionDialog => {
-                    this.open_create_collection(window, cx);
-                }
-                WorkspaceEvent::ReadyToClose => {
-                    this.allow_close = true;
-                    window.remove_window();
-                }
-                WorkspaceEvent::CollectionsUpdated
-                | WorkspaceEvent::CollectionOpened
-                | WorkspaceEvent::RequestActivated(_)
-                | WorkspaceEvent::ResponseUpdated => {}
-            },
-        ));
-
-        subscriptions.push(cx.subscribe_in(
             &header,
-            window,
-            |this, _, event: &HeaderEvent, window, cx| match event {
-                HeaderEvent::NewCollection => this.trigger_new_collection(window, cx),
-                HeaderEvent::ImportCollection => {
-                    let _ = this.open_import_collection(window, cx);
-                }
-                HeaderEvent::ExportCollection => {
-                    let _ = this.open_export_collection(window, cx);
-                }
-                HeaderEvent::SelectCollection(collection) => {
-                    let active = this.capture_editor_if_active(cx);
-                    this.store.update(cx, |store, cx| {
-                        store.flush_and_transition(
-                            active,
-                            PendingTransition::LoadCollection(collection.clone()),
-                            cx,
-                        );
-                    });
-                }
-                HeaderEvent::CloseWindow => {
-                    if this.handle_window_close(window, cx) {
-                        window.remove_window();
-                    }
-                }
-            },
-        ));
-
-        subscriptions.push(cx.subscribe_in(
             &sidebar,
-            window,
-            |this, _, event: &SidebarEvent, window, cx| match event {
-                SidebarEvent::NewRequest => this.trigger_new_request(cx),
-                SidebarEvent::SelectRequest(id) => {
-                    let active = this.capture_editor_if_active(cx);
-                    this.store.update(cx, |store, cx| {
-                        store.select_request(*id, active, cx);
-                    });
-                }
-                SidebarEvent::RenameRequest(id) => this.open_rename_request(*id, window, cx),
-                SidebarEvent::DuplicateRequest(id) => {
-                    let active = this.capture_editor_if_active(cx);
-                    this.store.update(cx, |store, cx| {
-                        store.duplicate_request(*id, active, cx);
-                    });
-                }
-                SidebarEvent::CopyRequestAsCurl(id) => {
-                    let active = this.capture_editor_if_active(cx);
-                    this.store.update(cx, |store, cx| {
-                        store.copy_request_as_curl(*id, active, cx);
-                    });
-                }
-                SidebarEvent::DeleteRequest(id) => this.open_delete_request(*id, window, cx),
-            },
-        ));
-
-        subscriptions.push(cx.subscribe_in(
             &request_pane,
+            &root_split_state,
             window,
-            |this, _, event: &RequestPaneEvent, window, cx| match event {
-                RequestPaneEvent::AutosaveRequested => {
-                    if let Some(request) = this.capture_editor_if_active(cx) {
-                        this.store.update(cx, |store, cx| {
-                            store.capture_and_autosave(request, cx);
-                        });
-                    }
-                }
-                RequestPaneEvent::BodyModeChanged(mode) => {
-                    let active = this.capture_editor_if_active(cx);
-                    this.store.update(cx, |store, cx| {
-                        store.flush_and_transition(
-                            active,
-                            PendingTransition::SwitchBodyMode(*mode),
-                            cx,
-                        );
-                    });
-                }
-                RequestPaneEvent::SendRequested => {
-                    if !window.has_active_dialog(cx) {
-                        this.trigger_send(cx);
-                    }
-                }
-                RequestPaneEvent::CopyCurl => this.trigger_copy_curl(cx),
-                RequestPaneEvent::PasteCurl => this.trigger_paste_curl(window, cx),
-            },
-        ));
+            cx,
+        );
 
-        store.update(cx, |store, cx| store.refresh_collections(cx));
+        store.update(cx, WorkspaceStore::refresh_collections);
         request_pane.update(cx, |pane, cx| pane.focus_url(window, cx));
 
         Self {
@@ -249,6 +138,161 @@ impl WorkspaceView {
         }
     }
 
+    fn wire_subscriptions(
+        store: &Entity<WorkspaceStore>,
+        header: &Entity<HeaderBarView>,
+        sidebar: &Entity<SidebarView>,
+        request_pane: &Entity<RequestPaneView>,
+        root_split_state: &Entity<ResizableState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<Subscription> {
+        vec![
+            cx.observe(root_split_state, |_, _, cx| cx.notify()),
+            window.observe_window_appearance(|window, cx| {
+                Theme::sync_system_appearance(Some(window), cx);
+            }),
+            cx.subscribe_in(store, window, |this, _, event, window, cx| {
+                this.handle_store_event(event, window, cx);
+            }),
+            cx.subscribe_in(header, window, |this, _, event, window, cx| {
+                this.handle_header_event(event, window, cx);
+            }),
+            cx.subscribe_in(sidebar, window, |this, _, event, window, cx| {
+                this.handle_sidebar_event(event, window, cx);
+            }),
+            cx.subscribe_in(request_pane, window, |this, _, event, window, cx| {
+                this.handle_request_pane_event(event, window, cx);
+            }),
+        ]
+    }
+
+    fn handle_store_event(
+        &mut self,
+        event: &WorkspaceEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            WorkspaceEvent::LayoutChanged => cx.notify(),
+            WorkspaceEvent::Toast { message, is_error } => {
+                push_toast(window, cx, message.clone(), *is_error);
+            }
+            WorkspaceEvent::CopyToClipboard { text, toast } => {
+                cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                push_toast(window, cx, toast.clone(), false);
+            }
+            WorkspaceEvent::OpenCreateCollectionDialog => {
+                self.open_create_collection(window, cx);
+            }
+            WorkspaceEvent::ReadyToClose => {
+                self.allow_close = true;
+                window.remove_window();
+            }
+            WorkspaceEvent::CollectionsUpdated
+            | WorkspaceEvent::CollectionOpened
+            | WorkspaceEvent::RequestActivated(_)
+            | WorkspaceEvent::ResponseUpdated => {}
+        }
+    }
+
+    fn handle_header_event(
+        &mut self,
+        event: &HeaderEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            HeaderEvent::NewCollection => self.trigger_new_collection(window, cx),
+            HeaderEvent::ImportCollection => {
+                let _ = Self::open_import_collection(window, cx);
+            }
+            HeaderEvent::ExportCollection => {
+                let _ = self.open_export_collection(window, cx);
+            }
+            HeaderEvent::SelectCollection(collection) => {
+                let active = self.capture_editor_if_active(cx);
+                self.store.update(cx, |store, cx| {
+                    store.flush_and_transition(
+                        active,
+                        PendingTransition::LoadCollection(collection.clone()),
+                        cx,
+                    );
+                });
+            }
+            HeaderEvent::CloseWindow => {
+                if self.handle_window_close(window, cx) {
+                    window.remove_window();
+                }
+            }
+        }
+    }
+
+    fn handle_sidebar_event(
+        &mut self,
+        event: &SidebarEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            SidebarEvent::NewRequest => self.trigger_new_request(cx),
+            SidebarEvent::SelectRequest(id) => {
+                let active = self.capture_editor_if_active(cx);
+                self.store.update(cx, |store, cx| {
+                    store.select_request(*id, active, cx);
+                });
+            }
+            SidebarEvent::RenameRequest(id) => self.open_rename_request(*id, window, cx),
+            SidebarEvent::DuplicateRequest(id) => {
+                let active = self.capture_editor_if_active(cx);
+                self.store.update(cx, |store, cx| {
+                    store.duplicate_request(*id, active, cx);
+                });
+            }
+            SidebarEvent::CopyRequestAsCurl(id) => {
+                let active = self.capture_editor_if_active(cx);
+                self.store.update(cx, |store, cx| {
+                    store.copy_request_as_curl(*id, active, cx);
+                });
+            }
+            SidebarEvent::DeleteRequest(id) => self.open_delete_request(*id, window, cx),
+        }
+    }
+
+    fn handle_request_pane_event(
+        &mut self,
+        event: &RequestPaneEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            RequestPaneEvent::AutosaveRequested => {
+                if let Some(request) = self.capture_editor_if_active(cx) {
+                    self.store.update(cx, |store, cx| {
+                        store.capture_and_autosave(request, cx);
+                    });
+                }
+            }
+            RequestPaneEvent::BodyModeChanged(mode) => {
+                let active = self.capture_editor_if_active(cx);
+                self.store.update(cx, |store, cx| {
+                    store.flush_and_transition(
+                        active,
+                        PendingTransition::SwitchBodyMode(*mode),
+                        cx,
+                    );
+                });
+            }
+            RequestPaneEvent::SendRequested => {
+                if !window.has_active_dialog(cx) {
+                    self.trigger_send(cx);
+                }
+            }
+            RequestPaneEvent::CopyCurl => self.trigger_copy_curl(cx),
+            RequestPaneEvent::PasteCurl => self.trigger_paste_curl(window, cx),
+        }
+    }
+
     fn capture_editor_if_active(&self, cx: &gpui_kit::App) -> Option<pakpos::models::Request> {
         self.store
             .read(cx)
@@ -258,7 +302,7 @@ impl WorkspaceView {
 
     fn handle_window_close(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.allow_close {
-            self.store.update(cx, |store, cx| store.cancel_request(cx));
+            self.store.update(cx, WorkspaceStore::cancel_request);
             return true;
         }
         let active = self.capture_editor_if_active(cx);
@@ -300,8 +344,8 @@ impl WorkspaceView {
 
     fn trigger_copy_curl(&mut self, cx: &mut Context<Self>) {
         let request = self.request_pane.read(cx).collect_request(cx);
-        self.store.update(cx, |store, cx| {
-            store.export_current_as_curl(request, cx);
+        self.store.update(cx, |_, cx| {
+            WorkspaceStore::export_current_as_curl(&request, cx);
         });
     }
 
@@ -317,7 +361,6 @@ impl WorkspaceView {
     }
 
     fn open_import_collection(
-        &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<crate::views::import_dialog::ImportCollectionDialogView> {
@@ -360,7 +403,7 @@ impl WorkspaceView {
             cx,
             move |format, encoding, suggested, window, cx| {
                 let _ = weak.update(cx, |_, cx| {
-                    prompt_export_file(suggested, window, cx, move |this, destination, _, cx| {
+                    prompt_export_file(&suggested, window, cx, move |this, destination, _, cx| {
                         let active = this.capture_editor_if_active(cx);
                         this.store.update(cx, |store, cx| {
                             store.flush_and_transition(
@@ -382,7 +425,7 @@ impl WorkspaceView {
     fn open_create_collection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let store = self.store.clone();
         open_create_collection_dialog(window, cx, move |name, _, cx| {
-            store.update(cx, |store, cx| store.create_collection(name, cx));
+            store.update(cx, |store, cx| store.create_collection(&name, cx));
         });
     }
 
@@ -403,7 +446,7 @@ impl WorkspaceView {
         let store = self.store.clone();
         open_rename_request_dialog(current_name, window, cx, move |new_name, _, cx| {
             store.update(cx, |store, cx| {
-                store.rename_request(request_id, new_name, cx);
+                store.rename_request(request_id, &new_name, cx);
             });
         });
     }
@@ -465,11 +508,10 @@ impl WorkspaceView {
 
     #[cfg(test)]
     pub(crate) fn open_import_collection_dialog_for_test(
-        &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<crate::views::import_dialog::ImportCollectionDialogView> {
-        self.open_import_collection(window, cx)
+        Self::open_import_collection(window, cx)
     }
 
     #[cfg(test)]
@@ -725,7 +767,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    async fn sidebar_resizes_up_to_70_percent_in_stacked_and_side_by_side_layouts(
+    fn sidebar_resizes_up_to_70_percent_in_stacked_and_side_by_side_layouts(
         cx: &mut TestAppContext,
     ) {
         let (_dir, window, workspace) = open_workspace_with_width(cx, px(1000.), px(700.));
@@ -787,7 +829,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    async fn sidebar_max_resize_updates_dynamically_when_window_resizes(cx: &mut TestAppContext) {
+    fn sidebar_max_resize_updates_dynamically_when_window_resizes(cx: &mut TestAppContext) {
         let (_dir, window, workspace) = open_workspace_with_width(cx, px(1000.), px(700.));
         let split_state = workspace.read_with(cx, |view, _| view.root_split_state.clone());
 
@@ -847,7 +889,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    async fn sidebar_max_resize_tracks_wide_and_narrow_windows(cx: &mut TestAppContext) {
+    fn sidebar_max_resize_tracks_wide_and_narrow_windows(cx: &mut TestAppContext) {
         let (_wide_dir, wide_window, wide_workspace) =
             open_workspace_with_width(cx, px(1600.), px(700.));
         let wide_state = wide_workspace.read_with(cx, |view, _| view.root_split_state.clone());
@@ -933,7 +975,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    async fn toast_notifications_render_in_bottom_right_corner_and_track_window_resize(
+    fn toast_notifications_render_in_bottom_right_corner_and_track_window_resize(
         cx: &mut TestAppContext,
     ) {
         let (_dir, window, workspace) = open_workspace_with_width(cx, px(1000.), px(700.));
@@ -953,7 +995,9 @@ mod tests {
             body: RequestBody::None,
         };
         cx.update(|cx| {
-            store.update(cx, |store, cx| store.export_current_as_curl(sample, cx));
+            store.update(cx, |_, cx| {
+                WorkspaceStore::export_current_as_curl(&sample, cx);
+            });
         });
         settle_toast_frames(cx, window);
 
@@ -1006,9 +1050,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    async fn toast_notifications_support_info_error_replacement_and_dismissal(
-        cx: &mut TestAppContext,
-    ) {
+    fn toast_notifications_support_info_error_replacement_and_dismissal(cx: &mut TestAppContext) {
         let (_dir, window, workspace) = open_workspace_with_width(cx, px(1000.), px(700.));
         let store = workspace.read_with(cx, |view, _| view.store().clone());
 

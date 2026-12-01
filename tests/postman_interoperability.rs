@@ -138,7 +138,7 @@ fn exported_fixture_validates_against_the_official_v21_schema_and_round_trips() 
         "export did not satisfy the Postman v2.1 schema:\n{}",
         errors.join("\n")
     );
-    let mut invalid_document = document.clone();
+    let mut invalid_document = document;
     invalid_document
         .as_object_mut()
         .expect("export root should be an object")

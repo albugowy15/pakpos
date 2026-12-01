@@ -88,7 +88,7 @@ fn large_payloads_do_not_get_copied_by_bookkeeping_or_display() {
     session.add_request();
     session.capture_active(request());
     let (snapshot, snapshot_allocations) = measure(|| session.pending_changes().unwrap());
-    let (_, reconcile_allocations) = measure(|| session.apply_saved(&snapshot));
+    let ((), reconcile_allocations) = measure(|| session.apply_saved(&snapshot));
 
     let outbound = request();
     let (validated, validation_allocations) = measure(|| outbound.validated().unwrap());
@@ -98,7 +98,7 @@ fn large_payloads_do_not_get_copied_by_bookkeeping_or_display() {
     let response = ResponseData {
         status: 200,
         reason: "OK".into(),
-        elapsed: Default::default(),
+        elapsed: std::time::Duration::default(),
         body_size: BODY_BYTES as u64,
         info: ResponseInfo::default(),
         request_headers: Vec::new(),

@@ -12,7 +12,6 @@
 //! failures instead.
 
 use std::{
-    fmt,
     path::PathBuf,
     sync::Once,
     time::{Instant, SystemTime, UNIX_EPOCH},
@@ -26,6 +25,7 @@ use reqwest::{
     multipart::{Form, Part},
     redirect::Policy,
 };
+use thiserror::Error;
 use tokio::sync::oneshot;
 
 use crate::config::{
@@ -36,45 +36,55 @@ use crate::models::{MultipartValue, Request, RequestBody, ValidationError};
 use crate::response::{ResponseBodyCollector, system_download_directory};
 pub use crate::response::{ResponseData, ResponseHeader, ResponseInfo};
 
-#[derive(Debug)]
+/// Errors produced while validating, building, or executing an HTTP request.
+#[derive(Debug, Error)]
 pub enum RequestError {
-    Validation(ValidationError),
+    /// Request failed send-time validation before opening a network connection.
+    #[error("{0}")]
+    Validation(#[from] ValidationError),
+    /// The caller signalled cancellation via the oneshot channel.
+    #[error("Request cancelled.")]
     Cancelled,
+    /// The request exceeded [`REQUEST_TIMEOUT`].
+    #[error("The request timed out after {} seconds.", REQUEST_TIMEOUT.as_secs())]
     Timeout,
-    InvalidHeader { name: String, reason: String },
-    File { path: String, reason: String },
-    Transport(reqwest::Error),
+    /// A request header could not be encoded for HTTP transmission.
+    #[error("Header ‘{name}’ could not be sent: {reason}.")]
+    InvalidHeader {
+        /// Header name that failed encoding.
+        name: String,
+        /// Encoding error description.
+        reason: String,
+    },
+    /// A multipart upload file could not be opened or read from disk.
+    #[error("Could not read multipart file ‘{path}’: {reason}.")]
+    File {
+        /// Display path of the unreadable file.
+        path: String,
+        /// Underlying OS I/O error message.
+        reason: String,
+    },
+    /// An HTTP/TLS/network transport error returned by Reqwest.
+    #[error("{}", format_request_transport_error(.0))]
+    Transport(#[from] reqwest::Error),
 }
 
-impl fmt::Display for RequestError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Validation(error) => error.fmt(formatter),
-            Self::Cancelled => formatter.write_str("Request cancelled."),
-            Self::Timeout => write!(
-                formatter,
-                "The request timed out after {} seconds.",
-                REQUEST_TIMEOUT.as_secs()
-            ),
-            Self::InvalidHeader { name, reason } => {
-                write!(formatter, "Header ‘{name}’ could not be sent: {reason}.")
-            }
-            Self::File { path, reason } => {
-                write!(
-                    formatter,
-                    "Could not read multipart file ‘{path}’: {reason}."
-                )
-            }
-            Self::Transport(error) if error.is_connect() => {
-                write!(formatter, "Could not connect to the server: {error}")
-            }
-            Self::Transport(error) => write!(formatter, "The request failed: {error}"),
-        }
+fn format_request_transport_error(error: &reqwest::Error) -> String {
+    if error.is_connect() {
+        format!("Could not connect to the server: {error}")
+    } else {
+        format!("The request failed: {error}")
     }
 }
 
-impl std::error::Error for RequestError {}
-
+/// Validates and executes `request` asynchronously using the user's system
+/// Downloads directory for streamed downloads and oversized previews.
+///
+/// # Errors
+///
+/// Returns [`RequestError`] if validation fails, `cancel` resolves before
+/// completion, the exchange exceeds [`REQUEST_TIMEOUT`], a header or multipart
+/// file cannot be read, or Reqwest reports a transport error.
 pub async fn execute(
     request: Request,
     cancel: oneshot::Receiver<()>,
@@ -82,6 +92,14 @@ pub async fn execute(
     execute_with_download_directory(request, cancel, system_download_directory()).await
 }
 
+/// Validates and executes `request` asynchronously, directing any downloaded
+/// or oversized response body into `download_directory`.
+///
+/// # Errors
+///
+/// Returns [`RequestError`] if validation fails, `cancel` resolves before
+/// completion, the exchange exceeds [`REQUEST_TIMEOUT`], a header or multipart
+/// file cannot be read, or Reqwest reports a transport error.
 pub async fn execute_with_download_directory(
     request: Request,
     cancel: oneshot::Receiver<()>,
@@ -106,22 +124,44 @@ async fn execute_inner(
     request: Request,
     download_directory: Result<PathBuf, String>,
 ) -> Result<ResponseData, RequestError> {
-    let request = request.validated().map_err(RequestError::Validation)?;
+    let request = request.validated()?;
     ensure_tls_crypto_provider();
     let client = Client::builder()
         .user_agent(DEFAULT_USER_AGENT)
         // Redirects are presented to the user as received. Following them would
         // hide an HTTP exchange and diverge from Pakpos's explicit request model.
         .redirect(Policy::none())
-        .build()
-        .map_err(RequestError::Transport)?;
+        .build()?;
+
+    let built_request = build_outbound_request(&client, request).await?;
+    let request_url = built_request.url().as_str().to_owned();
+    let request_headers = collect_sent_request_headers(built_request.headers());
+    let sent_at_unix_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|duration| i64::try_from(duration.as_millis()).ok());
+
+    let started = Instant::now();
+    let response = client.execute(built_request).await?;
+    read_response_data(
+        response,
+        started,
+        sent_at_unix_ms,
+        request_url,
+        request_headers,
+        download_directory,
+    )
+    .await
+}
+
+async fn build_outbound_request(
+    client: &Client,
+    request: Request,
+) -> Result<reqwest::Request, RequestError> {
     let url = if request.params.is_empty() {
         request.url
     } else {
-        request
-            .resolved_url()
-            .map_err(RequestError::Validation)?
-            .into_owned()
+        request.resolved_url()?.into_owned()
     };
     let mut headers = HeaderMap::with_capacity(request.headers.len());
     let has_content_type = request
@@ -180,19 +220,17 @@ async fn execute_inner(
         }
     }
 
-    let built_request = outbound.build().map_err(RequestError::Transport)?;
-    let request_url = built_request.url().as_str().to_owned();
-    let request_headers = collect_sent_request_headers(built_request.headers());
-    let sent_at_unix_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|duration| i64::try_from(duration.as_millis()).ok());
+    Ok(outbound.build()?)
+}
 
-    let started = Instant::now();
-    let mut response = client
-        .execute(built_request)
-        .await
-        .map_err(RequestError::Transport)?;
+async fn read_response_data(
+    mut response: reqwest::Response,
+    started: Instant,
+    sent_at_unix_ms: Option<i64>,
+    request_url: String,
+    request_headers: Vec<ResponseHeader>,
+    download_directory: Result<PathBuf, String>,
+) -> Result<ResponseData, RequestError> {
     let status = response.status();
     let remote_addr = response.remote_addr().map(|addr| addr.to_string());
     let http_version = Some(format_http_version(response.version()));
@@ -223,7 +261,7 @@ async fn execute_inner(
     let mut body_size = 0_u64;
     // Feed chunks directly to the bounded collector instead of materializing a
     // complete response body in memory.
-    while let Some(chunk) = response.chunk().await.map_err(RequestError::Transport)? {
+    while let Some(chunk) = response.chunk().await? {
         body_size = body_size.saturating_add(chunk.len() as u64);
         body.push(&chunk);
     }
@@ -289,61 +327,73 @@ fn format_http_version(version: Version) -> String {
 }
 
 /// Errors produced when fetching an API specification or collection from a URL.
-#[derive(Debug)]
+#[derive(Debug, Error)]
 pub enum SpecFetchError {
+    /// The supplied URL string was empty.
+    #[error("Enter an HTTP or HTTPS specification URL.")]
     MissingUrl,
+    /// The supplied URL could not be parsed or had no host.
+    #[error("The URL is invalid: {0}.")]
     InvalidUrl(String),
+    /// The URL scheme was neither `http` nor `https`.
+    #[error("The URL scheme ‘{0}’ is not supported. Use http:// or https://.")]
     UnsupportedScheme(String),
+    /// The caller signalled cancellation via the oneshot channel.
+    #[error("Fetch cancelled.")]
     Cancelled,
+    /// Fetching the specification exceeded [`REQUEST_TIMEOUT`].
+    #[error(
+        "Fetching the specification timed out after {} seconds.",
+        REQUEST_TIMEOUT.as_secs()
+    )]
     Timeout,
-    HttpStatus { status: u16, reason: String },
-    TooLarge { limit_bytes: usize },
+    /// The remote server responded with a non-2xx HTTP status code.
+    #[error("The server returned HTTP {status} {reason}.")]
+    HttpStatus {
+        /// HTTP status code returned by the server.
+        status: u16,
+        /// Canonical or fallback reason phrase.
+        reason: String,
+    },
+    /// The remote payload exceeded the configured byte limit.
+    #[error("{}", format_spec_too_large(*limit_bytes))]
+    TooLarge {
+        /// Configured maximum response size in bytes.
+        limit_bytes: usize,
+    },
+    /// The fetched payload was not valid UTF-8.
+    #[error("The fetched response is not valid UTF-8 text.")]
     InvalidUtf8,
-    Transport(reqwest::Error),
+    /// An HTTP/TLS/network transport error returned by Reqwest.
+    #[error("{}", format_spec_transport_error(.0))]
+    Transport(#[from] reqwest::Error),
 }
 
-impl fmt::Display for SpecFetchError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::MissingUrl => formatter.write_str("Enter an HTTP or HTTPS specification URL."),
-            Self::InvalidUrl(reason) => write!(formatter, "The URL is invalid: {reason}."),
-            Self::UnsupportedScheme(scheme) => write!(
-                formatter,
-                "The URL scheme ‘{scheme}’ is not supported. Use http:// or https://."
-            ),
-            Self::Cancelled => formatter.write_str("Fetch cancelled."),
-            Self::Timeout => write!(
-                formatter,
-                "Fetching the specification timed out after {} seconds.",
-                REQUEST_TIMEOUT.as_secs()
-            ),
-            Self::HttpStatus { status, reason } => {
-                write!(formatter, "The server returned HTTP {status} {reason}.")
-            }
-            Self::TooLarge { limit_bytes } => {
-                let mib = *limit_bytes as f64 / (1024.0 * 1024.0);
-                write!(
-                    formatter,
-                    "The specification exceeds the {mib:.0} MiB import limit."
-                )
-            }
-            Self::InvalidUtf8 => {
-                formatter.write_str("The fetched response is not valid UTF-8 text.")
-            }
-            Self::Transport(error) if error.is_connect() => {
-                write!(formatter, "Could not connect to the server: {error}")
-            }
-            Self::Transport(error) => {
-                write!(formatter, "Could not fetch the specification: {error}")
-            }
-        }
+fn format_spec_too_large(limit_bytes: usize) -> String {
+    // Byte limits are formatted as whole MiB for user display; minor float
+    // rounding beyond 2^53 bytes is unreachable for in-memory import limits.
+    #[expect(clippy::cast_precision_loss, reason = "display-only MiB formatting")]
+    let mib = limit_bytes as f64 / (1024.0 * 1024.0);
+    format!("The specification exceeds the {mib:.0} MiB import limit.")
+}
+
+fn format_spec_transport_error(error: &reqwest::Error) -> String {
+    if error.is_connect() {
+        format!("Could not connect to the server: {error}")
+    } else {
+        format!("Could not fetch the specification: {error}")
     }
 }
 
-impl std::error::Error for SpecFetchError {}
-
 /// Fetches a UTF-8 JSON/YAML specification or collection from an HTTP(S) URL
 /// with bounded redirects, streaming size limit, timeout, and cancellation.
+///
+/// # Errors
+///
+/// Returns [`SpecFetchError`] if the URL is invalid or non-HTTP(S), the request
+/// is cancelled or times out, the server returns a non-2xx status, the payload
+/// exceeds [`SPEC_IMPORT_MAX_BYTES`], the body is not valid UTF-8, or Reqwest
+/// reports a transport error.
 pub async fn fetch_spec_text(
     raw_url: &str,
     cancel: oneshot::Receiver<()>,
@@ -397,8 +447,7 @@ async fn fetch_spec_text_inner(
                 attempt.follow()
             }
         }))
-        .build()
-        .map_err(SpecFetchError::Transport)?;
+        .build()?;
 
     let mut response = client
         .get(parsed)
@@ -407,8 +456,7 @@ async fn fetch_spec_text_inner(
             "application/json, application/yaml, application/x-yaml, text/yaml, text/plain;q=0.5, */*;q=0.1",
         )
         .send()
-        .await
-        .map_err(SpecFetchError::Transport)?;
+        .await?;
 
     let status = response.status();
     if !status.is_success() {
@@ -428,7 +476,7 @@ async fn fetch_spec_text_inner(
 
     let final_url = response.url().clone();
     let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(SpecFetchError::Transport)? {
+    while let Some(chunk) = response.chunk().await? {
         if bytes.len().saturating_add(chunk.len()) > max_bytes {
             return Err(SpecFetchError::TooLarge {
                 limit_bytes: max_bytes,
@@ -453,7 +501,7 @@ mod tests {
     use crate::models::{KeyValue, Method, Request, RequestBody};
     use crate::response::{ResponseBody, ResponseTextKind};
 
-    fn response(preview: Vec<u8>, content_type: Option<&str>) -> ResponseData {
+    fn response(preview: &[u8], content_type: Option<&str>) -> ResponseData {
         let kind = if content_type
             .is_some_and(|value| value.to_ascii_lowercase().starts_with("application/json"))
         {
@@ -473,7 +521,7 @@ mod tests {
                 ResponseBody::Empty
             } else {
                 ResponseBody::Text {
-                    text: String::from_utf8_lossy(&preview).into_owned(),
+                    text: String::from_utf8_lossy(preview).into_owned(),
                     kind,
                     truncated: false,
                     saved_path: None,
@@ -485,7 +533,7 @@ mod tests {
 
     #[test]
     fn formats_response_summary() {
-        let mut value = response(Vec::new(), None);
+        let mut value = response(&[], None);
         value.status = 404;
         value.reason = "Not Found".to_owned();
         value.elapsed = std::time::Duration::from_millis(12);
@@ -495,10 +543,7 @@ mod tests {
 
     #[test]
     fn pretty_prints_json_responses_case_insensitively() {
-        let value = response(
-            br#"{"a":1}"#.to_vec(),
-            Some("Application/JSON; charset=utf-8"),
-        );
+        let value = response(br#"{"a":1}"#, Some("Application/JSON; charset=utf-8"));
         assert_eq!(value.display_body(), "{\n  \"a\": 1\n}");
     }
 

@@ -10,12 +10,13 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    fmt,
+    fmt::Write as _,
     path::PathBuf,
 };
 
 use percent_encoding::{AsciiSet, CONTROLS, percent_decode_str, utf8_percent_encode};
 use serde_json::{Map, Number, Value, json};
+use thiserror::Error;
 use url::Url;
 
 use crate::{
@@ -48,12 +49,17 @@ const DEFAULT_FALLBACK_BASE_URL: &str = "http://localhost";
 /// Supported OpenAPI / Swagger specification versions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OpenApiVersion {
+    /// Swagger 2.0 specification.
     Swagger20,
+    /// OpenAPI 3.0.x specification.
     V30,
+    /// OpenAPI 3.1.x specification.
     V31,
 }
 
 impl OpenApiVersion {
+    /// Returns the human-readable version label.
+    #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
             Self::Swagger20 => "Swagger 2.0",
@@ -66,11 +72,15 @@ impl OpenApiVersion {
 /// Target OpenAPI version when exporting a Pakpos collection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OpenApiExportVersion {
+    /// Export as OpenAPI 3.0.3.
     V30,
+    /// Export as OpenAPI 3.1.0.
     V31,
 }
 
 impl OpenApiExportVersion {
+    /// Returns the exact OpenAPI patch version string written to the document root.
+    #[must_use]
     pub const fn version_string(self) -> &'static str {
         match self {
             Self::V30 => OPENAPI_3_0_VERSION,
@@ -82,7 +92,9 @@ impl OpenApiExportVersion {
 /// A resolved server option discovered in an OpenAPI or Swagger specification.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerChoice {
+    /// Resolved server base URL (variables substituted and relative URLs resolved).
     pub url: String,
+    /// Optional human-readable server description from the specification.
     pub description: Option<String>,
 }
 
@@ -90,38 +102,54 @@ pub struct ServerChoice {
 /// Pakpos collection.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OpenApiImportOptions {
+    /// Optional replacement collection name overriding `info.title`.
     pub collection_name: Option<String>,
+    /// Optional replacement server base URL overriding document/path/operation servers.
     pub base_url: Option<String>,
 }
 
 /// Lightweight inspection metadata extracted from an OpenAPI / Swagger document.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenApiInspection {
+    /// Detected OpenAPI / Swagger version family.
     pub version: OpenApiVersion,
+    /// Exact version string from the `openapi` or `swagger` field.
     pub raw_version: String,
+    /// Specification title from `info.title`.
     pub title: String,
+    /// Number of operations using HTTP methods supported by Pakpos.
     pub request_count: usize,
+    /// Number of operations skipped due to unsupported HTTP methods.
     pub skipped_method_count: usize,
+    /// Resolved server choices declared in the specification.
     pub servers: Vec<ServerChoice>,
+    /// Default base URL used if the user does not supply an override.
     pub default_base_url: String,
+    /// Non-fatal warnings discovered during inspection.
     pub warnings: Vec<String>,
 }
 
 /// Result of importing an OpenAPI or Swagger specification.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenApiImportResult {
+    /// Imported Pakpos collection and ordered requests.
     pub collection: ImportedCollection,
+    /// Non-fatal warnings encountered during import.
     pub warnings: Vec<String>,
 }
 
 /// Result of exporting a Pakpos collection to OpenAPI 3.0 / 3.1 JSON value form.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OpenApiExportDocument {
+    /// Order-preserving JSON value representing the exported OpenAPI document.
     pub value: Value,
+    /// Non-fatal warnings (such as skipped duplicate path+method operations).
     pub warnings: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Errors produced when inspecting, importing, or exporting Swagger/OpenAPI specifications.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("{0}")]
 pub struct OpenApiError(String);
 
 impl OpenApiError {
@@ -130,17 +158,23 @@ impl OpenApiError {
     }
 }
 
-impl fmt::Display for OpenApiError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for OpenApiError {}
-
 /// Detects whether a parsed JSON/YAML document is Swagger 2.0, OpenAPI 3.0, or
 /// OpenAPI 3.1. Returns `Ok(None)` if neither `openapi` nor `swagger` keys are
 /// present at the document root.
+///
+/// # Errors
+///
+/// Returns [`OpenApiError`] if the `openapi` or `swagger` key is present with
+/// a non-string value or an unsupported specification version.
+///
+/// # Examples
+///
+/// ```
+/// use pakpos::openapi::{OpenApiVersion, detect_version};
+///
+/// let doc = serde_json::json!({ "openapi": "3.1.0" });
+/// assert_eq!(detect_version(&doc).unwrap(), Some((OpenApiVersion::V31, "3.1.0".to_owned())));
+/// ```
 pub fn detect_version(root: &Value) -> Result<Option<(OpenApiVersion, String)>, OpenApiError> {
     let Some(object) = root.as_object() else {
         return Ok(None);
@@ -181,6 +215,11 @@ pub fn detect_version(root: &Value) -> Result<Option<(OpenApiVersion, String)>, 
 
 /// Inspects an OpenAPI / Swagger document to populate preview metadata and
 /// available server choices before importing.
+///
+/// # Errors
+///
+/// Returns [`OpenApiError`] if the document is not a supported Swagger/OpenAPI
+/// specification or is missing required root metadata (`info.title`, `paths`).
 pub fn inspect_document(
     root: &Value,
     origin_url: Option<&Url>,
@@ -248,6 +287,12 @@ pub fn inspect_document(
 
 /// Converts a parsed Swagger 2.0 or OpenAPI 3.0/3.1 document into Pakpos's flat
 /// collection model.
+///
+/// # Errors
+///
+/// Returns [`OpenApiError`] if the document is not a supported Swagger/OpenAPI
+/// specification, lacks required root metadata, or exceeds the maximum number
+/// of operations.
 pub fn import_document(
     root: &Value,
     origin_url: Option<&Url>,
@@ -269,7 +314,6 @@ pub fn import_document(
         .map(str::trim)
         .filter(|name| !name.is_empty())
         .unwrap_or(&default_title);
-
     let user_base_url = options
         .base_url
         .as_deref()
@@ -283,6 +327,15 @@ pub fn import_document(
 
     let root_consumes = string_array(object.get("consumes"));
     let root_security = object.get("security").and_then(Value::as_array);
+    let import_ctx = ImportContext {
+        root,
+        version,
+        origin_url,
+        user_base_url,
+        default_base_url: &default_base_url,
+        root_consumes: &root_consumes,
+        root_security,
+    };
 
     if let Some(paths_map) = paths {
         for (path_template, raw_path_item) in paths_map {
@@ -290,161 +343,15 @@ pub fn import_document(
             else {
                 continue;
             };
-            let path_params =
-                collect_parameters(root, path_item.get("parameters"), &mut external_ref_count);
-            let path_servers = if version == OpenApiVersion::Swagger20 {
-                Vec::new()
-            } else {
-                extract_oas3_servers(path_item.get("servers"), origin_url)
-            };
-
-            for (key, value) in path_item {
-                let Some(operation) = value.as_object() else {
-                    continue;
-                };
-                let method = match classify_path_method(key) {
-                    PathMethodKind::Supported(method) => method,
-                    PathMethodKind::Unsupported(upper) => {
-                        skipped_methods.push(upper);
-                        continue;
-                    }
-                    PathMethodKind::NotAMethod => continue,
-                };
-
-                let op_params =
-                    collect_parameters(root, operation.get("parameters"), &mut external_ref_count);
-                let merged_params = merge_parameters(path_params.clone(), op_params);
-
-                let op_servers = if version == OpenApiVersion::Swagger20 {
-                    Vec::new()
-                } else {
-                    extract_oas3_servers(operation.get("servers"), origin_url)
-                };
-
-                let base_url = user_base_url
-                    .or_else(|| op_servers.first().map(|server| server.url.as_str()))
-                    .or_else(|| path_servers.first().map(|server| server.url.as_str()))
-                    .unwrap_or(default_base_url.as_str());
-
-                let (body, custom_content_type) = match version {
-                    OpenApiVersion::Swagger20 => build_swagger2_body(
-                        root,
-                        operation,
-                        &merged_params,
-                        &root_consumes,
-                        &mut external_ref_count,
-                    ),
-                    OpenApiVersion::V30 | OpenApiVersion::V31 => {
-                        build_oas3_body(root, operation, &mut external_ref_count)
-                    }
-                };
-
-                let is_multipart = matches!(body, RequestBody::Multipart(_));
-                let mut params = Vec::new();
-                let mut headers = Vec::new();
-                let mut rendered_path = path_template.clone();
-
-                for param in &merged_params {
-                    let Some(name) = param.get("name").and_then(Value::as_str) else {
-                        continue;
-                    };
-                    let Some(location) = param.get("in").and_then(Value::as_str) else {
-                        continue;
-                    };
-                    let required = param
-                        .get("required")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false);
-
-                    match location {
-                        "path" => {
-                            if let Some(sample) =
-                                extract_explicit_param_sample(root, param, &mut external_ref_count)
-                            {
-                                let encoded = utf8_percent_encode(&sample, PATH_SEGMENT_ENCODE_SET)
-                                    .to_string();
-                                rendered_path =
-                                    rendered_path.replace(&format!("{{{name}}}"), &encoded);
-                            }
-                        }
-                        "query" => {
-                            let sample =
-                                extract_explicit_param_sample(root, param, &mut external_ref_count)
-                                    .or_else(|| {
-                                        required
-                                            .then(|| {
-                                                synthesize_param_sample(
-                                                    root,
-                                                    param,
-                                                    &mut external_ref_count,
-                                                )
-                                            })
-                                            .flatten()
-                                    })
-                                    .unwrap_or_default();
-                            params.push(KeyValue {
-                                enabled: required,
-                                name: name.to_owned(),
-                                value: sample,
-                            });
-                        }
-                        "header" => {
-                            if is_multipart && name.eq_ignore_ascii_case("content-type") {
-                                continue;
-                            }
-                            let sample =
-                                extract_explicit_param_sample(root, param, &mut external_ref_count)
-                                    .unwrap_or_default();
-                            headers.push(KeyValue {
-                                enabled: required,
-                                name: name.to_owned(),
-                                value: sample,
-                            });
-                        }
-                        _ => {}
-                    }
-                }
-
-                if let Some(content_type) = custom_content_type
-                    && !is_multipart
-                    && !headers
-                        .iter()
-                        .any(|header| header.name.eq_ignore_ascii_case("content-type"))
-                {
-                    headers.push(KeyValue::enabled("Content-Type", content_type));
-                }
-
-                apply_security_requirements(
-                    root,
-                    version,
-                    operation.get("security").and_then(Value::as_array),
-                    root_security,
-                    &mut headers,
-                    &mut params,
-                    &mut external_ref_count,
-                );
-
-                let raw_url = build_request_url(base_url, &rendered_path);
-                let (url, mut url_params) = split_url_and_query_params(&raw_url);
-                url_params.extend(params);
-                let name = operation_display_name(operation, &method, path_template);
-                let position = u32::try_from(requests.len()).map_err(|_| {
-                    OpenApiError::new("The specification contains too many operations.")
-                })?;
-
-                requests.push(CollectionRequest::new(
-                    summary.id,
-                    name,
-                    position,
-                    Request {
-                        method,
-                        url,
-                        params: url_params,
-                        headers,
-                        body,
-                    },
-                ));
-            }
+            import_path_item(
+                &import_ctx,
+                summary.id,
+                path_template,
+                path_item,
+                &mut requests,
+                &mut skipped_methods,
+                &mut external_ref_count,
+            )?;
         }
     }
 
@@ -467,8 +374,219 @@ pub fn import_document(
     })
 }
 
+struct ImportContext<'a> {
+    root: &'a Value,
+    version: OpenApiVersion,
+    origin_url: Option<&'a Url>,
+    user_base_url: Option<&'a str>,
+    default_base_url: &'a str,
+    root_consumes: &'a [String],
+    root_security: Option<&'a Vec<Value>>,
+}
+
+fn import_path_item(
+    ctx: &ImportContext<'_>,
+    collection_id: uuid::Uuid,
+    path_template: &str,
+    path_item: &Map<String, Value>,
+    requests: &mut Vec<CollectionRequest>,
+    skipped_methods: &mut Vec<String>,
+    external_ref_count: &mut usize,
+) -> Result<(), OpenApiError> {
+    let path_params = collect_parameters(ctx.root, path_item.get("parameters"), external_ref_count);
+    let path_servers = if ctx.version == OpenApiVersion::Swagger20 {
+        Vec::new()
+    } else {
+        extract_oas3_servers(path_item.get("servers"), ctx.origin_url)
+    };
+
+    for (key, value) in path_item {
+        let Some(operation) = value.as_object() else {
+            continue;
+        };
+        let method = match classify_path_method(key) {
+            PathMethodKind::Supported(method) => method,
+            PathMethodKind::Unsupported(upper) => {
+                skipped_methods.push(upper);
+                continue;
+            }
+            PathMethodKind::NotAMethod => continue,
+        };
+
+        let position = u32::try_from(requests.len())
+            .map_err(|_| OpenApiError::new("The specification contains too many operations."))?;
+        let built = import_operation(
+            ctx,
+            collection_id,
+            position,
+            path_template,
+            method,
+            operation,
+            &path_params,
+            &path_servers,
+            external_ref_count,
+        );
+        requests.push(built);
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper borrowing import state for a single OpenAPI operation"
+)]
+fn import_operation(
+    ctx: &ImportContext<'_>,
+    collection_id: uuid::Uuid,
+    position: u32,
+    path_template: &str,
+    method: Method,
+    operation: &Map<String, Value>,
+    path_params: &[Map<String, Value>],
+    path_servers: &[ServerChoice],
+    external_ref_count: &mut usize,
+) -> CollectionRequest {
+    let op_params = collect_parameters(ctx.root, operation.get("parameters"), external_ref_count);
+    let merged_params = merge_parameters(path_params.to_vec(), op_params);
+
+    let op_servers = if ctx.version == OpenApiVersion::Swagger20 {
+        Vec::new()
+    } else {
+        extract_oas3_servers(operation.get("servers"), ctx.origin_url)
+    };
+    let base_url = ctx
+        .user_base_url
+        .or_else(|| op_servers.first().map(|server| server.url.as_str()))
+        .or_else(|| path_servers.first().map(|server| server.url.as_str()))
+        .unwrap_or(ctx.default_base_url);
+
+    let (body, custom_content_type) = match ctx.version {
+        OpenApiVersion::Swagger20 => build_swagger2_body(
+            ctx.root,
+            operation,
+            &merged_params,
+            ctx.root_consumes,
+            external_ref_count,
+        ),
+        OpenApiVersion::V30 | OpenApiVersion::V31 => {
+            build_oas3_body(ctx.root, operation, external_ref_count)
+        }
+    };
+
+    let is_multipart = matches!(body, RequestBody::Multipart(_));
+    let (rendered_path, mut params, mut headers) = apply_operation_parameters(
+        ctx.root,
+        path_template,
+        &merged_params,
+        is_multipart,
+        external_ref_count,
+    );
+
+    if let Some(content_type) = custom_content_type
+        && !is_multipart
+        && !headers
+            .iter()
+            .any(|header| header.name.eq_ignore_ascii_case("content-type"))
+    {
+        headers.push(KeyValue::enabled("Content-Type", content_type));
+    }
+
+    apply_security_requirements(
+        ctx.root,
+        ctx.version,
+        operation.get("security").and_then(Value::as_array),
+        ctx.root_security,
+        &mut headers,
+        &mut params,
+        external_ref_count,
+    );
+
+    let raw_url = build_request_url(base_url, &rendered_path);
+    let (url, mut url_params) = split_url_and_query_params(&raw_url);
+    url_params.extend(params);
+    let name = operation_display_name(operation, &method, path_template);
+
+    CollectionRequest::new(
+        collection_id,
+        name,
+        position,
+        Request {
+            method,
+            url,
+            params: url_params,
+            headers,
+            body,
+        },
+    )
+}
+
+fn apply_operation_parameters(
+    root: &Value,
+    path_template: &str,
+    merged_params: &[Map<String, Value>],
+    is_multipart: bool,
+    external_ref_count: &mut usize,
+) -> (String, Vec<KeyValue>, Vec<KeyValue>) {
+    let mut params = Vec::new();
+    let mut headers = Vec::new();
+    let mut rendered_path = path_template.to_owned();
+
+    for param in merged_params {
+        let Some(name) = param.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(location) = param.get("in").and_then(Value::as_str) else {
+            continue;
+        };
+        let required = param
+            .get("required")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        match location {
+            "path" => {
+                if let Some(sample) = extract_explicit_param_sample(root, param, external_ref_count)
+                {
+                    let encoded = utf8_percent_encode(&sample, PATH_SEGMENT_ENCODE_SET).to_string();
+                    rendered_path = rendered_path.replace(&format!("{{{name}}}"), &encoded);
+                }
+            }
+            "query" => {
+                let sample = extract_explicit_param_sample(root, param, external_ref_count)
+                    .or_else(|| {
+                        required
+                            .then(|| synthesize_param_sample(root, param, external_ref_count))
+                            .flatten()
+                    })
+                    .unwrap_or_default();
+                params.push(KeyValue {
+                    enabled: required,
+                    name: name.to_owned(),
+                    value: sample,
+                });
+            }
+            "header" => {
+                if is_multipart && name.eq_ignore_ascii_case("content-type") {
+                    continue;
+                }
+                let sample = extract_explicit_param_sample(root, param, external_ref_count)
+                    .unwrap_or_default();
+                headers.push(KeyValue {
+                    enabled: required,
+                    name: name.to_owned(),
+                    value: sample,
+                });
+            }
+            _ => {}
+        }
+    }
+
+    (rendered_path, params, headers)
+}
+
 /// Exports a Pakpos collection into a schema-valid OpenAPI 3.0.3 or 3.1.0
 /// document (returned as an insertion-order-preserving `serde_json::Value`).
+#[must_use]
 pub fn export_document(
     collection: &CollectionSummary,
     requests: &[CollectionRequest],
@@ -510,58 +628,8 @@ pub fn export_document(
             continue;
         }
 
-        let mut operation = Map::new();
-        operation.insert(
-            "summary".to_owned(),
-            Value::String(request.summary.name.clone()),
-        );
-
-        if let Some(origin) = parsed_url.origin
-            && primary_origin.as_deref() != Some(origin.as_str())
-        {
-            operation.insert("servers".to_owned(), json!([{ "url": origin }]));
-        }
-
-        let explicit_content_type = request.request.headers.iter().find_map(|header| {
-            (header.enabled && header.name.eq_ignore_ascii_case("content-type")).then(|| {
-                header
-                    .value
-                    .split(';')
-                    .next()
-                    .unwrap_or_default()
-                    .trim()
-                    .to_owned()
-            })
-        });
-
-        let parameters = build_export_parameters(
-            &parsed_url.path,
-            &parsed_url.query_pairs,
-            &request.request.params,
-            &request.request.headers,
-            &request.request.body,
-        );
-        if !parameters.is_empty() {
-            operation.insert("parameters".to_owned(), Value::Array(parameters));
-        }
-
-        if let Some(request_body) = build_export_request_body(
-            &request.request.body,
-            explicit_content_type.as_deref(),
-            version,
-        ) {
-            operation.insert("requestBody".to_owned(), request_body);
-        }
-
-        operation.insert(
-            "responses".to_owned(),
-            json!({
-                "200": {
-                    "description": "Successful response"
-                }
-            }),
-        );
-
+        let operation =
+            build_export_operation(request, &parsed_url, primary_origin.as_deref(), version);
         path_object.insert(method_key, Value::Object(operation));
     }
 
@@ -590,6 +658,66 @@ pub fn export_document(
         value: Value::Object(root),
         warnings,
     }
+}
+
+fn build_export_operation(
+    request: &CollectionRequest,
+    parsed_url: &ParsedExportUrl,
+    primary_origin: Option<&str>,
+    version: OpenApiExportVersion,
+) -> Map<String, Value> {
+    let mut operation = Map::new();
+    operation.insert(
+        "summary".to_owned(),
+        Value::String(request.summary.name.clone()),
+    );
+
+    if let Some(origin) = &parsed_url.origin
+        && primary_origin != Some(origin.as_str())
+    {
+        operation.insert("servers".to_owned(), json!([{ "url": origin }]));
+    }
+
+    let explicit_content_type = request.request.headers.iter().find_map(|header| {
+        (header.enabled && header.name.eq_ignore_ascii_case("content-type")).then(|| {
+            header
+                .value
+                .split(';')
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .to_owned()
+        })
+    });
+
+    let parameters = build_export_parameters(
+        &parsed_url.path,
+        &parsed_url.query_pairs,
+        &request.request.params,
+        &request.request.headers,
+        &request.request.body,
+    );
+    if !parameters.is_empty() {
+        operation.insert("parameters".to_owned(), Value::Array(parameters));
+    }
+
+    if let Some(request_body) = build_export_request_body(
+        &request.request.body,
+        explicit_content_type.as_deref(),
+        version,
+    ) {
+        operation.insert("requestBody".to_owned(), request_body);
+    }
+
+    operation.insert(
+        "responses".to_owned(),
+        json!({
+            "200": {
+                "description": "Successful response"
+            }
+        }),
+    );
+    operation
 }
 
 // ---------------------------------------------------------------------------
@@ -685,8 +813,7 @@ fn extract_swagger2_servers(
     let base_path = root
         .get("basePath")
         .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or_default();
+        .map_or("", str::trim);
     let normalized_base_path = if base_path.is_empty() || base_path == "/" {
         String::new()
     } else if base_path.starts_with('/') {
@@ -823,14 +950,13 @@ fn url_origin(url: &Url) -> Option<String> {
 fn string_array(value: Option<&Value>) -> Vec<String> {
     value
         .and_then(Value::as_array)
-        .map(|items| {
+        .map_or_else(Vec::new, |items| {
             items
                 .iter()
                 .filter_map(Value::as_str)
                 .map(str::to_owned)
                 .collect()
         })
-        .unwrap_or_default()
 }
 
 fn operation_display_name(
@@ -850,8 +976,10 @@ fn operation_display_name(
                 .map(str::trim)
                 .filter(|name| !name.is_empty())
         })
-        .map(str::to_owned)
-        .unwrap_or_else(|| format!("{} {path_template}", method.as_str()))
+        .map_or_else(
+            || format!("{} {path_template}", method.as_str()),
+            str::to_owned,
+        )
 }
 
 fn format_skipped_methods_warning(skipped: &[String]) -> String {
@@ -1245,48 +1373,7 @@ fn build_swagger2_body(
         .iter()
         .find(|param| param.get("in").and_then(Value::as_str) == Some("body"))
     {
-        let preferred_media = consumes
-            .iter()
-            .find(|ct| is_json_media_type(&ct.to_ascii_lowercase()))
-            .or_else(|| {
-                consumes
-                    .iter()
-                    .find(|ct| is_xml_media_type(&ct.to_ascii_lowercase()))
-            })
-            .or_else(|| consumes.first())
-            .map(|ct| ct.to_ascii_lowercase())
-            .unwrap_or_else(|| "application/json".to_owned());
-
-        let schema = body_param.get("schema");
-        if is_xml_media_type(&preferred_media) {
-            let xml = synthesize_xml_from_schema(root, schema, external_ref_count);
-            let custom_ct = (preferred_media != "application/xml").then_some(preferred_media);
-            return (RequestBody::Xml(xml), custom_ct);
-        }
-        if preferred_media.starts_with("text/") {
-            let text = schema
-                .and_then(|s| {
-                    synthesize_schema_value(root, s, 0, &mut Vec::new(), true, external_ref_count)
-                })
-                .and_then(|val| value_as_param_string(&val))
-                .unwrap_or_default();
-            let custom_ct = (preferred_media != "text/plain").then_some(preferred_media);
-            return (RequestBody::Text(text), custom_ct);
-        }
-
-        let value = body_param
-            .get("x-examples")
-            .and_then(Value::as_object)
-            .and_then(|examples| examples.values().next().cloned())
-            .or_else(|| {
-                schema.and_then(|s| {
-                    synthesize_schema_value(root, s, 0, &mut Vec::new(), true, external_ref_count)
-                })
-            })
-            .unwrap_or_else(|| json!({}));
-        let formatted = serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".to_owned());
-        let custom_ct = (preferred_media != "application/json").then_some(preferred_media);
-        return (RequestBody::Json(formatted), custom_ct);
+        return build_swagger2_body_param(root, body_param, consumes, external_ref_count);
     }
 
     let form_params: Vec<&Map<String, Value>> = merged_params
@@ -1297,6 +1384,67 @@ fn build_swagger2_body(
         return (RequestBody::None, None);
     }
 
+    build_swagger2_form_body(root, &form_params, consumes, external_ref_count)
+}
+
+fn build_swagger2_body_param(
+    root: &Value,
+    body_param: &Map<String, Value>,
+    consumes: &[String],
+    external_ref_count: &mut usize,
+) -> (RequestBody, Option<String>) {
+    let preferred_media = consumes
+        .iter()
+        .find(|ct| is_json_media_type(&ct.to_ascii_lowercase()))
+        .or_else(|| {
+            consumes
+                .iter()
+                .find(|ct| is_xml_media_type(&ct.to_ascii_lowercase()))
+        })
+        .or_else(|| consumes.first())
+        .map_or_else(
+            || "application/json".to_owned(),
+            |ct| ct.to_ascii_lowercase(),
+        );
+
+    let schema = body_param.get("schema");
+    if is_xml_media_type(&preferred_media) {
+        let xml = synthesize_xml_from_schema(root, schema, external_ref_count);
+        let custom_ct = (preferred_media != "application/xml").then_some(preferred_media);
+        return (RequestBody::Xml(xml), custom_ct);
+    }
+    if preferred_media.starts_with("text/") {
+        let text = schema
+            .and_then(|s| {
+                synthesize_schema_value(root, s, 0, &mut Vec::new(), true, external_ref_count)
+            })
+            .and_then(|val| value_as_param_string(&val))
+            .unwrap_or_default();
+        let custom_ct = (preferred_media != "text/plain").then_some(preferred_media);
+        return (RequestBody::Text(text), custom_ct);
+    }
+
+    let value = body_param
+        .get("x-examples")
+        .and_then(Value::as_object)
+        .and_then(|examples| examples.values().next().cloned())
+        .or_else(|| {
+            schema.and_then(|s| {
+                synthesize_schema_value(root, s, 0, &mut Vec::new(), true, external_ref_count)
+            })
+        })
+        .unwrap_or_else(|| json!({}));
+    let formatted = serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".to_owned());
+    let custom_ct = (preferred_media != "application/json").then_some(preferred_media);
+    (RequestBody::Json(formatted), custom_ct)
+}
+
+fn build_swagger2_form_body(
+    root: &Value,
+    form_params: &[&Map<String, Value>],
+    consumes: &[String],
+    external_ref_count: &mut usize,
+) -> (RequestBody, Option<String>) {
     let has_file = form_params
         .iter()
         .any(|param| param.get("type").and_then(Value::as_str) == Some("file"));
@@ -1304,14 +1452,13 @@ fn build_swagger2_body(
         || consumes
             .iter()
             .any(|ct| ct.eq_ignore_ascii_case("multipart/form-data"));
-
     let any_required = form_params
         .iter()
         .any(|param| param.get("required").and_then(Value::as_bool) == Some(true));
 
     if prefers_multipart {
         let fields = form_params
-            .into_iter()
+            .iter()
             .filter_map(|param| {
                 let name = param.get("name")?.as_str()?.to_owned();
                 let required = param
@@ -1337,7 +1484,7 @@ fn build_swagger2_body(
         (RequestBody::Multipart(fields), None)
     } else {
         let fields = form_params
-            .into_iter()
+            .iter()
             .filter_map(|param| {
                 let name = param.get("name")?.as_str()?.to_owned();
                 let required = param
@@ -1622,23 +1769,23 @@ fn render_json_value_as_xml(tag: &str, value: &Value, depth: usize, output: &mut
     let indent = "  ".repeat(depth);
     match value {
         Value::Object(map) if !map.is_empty() => {
-            output.push_str(&format!("{indent}<{safe_tag}>\n"));
+            let _ = writeln!(output, "{indent}<{safe_tag}>");
             for (child_key, child_val) in map {
                 render_json_value_as_xml(child_key, child_val, depth + 1, output);
                 output.push('\n');
             }
-            output.push_str(&format!("{indent}</{safe_tag}>"));
+            let _ = write!(output, "{indent}</{safe_tag}>");
         }
         Value::Array(items) if !items.is_empty() => {
-            output.push_str(&format!("{indent}<{safe_tag}>\n"));
+            let _ = writeln!(output, "{indent}<{safe_tag}>");
             for item in items {
                 render_json_value_as_xml("item", item, depth + 1, output);
                 output.push('\n');
             }
-            output.push_str(&format!("{indent}</{safe_tag}>"));
+            let _ = write!(output, "{indent}</{safe_tag}>");
         }
         Value::Null => {
-            output.push_str(&format!("{indent}<{safe_tag}/>"));
+            let _ = write!(output, "{indent}<{safe_tag}/>");
         }
         scalar => {
             let text = value_as_param_string(scalar).unwrap_or_default();
@@ -1646,7 +1793,7 @@ fn render_json_value_as_xml(tag: &str, value: &Value, depth: usize, output: &mut
                 .replace('&', "&amp;")
                 .replace('<', "&lt;")
                 .replace('>', "&gt;");
-            output.push_str(&format!("{indent}<{safe_tag}>{escaped}</{safe_tag}>"));
+            let _ = write!(output, "{indent}<{safe_tag}>{escaped}</{safe_tag}>");
         }
     }
 }
@@ -1800,25 +1947,15 @@ fn collect_object_schema_properties_inner(
     }
 }
 
-fn synthesize_schema_value(
-    root: &Value,
-    schema: &Value,
-    depth: usize,
-    visited: &mut Vec<String>,
-    for_request_body: bool,
-    external_ref_count: &mut usize,
-) -> Option<Value> {
-    if depth >= SPEC_SCHEMA_MAX_DEPTH {
-        return None;
-    }
-    let obj = schema.as_object()?;
-
+fn extract_schema_literal_sample(obj: &Map<String, Value>) -> Option<Value> {
     // OpenAPI 3.1 allows sibling example/default/const alongside `$ref`.
     if let Some(example) = obj.get("example") {
         return Some(example.clone());
     }
-    if let Some(examples) = obj.get("examples").and_then(Value::as_array)
-        && let Some(first) = examples.first()
+    if let Some(first) = obj
+        .get("examples")
+        .and_then(Value::as_array)
+        .and_then(|examples| examples.first())
     {
         return Some(first.clone());
     }
@@ -1828,34 +1965,20 @@ fn synthesize_schema_value(
     if let Some(const_val) = obj.get("const") {
         return Some(const_val.clone());
     }
-    if let Some(enum_values) = obj.get("enum").and_then(Value::as_array)
-        && let Some(first) = enum_values.first()
-    {
-        return Some(first.clone());
-    }
+    obj.get("enum")
+        .and_then(Value::as_array)
+        .and_then(|values| values.first())
+        .cloned()
+}
 
-    if let Some(ref_str) = obj.get("$ref").and_then(Value::as_str) {
-        if !ref_str.starts_with('#') {
-            *external_ref_count += 1;
-            return None;
-        }
-        if visited.iter().any(|seen| seen == ref_str) {
-            return None;
-        }
-        let target = resolve_local_ref(root, ref_str)?;
-        visited.push(ref_str.to_owned());
-        let resolved = synthesize_schema_value(
-            root,
-            target,
-            depth + 1,
-            visited,
-            for_request_body,
-            external_ref_count,
-        );
-        visited.pop();
-        return resolved;
-    }
-
+fn synthesize_composite_schema(
+    root: &Value,
+    obj: &Map<String, Value>,
+    depth: usize,
+    visited: &mut Vec<String>,
+    for_request_body: bool,
+    external_ref_count: &mut usize,
+) -> Option<Value> {
     if let Some(all_of) = obj.get("allOf").and_then(Value::as_array) {
         let mut merged = Map::new();
         let mut fallback: Option<Value> = None;
@@ -1906,6 +2029,79 @@ fn synthesize_schema_value(
         }
     }
 
+    None
+}
+
+fn synthesize_schema_value(
+    root: &Value,
+    schema: &Value,
+    depth: usize,
+    visited: &mut Vec<String>,
+    for_request_body: bool,
+    external_ref_count: &mut usize,
+) -> Option<Value> {
+    if depth >= SPEC_SCHEMA_MAX_DEPTH {
+        return None;
+    }
+    let obj = schema.as_object()?;
+
+    if let Some(literal) = extract_schema_literal_sample(obj) {
+        return Some(literal);
+    }
+
+    if let Some(ref_str) = obj.get("$ref").and_then(Value::as_str) {
+        if !ref_str.starts_with('#') {
+            *external_ref_count += 1;
+            return None;
+        }
+        if visited.iter().any(|seen| seen == ref_str) {
+            return None;
+        }
+        let target = resolve_local_ref(root, ref_str)?;
+        visited.push(ref_str.to_owned());
+        let resolved = synthesize_schema_value(
+            root,
+            target,
+            depth + 1,
+            visited,
+            for_request_body,
+            external_ref_count,
+        );
+        visited.pop();
+        return resolved;
+    }
+
+    if let Some(composite) = synthesize_composite_schema(
+        root,
+        obj,
+        depth,
+        visited,
+        for_request_body,
+        external_ref_count,
+    ) {
+        return Some(composite);
+    }
+
+    synthesize_typed_schema(
+        root,
+        schema,
+        obj,
+        depth,
+        visited,
+        for_request_body,
+        external_ref_count,
+    )
+}
+
+fn synthesize_typed_schema(
+    root: &Value,
+    schema: &Value,
+    obj: &Map<String, Value>,
+    depth: usize,
+    visited: &mut Vec<String>,
+    for_request_body: bool,
+    external_ref_count: &mut usize,
+) -> Option<Value> {
     let primary_type = schema_primary_type(schema).or_else(|| {
         if obj.contains_key("properties") || obj.contains_key("additionalProperties") {
             Some("object")
@@ -1973,9 +2169,9 @@ fn synthesize_schema_value(
                 Some("date-time") => "2026-01-01T00:00:00Z",
                 Some("date") => "2026-01-01",
                 Some("time") => "00:00:00Z",
-                Some("email") | Some("idn-email") => "user@example.com",
+                Some("email" | "idn-email") => "user@example.com",
                 Some("uuid") => "00000000-0000-0000-0000-000000000000",
-                Some("uri") | Some("url") | Some("iri") => "https://example.com",
+                Some("uri" | "url" | "iri") => "https://example.com",
                 Some("hostname") => "example.com",
                 Some("ipv4") => "127.0.0.1",
                 Some("ipv6") => "::1",
@@ -2043,14 +2239,11 @@ fn parse_url_for_export(raw_url: &str) -> ParsedExportUrl {
         && parsed.host().is_some()
     {
         let origin = url_origin(&parsed);
-        let query_pairs = parsed
-            .query()
-            .map(|query| {
-                url::form_urlencoded::parse(query.as_bytes())
-                    .map(|(k, v)| (k.into_owned(), v.into_owned()))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let query_pairs = parsed.query().map_or_else(Vec::new, |query| {
+            url::form_urlencoded::parse(query.as_bytes())
+                .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                .collect()
+        });
         let path = extract_raw_http_path(trimmed).unwrap_or_else(|| parsed.path().to_owned());
         return ParsedExportUrl {
             origin,
@@ -2065,13 +2258,11 @@ fn parse_url_for_export(raw_url: &str) -> ParsedExportUrl {
         Some((p, q)) => (p, Some(q)),
         None => (without_fragment, None),
     };
-    let query_pairs = raw_query
-        .map(|query| {
-            url::form_urlencoded::parse(query.as_bytes())
-                .map(|(k, v)| (k.into_owned(), v.into_owned()))
-                .collect()
-        })
-        .unwrap_or_default();
+    let query_pairs = raw_query.map_or_else(Vec::new, |query| {
+        url::form_urlencoded::parse(query.as_bytes())
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect()
+    });
 
     ParsedExportUrl {
         origin: None,
@@ -2123,6 +2314,39 @@ fn extract_path_template_params(path: &str) -> Vec<String> {
         }
     }
     names
+}
+
+fn build_export_parameter(
+    name: String,
+    location: &str,
+    required: bool,
+    values: Vec<String>,
+) -> Value {
+    let mut param = Map::new();
+    param.insert("name".to_owned(), Value::String(name));
+    param.insert("in".to_owned(), Value::String(location.to_owned()));
+    if required {
+        param.insert("required".to_owned(), Value::Bool(true));
+    }
+    if values.len() == 1 {
+        param.insert("schema".to_owned(), json!({ "type": "string" }));
+        if !values[0].is_empty() {
+            param.insert("example".to_owned(), Value::String(values[0].clone()));
+        }
+    } else {
+        param.insert(
+            "schema".to_owned(),
+            json!({
+                "type": "array",
+                "items": { "type": "string" },
+            }),
+        );
+        param.insert(
+            "example".to_owned(),
+            Value::Array(values.into_iter().map(Value::String).collect()),
+        );
+    }
+    Value::Object(param)
 }
 
 fn build_export_parameters(
@@ -2177,31 +2401,7 @@ fn build_export_parameters(
         }
     }
     for (name, required, values) in query_entries {
-        let mut param = Map::new();
-        param.insert("name".to_owned(), Value::String(name));
-        param.insert("in".to_owned(), Value::String("query".to_owned()));
-        if required {
-            param.insert("required".to_owned(), Value::Bool(true));
-        }
-        if values.len() == 1 {
-            param.insert("schema".to_owned(), json!({ "type": "string" }));
-            if !values[0].is_empty() {
-                param.insert("example".to_owned(), Value::String(values[0].clone()));
-            }
-        } else {
-            param.insert(
-                "schema".to_owned(),
-                json!({
-                    "type": "array",
-                    "items": { "type": "string" },
-                }),
-            );
-            param.insert(
-                "example".to_owned(),
-                Value::Array(values.into_iter().map(Value::String).collect()),
-            );
-        }
-        parameters.push(Value::Object(param));
+        parameters.push(build_export_parameter(name, "query", required, values));
     }
 
     // 3. Header parameters (preserve enabled -> required, deduplicate case-insensitively).
@@ -2228,31 +2428,7 @@ fn build_export_parameters(
         }
     }
     for (name, required, values) in header_entries {
-        let mut param = Map::new();
-        param.insert("name".to_owned(), Value::String(name));
-        param.insert("in".to_owned(), Value::String("header".to_owned()));
-        if required {
-            param.insert("required".to_owned(), Value::Bool(true));
-        }
-        if values.len() == 1 {
-            param.insert("schema".to_owned(), json!({ "type": "string" }));
-            if !values[0].is_empty() {
-                param.insert("example".to_owned(), Value::String(values[0].clone()));
-            }
-        } else {
-            param.insert(
-                "schema".to_owned(),
-                json!({
-                    "type": "array",
-                    "items": { "type": "string" },
-                }),
-            );
-            param.insert(
-                "example".to_owned(),
-                Value::Array(values.into_iter().map(Value::String).collect()),
-            );
-        }
-        parameters.push(Value::Object(param));
+        parameters.push(build_export_parameter(name, "header", required, values));
     }
 
     parameters
@@ -2317,91 +2493,98 @@ fn build_export_request_body(
                 },
             }))
         }
-        RequestBody::FormUrlEncoded(fields) => {
-            let mut properties = Map::new();
-            let mut required: Vec<Value> = Vec::new();
-            for field in fields {
-                if field.name.is_empty() {
-                    continue;
+        RequestBody::FormUrlEncoded(fields) => Some(json!({
+            "required": true,
+            "content": {
+                "application/x-www-form-urlencoded": {
+                    "schema": build_export_form_schema(fields),
                 }
-                if !properties.contains_key(&field.name) {
-                    let mut prop = Map::new();
-                    prop.insert("type".to_owned(), Value::String("string".to_owned()));
-                    if !field.value.is_empty() {
-                        prop.insert("example".to_owned(), Value::String(field.value.clone()));
-                    }
-                    properties.insert(field.name.clone(), Value::Object(prop));
+            },
+        })),
+        RequestBody::Multipart(fields) => Some(json!({
+            "required": true,
+            "content": {
+                "multipart/form-data": {
+                    "schema": build_export_multipart_schema(fields, version),
                 }
-                if field.enabled && !required.iter().any(|r| r.as_str() == Some(&field.name)) {
-                    required.push(Value::String(field.name.clone()));
-                }
-            }
-            let mut schema = Map::new();
-            schema.insert("type".to_owned(), Value::String("object".to_owned()));
-            schema.insert("properties".to_owned(), Value::Object(properties));
-            if !required.is_empty() {
-                schema.insert("required".to_owned(), Value::Array(required));
-            }
-            Some(json!({
-                "required": true,
-                "content": {
-                    "application/x-www-form-urlencoded": {
-                        "schema": Value::Object(schema),
-                    }
-                },
-            }))
+            },
+        })),
+    }
+}
+
+fn build_export_form_schema(fields: &[KeyValue]) -> Value {
+    let mut properties = Map::new();
+    let mut required: Vec<Value> = Vec::new();
+    for field in fields {
+        if field.name.is_empty() {
+            continue;
         }
-        RequestBody::Multipart(fields) => {
-            let mut properties = Map::new();
-            let mut required: Vec<Value> = Vec::new();
-            for field in fields {
-                if field.name.is_empty() {
-                    continue;
-                }
-                if !properties.contains_key(&field.name) {
-                    let prop = match &field.value {
-                        MultipartValue::Text(value) => {
-                            let mut map = Map::new();
-                            map.insert("type".to_owned(), Value::String("string".to_owned()));
-                            if !value.is_empty() {
-                                map.insert("example".to_owned(), Value::String(value.clone()));
-                            }
-                            Value::Object(map)
-                        }
-                        // Never leak local filesystem paths into exported OpenAPI schemas.
-                        MultipartValue::File(_) => match version {
-                            OpenApiExportVersion::V30 => json!({
-                                "type": "string",
-                                "format": "binary",
-                            }),
-                            OpenApiExportVersion::V31 => json!({
-                                "type": "string",
-                                "contentMediaType": "application/octet-stream",
-                            }),
-                        },
-                    };
-                    properties.insert(field.name.clone(), prop);
-                }
-                if field.enabled && !required.iter().any(|r| r.as_str() == Some(&field.name)) {
-                    required.push(Value::String(field.name.clone()));
-                }
+        if !properties.contains_key(&field.name) {
+            let mut prop = Map::new();
+            prop.insert("type".to_owned(), Value::String("string".to_owned()));
+            if !field.value.is_empty() {
+                prop.insert("example".to_owned(), Value::String(field.value.clone()));
             }
-            let mut schema = Map::new();
-            schema.insert("type".to_owned(), Value::String("object".to_owned()));
-            schema.insert("properties".to_owned(), Value::Object(properties));
-            if !required.is_empty() {
-                schema.insert("required".to_owned(), Value::Array(required));
-            }
-            Some(json!({
-                "required": true,
-                "content": {
-                    "multipart/form-data": {
-                        "schema": Value::Object(schema),
-                    }
-                },
-            }))
+            properties.insert(field.name.clone(), Value::Object(prop));
+        }
+        if field.enabled && !required.iter().any(|r| r.as_str() == Some(&field.name)) {
+            required.push(Value::String(field.name.clone()));
         }
     }
+    let mut schema = Map::new();
+    schema.insert("type".to_owned(), Value::String("object".to_owned()));
+    schema.insert("properties".to_owned(), Value::Object(properties));
+    if !required.is_empty() {
+        schema.insert("required".to_owned(), Value::Array(required));
+    }
+    Value::Object(schema)
+}
+
+fn build_export_multipart_schema(
+    fields: &[MultipartField],
+    version: OpenApiExportVersion,
+) -> Value {
+    let mut properties = Map::new();
+    let mut required: Vec<Value> = Vec::new();
+    for field in fields {
+        if field.name.is_empty() {
+            continue;
+        }
+        if !properties.contains_key(&field.name) {
+            let prop = match &field.value {
+                MultipartValue::Text(value) => {
+                    let mut map = Map::new();
+                    map.insert("type".to_owned(), Value::String("string".to_owned()));
+                    if !value.is_empty() {
+                        map.insert("example".to_owned(), Value::String(value.clone()));
+                    }
+                    Value::Object(map)
+                }
+                // Never leak local filesystem paths into exported OpenAPI schemas.
+                MultipartValue::File(_) => match version {
+                    OpenApiExportVersion::V30 => json!({
+                        "type": "string",
+                        "format": "binary",
+                    }),
+                    OpenApiExportVersion::V31 => json!({
+                        "type": "string",
+                        "contentMediaType": "application/octet-stream",
+                    }),
+                },
+            };
+            properties.insert(field.name.clone(), prop);
+        }
+        if field.enabled && !required.iter().any(|r| r.as_str() == Some(&field.name)) {
+            required.push(Value::String(field.name.clone()));
+        }
+    }
+    let mut schema = Map::new();
+    schema.insert("type".to_owned(), Value::String("object".to_owned()));
+    schema.insert("properties".to_owned(), Value::Object(properties));
+    if !required.is_empty() {
+        schema.insert("required".to_owned(), Value::Array(required));
+    }
+    Value::Object(schema)
 }
 
 fn infer_json_schema(value: &Value, version: OpenApiExportVersion) -> Value {
@@ -2422,8 +2605,7 @@ fn infer_json_schema(value: &Value, version: OpenApiExportVersion) -> Value {
         Value::Array(items) => {
             let item_schema = items
                 .first()
-                .map(|first| infer_json_schema(first, version))
-                .unwrap_or_else(|| json!({}));
+                .map_or_else(|| json!({}), |first| infer_json_schema(first, version));
             json!({
                 "type": "array",
                 "items": item_schema,
@@ -2448,9 +2630,8 @@ mod tests {
 
     use super::*;
 
-    #[test]
-    fn imports_swagger_20_with_refs_params_auth_and_bodies() {
-        let doc = json!({
+    fn swagger_20_petstore_fixture() -> Value {
+        json!({
             "swagger": "2.0",
             "info": { "title": "Legacy Petstore", "version": "1.0" },
             "host": "pets.example.com",
@@ -2513,7 +2694,12 @@ mod tests {
                     }
                 }
             }
-        });
+        })
+    }
+
+    #[test]
+    fn imports_swagger_20_with_refs_params_auth_and_bodies() {
+        let doc = swagger_20_petstore_fixture();
 
         let inspection = inspect_document(&doc, None).unwrap();
         assert_eq!(inspection.version, OpenApiVersion::Swagger20);
@@ -2623,12 +2809,10 @@ mod tests {
         );
     }
 
-    #[test]
-    fn export_and_reimport_round_trips_distinct_operations_and_warns_on_duplicates() {
-        let collection = CollectionSummary::new("Orders API");
-        let requests = vec![
+    fn sample_orders_requests(collection_id: uuid::Uuid) -> Vec<CollectionRequest> {
+        vec![
             CollectionRequest::new(
-                collection.id,
+                collection_id,
                 "Get Order",
                 0,
                 Arc::new(Request {
@@ -2651,7 +2835,7 @@ mod tests {
                 }),
             ),
             CollectionRequest::new(
-                collection.id,
+                collection_id,
                 "Duplicate Get Order",
                 1,
                 Arc::new(Request {
@@ -2663,7 +2847,7 @@ mod tests {
                 }),
             ),
             CollectionRequest::new(
-                collection.id,
+                collection_id,
                 "Upload Receipt",
                 2,
                 Arc::new(Request {
@@ -2677,7 +2861,13 @@ mod tests {
                     ]),
                 }),
             ),
-        ];
+        ]
+    }
+
+    #[test]
+    fn export_and_reimport_round_trips_distinct_operations_and_warns_on_duplicates() {
+        let collection = CollectionSummary::new("Orders API");
+        let requests = sample_orders_requests(collection.id);
 
         let exported = export_document(&collection, &requests, OpenApiExportVersion::V31);
         assert_eq!(exported.warnings.len(), 1);

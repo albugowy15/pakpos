@@ -18,13 +18,13 @@ use gpui_kit::{
     WindowBounds, WindowOptions,
     component::{
         WindowExt as _,
-        input::{FoldRange, Position, Redo, RopeExt as _, Search, Undo},
+        input::{EditorState, FoldRange, Position, Redo, RopeExt as _, Search, Undo},
     },
     px, size,
     test::{TestAppContextExt as _, TestWindowExt as _},
 };
 use pakpos::{
-    collections::{CollectionRequest, CollectionSummary},
+    collections::{CollectionRequest, CollectionSummary, RequestSummary},
     interchange::{ExportFormat, TextEncoding, suggested_export_filename},
     models::{BodyMode, KeyValue, Method, MultipartField, Request, RequestBody},
     storage::CollectionStore,
@@ -33,8 +33,12 @@ use uuid::Uuid;
 
 use super::{
     FocusCollections, FoldAll, FoldSection, NewCollection, NewRequest, UnfoldAll, UnfoldSection,
-    WorkspaceView, import_dialog::ImportSourceTab, matches_request_search, register_keybindings,
-    request_pane::RequestPaneEvent, response_language_for_content_type, response_mime_type,
+    WorkspaceView,
+    import_dialog::ImportSourceTab,
+    matches_request_search, register_keybindings,
+    request_pane::{RequestPaneEvent, RequestPaneView},
+    response_language_for_content_type, response_mime_type,
+    response_pane::ResponsePaneView,
 };
 use crate::store::{
     ExportCollectionRequest, ImportCollectionRequest, PendingTransition, StoreTarget,
@@ -232,6 +236,10 @@ fn body_mode_round_trips_every_request_body_variant() {
     );
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end GPUI UI scenario test keeping multi-step assertions inline for readability"
+)]
 #[gpui_kit::test]
 async fn workspace_creates_renames_duplicates_and_persists_requests(cx: &mut TestAppContext) {
     let (_dir, db_path, window, workspace) = open_test_workspace(cx);
@@ -246,7 +254,7 @@ async fn workspace_creates_renames_duplicates_and_persists_requests(cx: &mut Tes
     // Create a new collection and verify it becomes active.
     cx.update(|cx| {
         store.update(cx, |store, cx| {
-            store.create_collection("Team API".to_owned(), cx);
+            store.create_collection("Team API", cx);
         });
     });
     cx.wait_for(window, Duration::from_secs(5), {
@@ -299,7 +307,7 @@ async fn workspace_creates_renames_duplicates_and_persists_requests(cx: &mut Tes
         let collected = request_pane.read(cx).collect_request(cx);
         store.update(cx, |store, cx| store.capture_and_autosave(collected, cx));
         store.update(cx, |store, cx| {
-            store.rename_request(first_id, "Create User".to_owned(), cx);
+            store.rename_request(first_id, "Create User", cx);
         });
     })
     .expect("update window");
@@ -368,7 +376,7 @@ async fn workspace_creates_renames_duplicates_and_persists_requests(cx: &mut Tes
 }
 
 #[gpui_kit::test]
-async fn request_pane_round_trips_all_request_fields_and_body_modes(cx: &mut TestAppContext) {
+fn request_pane_round_trips_all_request_fields_and_body_modes(cx: &mut TestAppContext) {
     let (_dir, _db_path, window, workspace) = open_test_workspace(cx);
     let request_pane = workspace.read_with(cx, |view, _| view.request_pane().clone());
 
@@ -460,7 +468,7 @@ async fn request_pane_round_trips_all_request_fields_and_body_modes(cx: &mut Tes
 }
 
 #[gpui_kit::test]
-async fn format_active_body_supports_json_xml_text_single_undo_and_preserves_invalid_json(
+fn format_active_body_supports_json_xml_text_single_undo_and_preserves_invalid_json(
     cx: &mut TestAppContext,
 ) {
     let (_dir, _db_path, window, workspace) = open_test_workspace(cx);
@@ -729,8 +737,8 @@ async fn workspace_curl_import_export_and_rejection_preserves_state(cx: &mut Tes
 
     // Export as cURL emits CopyToClipboard with resolved query parameters.
     cx.update(|cx| {
-        store.update(cx, |store, cx| {
-            store.export_current_as_curl(imported.clone(), cx);
+        store.update(cx, |_, cx| {
+            WorkspaceStore::export_current_as_curl(&imported, cx);
         });
     });
     assert!(
@@ -743,10 +751,7 @@ async fn workspace_curl_import_export_and_rejection_preserves_state(cx: &mut Tes
 
     // Malformed cURL leaves active request unchanged and emits error toast.
     let before_count = store.read_with(cx, |store, _| {
-        store
-            .session()
-            .map(|s| s.request_items().count())
-            .unwrap_or(0)
+        store.session().map_or(0, |s| s.request_items().count())
     });
     cx.update(|cx| {
         store.update(cx, |store, cx| {
@@ -754,10 +759,7 @@ async fn workspace_curl_import_export_and_rejection_preserves_state(cx: &mut Tes
         });
     });
     let after_count = store.read_with(cx, |store, _| {
-        store
-            .session()
-            .map(|s| s.request_items().count())
-            .unwrap_or(0)
+        store.session().map_or(0, |s| s.request_items().count())
     });
     assert_eq!(before_count, after_count);
     assert!(
@@ -766,8 +768,12 @@ async fn workspace_curl_import_export_and_rejection_preserves_state(cx: &mut Tes
     );
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end GPUI UI scenario test keeping multi-step assertions inline for readability"
+)]
 #[gpui_kit::test]
-async fn request_editors_support_folding_across_json_xml_text_and_preserve_source(
+fn request_editors_support_folding_across_json_xml_text_and_preserve_source(
     cx: &mut TestAppContext,
 ) {
     let (_dir, _db_path, window, workspace) = open_test_workspace(cx);
@@ -838,7 +844,10 @@ async fn request_editors_support_folding_across_json_xml_text_and_preserve_sourc
 
         focus_handle.dispatch_action(&UnfoldAll, window, cx);
         window.render_frame(cx);
-        assert!(editor.read(cx).display_map().folded_ranges().is_empty());
+        assert_eq!(
+            editor.read(cx).display_map().folded_ranges(),
+            &[] as &[FoldRange]
+        );
     })
     .expect("exercise json folding");
 
@@ -858,7 +867,7 @@ async fn request_editors_support_folding_across_json_xml_text_and_preserve_sourc
 
     cx.update_window(window, |_, window, cx| {
         let editor = request_pane.read(cx).body_editor().clone();
-        assert!(editor.read(cx).fold_candidates().is_empty());
+        assert_eq!(editor.read(cx).fold_candidates(), &[] as &[FoldRange]);
         request_pane.update(cx, |pane, cx| pane.format_active_body(window, cx));
         window.render_frame(cx);
     })
@@ -952,6 +961,10 @@ async fn request_editors_support_folding_across_json_xml_text_and_preserve_sourc
     .expect("verify plain-text folding after edit");
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end GPUI UI scenario test keeping multi-step assertions inline for readability"
+)]
 #[gpui_kit::test]
 async fn response_viewer_supports_folding_and_ctrl_f_search_with_auto_unfold_and_reset(
     cx: &mut TestAppContext,
@@ -1099,7 +1112,7 @@ async fn response_viewer_supports_folding_and_ctrl_f_search_with_auto_unfold_and
         assert_eq!(body_editor.read(cx).search_session().matcher.label(), "1/2");
 
         // Find is disabled on the Headers tab (body tab only).
-        body_editor.update(cx, |editor, cx| editor.close_search(cx));
+        body_editor.update(cx, EditorState::close_search);
         response_pane.update(cx, |pane, cx| {
             pane.show_headers_tab(cx);
             pane.open_active_search(cx);
@@ -1143,6 +1156,10 @@ async fn response_viewer_supports_folding_and_ctrl_f_search_with_auto_unfold_and
     .expect("verify search closes on response reset");
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end GPUI UI scenario test keeping multi-step assertions inline for readability"
+)]
 #[gpui_kit::test]
 async fn dialogs_and_workspace_shortcuts_create_collection_rename_and_confirm_delete(
     cx: &mut TestAppContext,
@@ -1299,13 +1316,16 @@ async fn dialogs_and_workspace_shortcuts_create_collection_rename_and_confirm_de
         .into_iter()
         .find(|c| c.name == "Work API")
         .expect("Work API persisted");
-    assert!(
-        disk.list_requests(work_api.id)
-            .expect("list requests")
-            .is_empty()
+    assert_eq!(
+        disk.list_requests(work_api.id).expect("list requests"),
+        Vec::<RequestSummary>::new()
     );
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end GPUI UI scenario test keeping multi-step assertions inline for readability"
+)]
 #[gpui_kit::test]
 async fn sidebar_search_filters_on_enter_and_blur_and_resets_on_collection_switch(
     cx: &mut TestAppContext,
@@ -1461,6 +1481,10 @@ async fn sidebar_search_filters_on_enter_and_blur_and_resets_on_collection_switc
     .expect("verify search cleared after collection switch");
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end GPUI UI scenario test keeping multi-step assertions inline for readability"
+)]
 #[gpui_kit::test]
 async fn workspace_cancels_in_flight_request_and_isolates_late_responses_across_request_switch(
     cx: &mut TestAppContext,
@@ -1551,7 +1575,7 @@ async fn workspace_cancels_in_flight_request_and_isolates_late_responses_across_
 
     // Part B: Switching requests while in flight isolates late response, and
     // switching back restores the persisted response from SQLite.
-    let req_a_id = store
+    let first_request_id = store
         .read_with(cx, |store, _| store.active_request_id())
         .expect("first request active");
 
@@ -1562,17 +1586,21 @@ async fn workspace_cancels_in_flight_request_and_isolates_late_responses_across_
         let store = store.clone();
         move |_, cx| {
             let s = store.read(cx);
-            !s.is_collection_busy() && !s.is_dirty() && s.active_request_id() != Some(req_a_id)
+            !s.is_collection_busy()
+                && !s.is_dirty()
+                && s.active_request_id() != Some(first_request_id)
         }
     })
     .await;
-    let req_b_id = store
+    let second_request_id = store
         .read_with(cx, |store, _| store.active_request_id())
         .expect("second request active");
 
-    // Select req_a again so we send on req_a.
+    // Select first request again so we send on it.
     cx.update(|cx| {
-        store.update(cx, |store, cx| store.select_request(req_a_id, None, cx));
+        store.update(cx, |store, cx| {
+            store.select_request(first_request_id, None, cx);
+        });
     });
     cx.wait_for(window, Duration::from_secs(5), {
         let store = store.clone();
@@ -1619,20 +1647,22 @@ async fn workspace_cancels_in_flight_request_and_isolates_late_responses_across_
         .recv_timeout(Duration::from_secs(5))
         .expect("late server accepted");
 
-    // Switch to req_b BEFORE req_a's server responds.
+    // Switch to second request BEFORE first request's server responds.
     cx.update(|cx| {
-        store.update(cx, |store, cx| store.select_request(req_b_id, None, cx));
+        store.update(cx, |store, cx| {
+            store.select_request(second_request_id, None, cx);
+        });
     });
     cx.wait_for(window, Duration::from_secs(5), {
         let store = store.clone();
         move |_, cx| {
             let s = store.read(cx);
-            !s.is_collection_busy() && s.active_request_id() == Some(req_b_id)
+            !s.is_collection_busy() && s.active_request_id() == Some(second_request_id)
         }
     })
     .await;
 
-    // Release req_a's response and wait for completion.
+    // Release first request's response and wait for completion.
     late_release_tx.send(()).expect("release server");
     wait_for_real(cx, window, Duration::from_secs(5), {
         let store = store.clone();
@@ -1640,25 +1670,27 @@ async fn workspace_cancels_in_flight_request_and_isolates_late_responses_across_
     });
     late_server.join().expect("late server joined");
 
-    // req_b must NOT display req_a's response.
+    // second request must NOT display first request's response.
     cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
         assert!(store.read(cx).active_response().is_none());
         assert!(response_pane.read(cx).metadata().is_none());
-        assert!(response_pane.read(cx).body_text(cx).is_empty());
+        assert_eq!(response_pane.read(cx).body_text(cx), "");
     })
     .expect("verify req_b unaffected by late req_a response");
 
-    // Switching back to req_a loads its persisted response from SQLite.
+    // Switching back to first request loads its persisted response from SQLite.
     cx.update(|cx| {
-        store.update(cx, |store, cx| store.select_request(req_a_id, None, cx));
+        store.update(cx, |store, cx| {
+            store.select_request(first_request_id, None, cx);
+        });
     });
     cx.wait_for(window, Duration::from_secs(5), {
         let store = store.clone();
         move |_, cx| {
             let s = store.read(cx);
             !s.is_collection_busy()
-                && s.active_request_id() == Some(req_a_id)
+                && s.active_request_id() == Some(first_request_id)
                 && s.active_response().is_some()
         }
     })
@@ -1673,6 +1705,10 @@ async fn workspace_cancels_in_flight_request_and_isolates_late_responses_across_
     .expect("verify req_a restored its persisted response");
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end GPUI UI scenario test keeping multi-step assertions inline for readability"
+)]
 #[gpui_kit::test]
 async fn workspace_flushes_dirty_edits_before_collection_switch_and_window_close(
     cx: &mut TestAppContext,
@@ -1833,6 +1869,10 @@ async fn workspace_flushes_dirty_edits_before_collection_switch_and_window_close
     assert_eq!(*saved_after_close.request, edited_before_close);
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end GPUI UI scenario test keeping multi-step assertions inline for readability"
+)]
 #[gpui_kit::test]
 async fn header_layout_toggle_collection_focus_and_html_xml_head_response_rendering(
     cx: &mut TestAppContext,
@@ -2021,7 +2061,7 @@ async fn header_layout_toggle_collection_focus_and_html_xml_head_response_render
                 .fold_candidates(),
             &[FoldRange::new(0, 4), FoldRange::new(1, 3)]
         );
-        response_pane.update(cx, |pane, cx| pane.show_headers_tab(cx));
+        response_pane.update(cx, ResponsePaneView::show_headers_tab);
         window.render_frame(cx);
         window.click("copy-response-button", cx);
         let clip = cx
@@ -2032,7 +2072,7 @@ async fn header_layout_toggle_collection_focus_and_html_xml_head_response_render
             clip.to_ascii_lowercase().contains("x-kind: xml"),
             "expected copied headers, got {clip:?}"
         );
-        response_pane.update(cx, |pane, cx| pane.show_response_tab(cx));
+        response_pane.update(cx, ResponsePaneView::show_response_tab);
     })
     .expect("verify XML folding and headers copy");
 
@@ -2090,13 +2130,30 @@ async fn header_layout_toggle_collection_focus_and_html_xml_head_response_render
 
     cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
-        assert!(response_pane.read(cx).body_text(cx).is_empty());
+        assert_eq!(response_pane.read(cx).body_text(cx), "");
         assert_eq!(window.find("find-response-button").disabled(), Some(true));
         assert_eq!(window.find("copy-response-button").disabled(), Some(true));
     })
     .expect("verify empty response pane disables find and copy");
 }
 
+async fn wait_idle(
+    cx: &mut TestAppContext,
+    window: AnyWindowHandle,
+    store: &Entity<WorkspaceStore>,
+) {
+    let store = store.clone();
+    cx.wait_for(window, Duration::from_secs(5), move |_, cx| {
+        let s = store.read(cx);
+        !s.is_collection_busy() && !s.is_dirty()
+    })
+    .await;
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end GPUI UI scenario test keeping multi-step assertions inline for readability"
+)]
 #[gpui_kit::test]
 async fn request_pane_interactive_rows_and_in_session_body_mode_preservation(
     cx: &mut TestAppContext,
@@ -2187,7 +2244,7 @@ async fn request_pane_interactive_rows_and_in_session_body_mode_preservation(
         let first_param_id = request_pane
             .read(cx)
             .first_param_row_id()
-            .expect("initial param row") as usize;
+            .expect("initial param row");
         let (param_name_input, param_value_input) = request_pane
             .read(cx)
             .first_param_inputs()
@@ -2227,13 +2284,13 @@ async fn request_pane_interactive_rows_and_in_session_body_mode_preservation(
 
     // 1b. Switch to Headers tab, add a header row via button click, toggle its checkbox, and remove it.
     cx.update_window(window, |_, window, cx| {
-        request_pane.update(cx, |pane, cx| pane.show_headers_tab(cx));
+        request_pane.update(cx, RequestPaneView::show_headers_tab);
         window.render_frame(cx);
         assert_eq!(request_pane.read(cx).collect_request(cx).headers.len(), 1);
         let first_id = request_pane
             .read(cx)
             .first_header_row_id()
-            .expect("initial header row") as usize;
+            .expect("initial header row");
         window.click("add-header", cx);
         window.render_frame(cx);
         assert_eq!(request_pane.read(cx).collect_request(cx).headers.len(), 2);
@@ -2258,19 +2315,6 @@ async fn request_pane_interactive_rows_and_in_session_body_mode_preservation(
 
     // 2. Switching body modes persists each mode in SQLite (no in-memory draft cache),
     // and Format button is disabled when empty and formats when populated.
-    async fn wait_idle(
-        cx: &mut TestAppContext,
-        window: AnyWindowHandle,
-        store: &Entity<WorkspaceStore>,
-    ) {
-        let store = store.clone();
-        cx.wait_for(window, Duration::from_secs(5), move |_, cx| {
-            let s = store.read(cx);
-            !s.is_collection_busy() && !s.is_dirty()
-        })
-        .await;
-    }
-
     cx.update_window(window, |_, window, cx| {
         request_pane.update(cx, |pane, cx| {
             pane.show_body_tab(cx);
@@ -2371,6 +2415,10 @@ async fn request_pane_interactive_rows_and_in_session_body_mode_preservation(
     );
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end GPUI UI scenario test keeping multi-step assertions inline for readability"
+)]
 #[gpui_kit::test]
 async fn workspace_imports_and_exports_postman_collections_through_store(cx: &mut TestAppContext) {
     let (dir, db_path, window, workspace) = open_test_workspace(cx);
@@ -2537,6 +2585,10 @@ async fn workspace_imports_and_exports_postman_collections_through_store(cx: &mu
     assert_eq!(disk.list_collections().expect("list collections").len(), 2);
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end GPUI UI scenario test keeping multi-step assertions inline for readability"
+)]
 #[gpui_kit::test]
 async fn workspace_reports_validation_errors_and_handles_lazy_sidebar_actions(
     cx: &mut TestAppContext,
@@ -2793,6 +2845,10 @@ async fn workspace_export_dialog_switches_formats_encodings_and_filename_preview
     .expect("verify export dialog interactions");
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end GPUI UI scenario test keeping multi-step assertions inline for readability"
+)]
 #[gpui_kit::test]
 async fn workspace_import_dialog_pastes_swagger_yaml_with_overrides_and_persists(
     cx: &mut TestAppContext,
@@ -2854,8 +2910,8 @@ paths:
 
     let dialog_view = cx
         .update_window(window, |_, window, cx| {
-            let view = workspace.update(cx, |ws, cx| {
-                ws.open_import_collection_dialog_for_test(window, cx)
+            let view = workspace.update(cx, |_, cx| {
+                WorkspaceView::open_import_collection_dialog_for_test(window, cx)
             });
             window.render_frame(cx);
             assert!(window.has_active_dialog(cx));
@@ -2948,6 +3004,10 @@ paths:
     assert_eq!(disk.list_collections().expect("list collections").len(), 2);
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end GPUI UI scenario test keeping multi-step assertions inline for readability"
+)]
 #[gpui_kit::test]
 async fn workspace_import_dialog_fetches_openapi_from_url_and_handles_invalid_input(
     cx: &mut TestAppContext,
@@ -2999,8 +3059,8 @@ async fn workspace_import_dialog_fetches_openapi_from_url_and_handles_invalid_in
 
     let dialog_view = cx
         .update_window(window, |_, window, cx| {
-            let view = workspace.update(cx, |ws, cx| {
-                ws.open_import_collection_dialog_for_test(window, cx)
+            let view = workspace.update(cx, |_, cx| {
+                WorkspaceView::open_import_collection_dialog_for_test(window, cx)
             });
             view.update(cx, |view, cx| {
                 view.select_tab(ImportSourceTab::Url, window, cx);
@@ -3062,8 +3122,8 @@ async fn workspace_import_dialog_fetches_openapi_from_url_and_handles_invalid_in
     // Verify invalid pasted content surfaces inline error and keeps Import disabled.
     let error_dialog = cx
         .update_window(window, |_, window, cx| {
-            let view = workspace.update(cx, |ws, cx| {
-                ws.open_import_collection_dialog_for_test(window, cx)
+            let view = workspace.update(cx, |_, cx| {
+                WorkspaceView::open_import_collection_dialog_for_test(window, cx)
             });
             view.update(cx, |view, cx| {
                 view.select_tab(ImportSourceTab::Paste, window, cx);
@@ -3102,6 +3162,10 @@ async fn workspace_import_dialog_fetches_openapi_from_url_and_handles_invalid_in
     assert_eq!(disk.list_collections().expect("list collections").len(), 2);
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end GPUI UI scenario test keeping multi-step assertions inline for readability"
+)]
 #[gpui_kit::test]
 async fn workspace_exports_and_reimports_openapi_yaml_and_json_with_private_permissions(
     cx: &mut TestAppContext,
@@ -3301,8 +3365,8 @@ async fn workspace_import_dialog_loads_local_openapi_file_with_multiple_servers(
 
     let dialog_view = cx
         .update_window(window, |_, window, cx| {
-            let view = workspace.update(cx, |ws, cx| {
-                ws.open_import_collection_dialog_for_test(window, cx)
+            let view = workspace.update(cx, |_, cx| {
+                WorkspaceView::open_import_collection_dialog_for_test(window, cx)
             });
             view.update(cx, |view, cx| view.load_file(spec_path.clone(), window, cx));
             view
@@ -3356,6 +3420,10 @@ async fn workspace_import_dialog_loads_local_openapi_file_with_multiple_servers(
     assert_eq!(disk.list_collections().expect("list collections").len(), 2);
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end GPUI UI scenario test keeping multi-step assertions inline for readability"
+)]
 #[gpui_kit::test]
 async fn params_tab_is_first_does_not_sync_url_validates_names_and_appends_on_send(
     cx: &mut TestAppContext,
@@ -3443,7 +3511,7 @@ async fn params_tab_is_first_does_not_sync_url_validates_names_and_appends_on_se
     };
     cx.update_window(window, |_, window, cx| {
         request_pane.update(cx, |pane, cx| {
-            pane.apply_request(&invalid_param_req, window, cx)
+            pane.apply_request(&invalid_param_req, window, cx);
         });
         let collected = request_pane.read(cx).collect_request(cx);
         store.update(cx, |store, cx| store.send_request(collected, cx));
@@ -3565,7 +3633,7 @@ async fn response_headers_tab_renders_collapsible_info_request_and_response_card
 
     // 1. Before any response, Headers tab renders empty state.
     cx.update_window(window, |_, window, cx| {
-        response_pane.update(cx, |pane, cx| pane.show_headers_tab(cx));
+        response_pane.update(cx, ResponsePaneView::show_headers_tab);
         window.render_frame(cx);
         assert!(window.try_find("response-headers-empty").is_some());
         assert!(window.try_find("response-info-section").is_none());
@@ -3626,12 +3694,12 @@ async fn response_headers_tab_renders_collapsible_info_request_and_response_card
         assert_eq!(info[2].1, addr.to_string());
         assert_eq!(info[3].1, "HTTP/1.1");
 
-        let req_headers = pane.request_header_rows();
-        assert!(req_headers.contains(&("user-agent", "pakpos")));
-        assert!(req_headers.contains(&("accept", "*/*")));
-        assert!(req_headers.contains(&("x-empty-value", "")));
+        let request_headers = pane.request_header_rows();
+        assert!(request_headers.contains(&("user-agent", "pakpos")));
+        assert!(request_headers.contains(&("accept", "*/*")));
+        assert!(request_headers.contains(&("x-empty-value", "")));
         assert_eq!(
-            req_headers
+            request_headers
                 .iter()
                 .filter(|(name, _)| *name == "x-tag")
                 .map(|(_, value)| *value)
@@ -3639,9 +3707,9 @@ async fn response_headers_tab_renders_collapsible_info_request_and_response_card
             vec!["first", "second"]
         );
 
-        let res_headers = pane.response_header_rows();
+        let response_headers = pane.response_header_rows();
         assert_eq!(
-            res_headers
+            response_headers
                 .iter()
                 .filter(|(name, _)| *name == "x-reply")
                 .map(|(_, value)| *value)
@@ -3839,7 +3907,7 @@ async fn response_headers_tab_hides_empty_info_card_for_legacy_saved_responses(
     .await;
 
     cx.update_window(window, |_, window, cx| {
-        response_pane.update(cx, |pane, cx| pane.show_headers_tab(cx));
+        response_pane.update(cx, ResponsePaneView::show_headers_tab);
         window.render_frame(cx);
         assert!(window.try_find("response-info-section").is_none());
         assert!(

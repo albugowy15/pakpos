@@ -8,6 +8,7 @@
 //! thread); SQLite connections are opened per task and never cross threads.
 
 use std::{
+    fmt::Write as _,
     fs::{self, OpenOptions},
     io::Write,
     os::unix::fs::OpenOptionsExt,
@@ -187,8 +188,7 @@ impl WorkspaceStore {
     pub fn active_collection_request_count(&self) -> usize {
         self.session
             .as_ref()
-            .map(|session| session.request_items().count())
-            .unwrap_or(0)
+            .map_or(0, |session| session.request_items().count())
     }
 
     pub fn active_request_id(&self) -> Option<Uuid> {
@@ -230,7 +230,7 @@ impl WorkspaceStore {
             .and_then(|session| session.request_name(request_id))
     }
 
-    fn emit_toast(&self, message: impl Into<SharedString>, is_error: bool, cx: &mut Context<Self>) {
+    fn emit_toast(message: impl Into<SharedString>, is_error: bool, cx: &mut Context<Self>) {
         cx.emit(WorkspaceEvent::Toast {
             message: message.into(),
             is_error,
@@ -301,7 +301,7 @@ impl WorkspaceStore {
                         }
                     }
                     Err(error) => {
-                        this.emit_toast(error, true, cx);
+                        Self::emit_toast(error, true, cx);
                         cx.notify();
                     }
                 }
@@ -351,7 +351,7 @@ impl WorkspaceStore {
             if is_close {
                 self.pending_transition = Some(transition);
             } else {
-                self.emit_toast(
+                Self::emit_toast(
                     "Please wait for the current collection operation.",
                     true,
                     cx,
@@ -456,7 +456,7 @@ impl WorkspaceStore {
                         this.pending_transition = None;
                         this.autosave_pending = false;
                         let message = format!("Could not autosave collection changes: {error}");
-                        this.emit_toast(message, true, cx);
+                        Self::emit_toast(message, true, cx);
                         cx.notify();
                     }
                 }
@@ -477,7 +477,7 @@ impl WorkspaceStore {
         }
     }
 
-    pub fn create_collection(&mut self, name: String, cx: &mut Context<Self>) {
+    pub fn create_collection(&mut self, name: &str, cx: &mut Context<Self>) {
         let trimmed = name.trim();
         if trimmed.is_empty() || self.collection_op.is_some() {
             return;
@@ -507,7 +507,7 @@ impl WorkspaceStore {
                     this.refresh_collections(cx);
                 }
                 Err(error) => {
-                    this.emit_toast(error, true, cx);
+                    Self::emit_toast(error, true, cx);
                     cx.notify();
                     this.drain_pending_collection_work(cx);
                 }
@@ -551,7 +551,7 @@ impl WorkspaceStore {
                     }
                 }
                 Err(error) => {
-                    this.emit_toast(error, true, cx);
+                    Self::emit_toast(error, true, cx);
                     cx.notify();
                     this.drain_pending_collection_work(cx);
                 }
@@ -640,7 +640,7 @@ impl WorkspaceStore {
                         cx.notify();
                     }
                     Err(error) => {
-                        this.emit_toast(error, true, cx);
+                        Self::emit_toast(error, true, cx);
                         cx.emit(WorkspaceEvent::RequestActivated(None));
                         cx.notify();
                     }
@@ -671,7 +671,7 @@ impl WorkspaceStore {
                             this.set_active_response(response.map(|resp| (request_id, resp)), cx);
                         }
                         Err(error) => {
-                            this.emit_toast(error, true, cx);
+                            Self::emit_toast(error, true, cx);
                             this.set_active_response(None, cx);
                         }
                     }
@@ -710,7 +710,7 @@ impl WorkspaceStore {
                         }
                     }
                     Err(error) => {
-                        this.emit_toast(error, true, cx);
+                        Self::emit_toast(error, true, cx);
                         let current = this.active_request_id().and_then(|id| {
                             this.session
                                 .as_ref()
@@ -747,7 +747,7 @@ impl WorkspaceStore {
             return;
         }
         if self.collection_op.is_some() {
-            self.emit_toast(
+            Self::emit_toast(
                 "Please wait for the current collection operation.",
                 true,
                 cx,
@@ -767,7 +767,7 @@ impl WorkspaceStore {
             move |this, result, cx| match result {
                 Ok(loaded) => on_ready(this, loaded.summary, loaded.request, cx),
                 Err(error) => {
-                    this.emit_toast(error, true, cx);
+                    Self::emit_toast(error, true, cx);
                     cx.notify();
                     this.drain_pending_collection_work(cx);
                 }
@@ -780,7 +780,7 @@ impl WorkspaceStore {
             self.capture_active(request, cx);
         }
         let Some(session) = self.session.as_mut() else {
-            self.emit_toast("Create or select a collection first.", true, cx);
+            Self::emit_toast("Create or select a collection first.", true, cx);
             return;
         };
         let request_id = session.add_request();
@@ -805,7 +805,7 @@ impl WorkspaceStore {
                 let Some(session) = this.session.as_mut() else {
                     return;
                 };
-                let request_id = session.duplicate_request(summary, request);
+                let request_id = session.duplicate_request(&summary, request);
                 let shared = session.shared_request(request_id);
                 this.set_active_response(None, cx);
                 cx.emit(WorkspaceEvent::RequestActivated(shared));
@@ -815,7 +815,7 @@ impl WorkspaceStore {
         );
     }
 
-    pub fn rename_request(&mut self, request_id: Uuid, name: String, cx: &mut Context<Self>) {
+    pub fn rename_request(&mut self, request_id: Uuid, name: &str, cx: &mut Context<Self>) {
         let trimmed = name.trim();
         if trimmed.is_empty() {
             return;
@@ -873,7 +873,7 @@ impl WorkspaceStore {
             return;
         }
         if self.collection_op.is_some() {
-            self.emit_toast(
+            Self::emit_toast(
                 "Please wait for the current collection operation.",
                 true,
                 cx,
@@ -882,7 +882,7 @@ impl WorkspaceStore {
         }
         let request_added = {
             let Some(session) = self.session.as_mut() else {
-                self.emit_toast("Create or select a request first.", true, cx);
+                Self::emit_toast("Create or select a request first.", true, cx);
                 return;
             };
             match session.active_request() {
@@ -895,7 +895,7 @@ impl WorkspaceStore {
                     true
                 }
                 None => {
-                    self.emit_toast("Create or select a request first.", true, cx);
+                    Self::emit_toast("Create or select a request first.", true, cx);
                     return;
                 }
             }
@@ -943,7 +943,7 @@ impl WorkspaceStore {
                 let _ = done_tx.send((result, response_storage_error));
             })
         {
-            self.emit_toast(
+            Self::emit_toast(
                 format!("Could not start the request worker: {error}"),
                 true,
                 cx,
@@ -965,14 +965,14 @@ impl WorkspaceStore {
                         }
                     }
                     Err(error) => {
-                        this.emit_toast(error, true, cx);
+                        Self::emit_toast(error, true, cx);
                         if is_selected {
                             this.set_active_response(None, cx);
                         }
                     }
                 }
                 if let Some(storage_error) = response_storage_error {
-                    this.emit_toast(
+                    Self::emit_toast(
                         format!("Could not save the response: {storage_error}"),
                         true,
                         cx,
@@ -1000,7 +1000,6 @@ impl WorkspaceStore {
     }
 
     fn emit_curl(
-        &self,
         request: impl std::borrow::Borrow<Request>,
         toast: &'static str,
         cx: &mut Context<Self>,
@@ -1010,13 +1009,13 @@ impl WorkspaceStore {
                 text: command,
                 toast: toast.into(),
             }),
-            Err(error) => self.emit_toast(error.to_string(), true, cx),
+            Err(error) => Self::emit_toast(error.to_string(), true, cx),
         }
         cx.notify();
     }
 
-    pub fn export_current_as_curl(&self, request: Request, cx: &mut Context<Self>) {
-        self.emit_curl(request, "Copied the current request as cURL.", cx);
+    pub fn export_current_as_curl(request: &Request, cx: &mut Context<Self>) {
+        Self::emit_curl(request, "Copied the current request as cURL.", cx);
     }
 
     pub fn copy_request_as_curl(
@@ -1030,7 +1029,7 @@ impl WorkspaceStore {
             active_editor_request,
             cx,
             |this, _, request, cx| {
-                this.emit_curl(request, "Copied the request as cURL.", cx);
+                Self::emit_curl(request, "Copied the request as cURL.", cx);
                 this.drain_pending_collection_work(cx);
             },
         );
@@ -1048,12 +1047,12 @@ impl WorkspaceStore {
         let imported = match from_command(command) {
             Ok(imported) => imported,
             Err(error) => {
-                self.emit_toast(error.to_string(), true, cx);
+                Self::emit_toast(error.to_string(), true, cx);
                 return;
             }
         };
         let Some(session) = self.session.as_mut() else {
-            self.emit_toast("Create or select a collection first.", true, cx);
+            Self::emit_toast("Create or select a collection first.", true, cx);
             return;
         };
         let request_id = session.add_request_with(imported.request);
@@ -1068,7 +1067,7 @@ impl WorkspaceStore {
                 imported.warnings.join(" ")
             )
         };
-        self.emit_toast(message, false, cx);
+        Self::emit_toast(message, false, cx);
         cx.notify();
         self.request_autosave(cx);
     }
@@ -1112,14 +1111,14 @@ impl WorkspaceStore {
                         toast.push(' ');
                         toast.push_str(first_warning);
                     }
-                    this.emit_toast(toast, false, cx);
+                    Self::emit_toast(toast, false, cx);
                     cx.emit(WorkspaceEvent::CollectionOpened);
                     cx.emit(WorkspaceEvent::RequestActivated(shared_first));
                     cx.notify();
                     this.refresh_collections(cx);
                 }
                 Err(error) => {
-                    this.emit_toast(error, true, cx);
+                    Self::emit_toast(error, true, cx);
                     cx.notify();
                     this.drain_pending_collection_work(cx);
                 }
@@ -1132,7 +1131,7 @@ impl WorkspaceStore {
             return;
         }
         let Some(collection_id) = self.active_collection_id() else {
-            self.emit_toast("Create or select a collection first.", true, cx);
+            Self::emit_toast("Create or select a collection first.", true, cx);
             return;
         };
         let reported_destination = request.destination.clone();
@@ -1181,12 +1180,12 @@ impl WorkspaceStore {
                             } else {
                                 "duplicate operations"
                             };
-                            message.push_str(&format!(" Skipped {n} {noun}."));
+                            let _ = write!(message, " Skipped {n} {noun}.");
                         }
-                        this.emit_toast(message, false, cx);
+                        Self::emit_toast(message, false, cx);
                     }
                     Err(error) => {
-                        this.emit_toast(error, true, cx);
+                        Self::emit_toast(error, true, cx);
                     }
                 }
                 cx.notify();
@@ -1358,7 +1357,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    async fn refresh_collections_failure_emits_error_toast(cx: &mut TestAppContext) {
+    fn refresh_collections_failure_emits_error_toast(cx: &mut TestAppContext) {
         cx.background_executor.allow_parking();
         let dir = TempDir::new("pakpos-store-refresh-err");
         // Passing a directory path forces SQLite open to fail cleanly.
@@ -1374,7 +1373,7 @@ mod tests {
                 }
             })
             .detach();
-            store.update(cx, |store, cx| store.refresh_collections(cx));
+            store.update(cx, WorkspaceStore::refresh_collections);
             store
         });
 
@@ -1391,9 +1390,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    async fn busy_transition_emits_toast_and_autosave_succeeds_without_toasts(
-        cx: &mut TestAppContext,
-    ) {
+    fn busy_transition_emits_toast_and_autosave_succeeds_without_toasts(cx: &mut TestAppContext) {
         cx.background_executor.allow_parking();
         let dir = TempDir::new("pakpos-store-busy-autosave");
         let db_path = dir.path().join("pakpos.sqlite3");

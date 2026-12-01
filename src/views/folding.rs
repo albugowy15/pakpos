@@ -188,7 +188,7 @@ fn markup_tag_ranges(text: &str, html: bool) -> Vec<FoldRange> {
             }
         } else {
             let self_closing = tag.trim_end_matches('>').trim_end().ends_with('/');
-            if !self_closing && !(html && is_html_void_tag(&name)) {
+            if !self_closing && (!html || !is_html_void_tag(&name)) {
                 stack.push((name, start_line));
             }
         }
@@ -201,10 +201,9 @@ fn find_tag_end(tag_start: &str) -> Option<usize> {
     for (idx, byte) in tag_start.bytes().enumerate().skip(1) {
         match quote {
             Some(q) if byte == q => quote = None,
-            Some(_) => {}
             None if byte == b'"' || byte == b'\'' => quote = Some(byte),
             None if byte == b'>' => return Some(idx),
-            None => {}
+            Some(_) | None => {}
         }
     }
     None
@@ -261,11 +260,11 @@ fn indentation_ranges(text: &str, line_count: usize) -> Vec<FoldRange> {
             .sum();
 
         if let Some((prev_line, prev_indent)) = previous {
-            while stack
-                .last()
-                .is_some_and(|&(header_indent, _)| indent <= header_indent)
-            {
-                let (_, start) = stack.pop().expect("non-empty indent stack");
+            while let Some(&(header_indent, start)) = stack.last() {
+                if indent > header_indent {
+                    break;
+                }
+                stack.pop();
                 push_section(&mut ranges, start, prev_line);
             }
             if indent > prev_indent {
@@ -454,7 +453,8 @@ pub(crate) fn fold_section_at_cursor(
     };
 
     if cursor_line > range.start_line && cursor_line < range.end_line {
-        editor.set_cursor_position(Position::new(range.start_line as u32, 0), window, cx);
+        let start_line = u32::try_from(range.start_line).unwrap_or(u32::MAX);
+        editor.set_cursor_position(Position::new(start_line, 0), window, cx);
     }
     editor.set_folded(range.start_line, true, cx)
 }
@@ -499,7 +499,8 @@ pub(crate) fn fold_all_sections(
         .min_by_key(|range| range.start_line);
 
     if let Some(range) = outermost_covering {
-        editor.set_cursor_position(Position::new(range.start_line as u32, 0), window, cx);
+        let start_line = u32::try_from(range.start_line).unwrap_or(u32::MAX);
+        editor.set_cursor_position(Position::new(start_line, 0), window, cx);
     }
     editor.fold_all(cx);
 }
@@ -720,8 +721,8 @@ section B:
 
     #[test]
     fn two_line_blocks_are_not_emitted_as_fold_candidates() {
-        assert!(fold_ranges_for_text("{\n}", "json").is_empty());
-        assert!(fold_ranges_for_text("<a\n></a>", "xml").is_empty());
-        assert!(fold_ranges_for_text("a:\n  b", "text").is_empty());
+        assert_eq!(fold_ranges_for_text("{\n}", "json"), Vec::new());
+        assert_eq!(fold_ranges_for_text("<a\n></a>", "xml"), Vec::new());
+        assert_eq!(fold_ranges_for_text("a:\n  b", "text"), Vec::new());
     }
 }

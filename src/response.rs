@@ -28,34 +28,53 @@ use uuid::Uuid;
 use crate::config::{DOWNLOAD_FILENAME_BYTE_BUDGET, RESPONSE_PREVIEW_LIMIT};
 use crate::html_format::format_html;
 
+/// Text presentation classification for decoded in-memory response previews.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResponseTextKind {
+    /// JSON response body eligible for pretty-printing when untruncated.
     Json,
+    /// Plain text, XML, CSS, JavaScript, or other text response body.
     Plain,
+    /// HTML response body eligible for single-line indentation when untruncated.
     Html,
 }
 
+/// Decoded or streamed representation of an HTTP response body.
 #[derive(Debug, Clone)]
 pub enum ResponseBody {
+    /// Zero-byte response body.
     Empty,
+    /// Bounded UTF-8 text preview, optionally backed by a saved full download file.
     Text {
+        /// Decoded preview text (at most [`RESPONSE_PREVIEW_LIMIT`] bytes).
         text: String,
+        /// Presentation kind used for display formatting.
         kind: ResponseTextKind,
+        /// `true` when the wire payload exceeded the in-memory preview limit.
         truncated: bool,
+        /// Path where the full response was saved when truncated, if saving succeeded.
         saved_path: Option<PathBuf>,
+        /// Decoding or download notices appended to the display output.
         notices: Vec<String>,
     },
+    /// Non-text or attachment body streamed directly to disk.
     Downloaded {
+        /// Collision-free final file path inside the Downloads directory.
         path: PathBuf,
     },
+    /// Streamed download could not be created, written, or finalized.
     DownloadFailed {
+        /// User-facing failure reason.
         reason: String,
     },
 }
 
+/// Single HTTP header name/value pair captured from a request or response.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResponseHeader {
+    /// Header name.
     pub name: String,
+    /// Lossy UTF-8 header value.
     pub value: String,
 }
 
@@ -73,24 +92,18 @@ pub struct ResponseInfo {
 }
 
 impl ResponseInfo {
+    /// Returns `true` when no exchange metadata fields are populated.
+    #[must_use]
     pub fn is_empty(&self) -> bool {
         self.sent_at_unix_ms.is_none()
-            && self
-                .request_url
-                .as_deref()
-                .is_none_or(|value| value.is_empty())
-            && self
-                .remote_addr
-                .as_deref()
-                .is_none_or(|value| value.is_empty())
-            && self
-                .http_version
-                .as_deref()
-                .is_none_or(|value| value.is_empty())
+            && self.request_url.as_deref().is_none_or(str::is_empty)
+            && self.remote_addr.as_deref().is_none_or(str::is_empty)
+            && self.http_version.as_deref().is_none_or(str::is_empty)
     }
 
     /// Formats `sent_at_unix_ms` in the system's local timezone (e.g.
     /// `Dec 1, 2026, 2:33:44 PM GMT+7`).
+    #[must_use]
     pub fn formatted_sent_at(&self) -> Option<String> {
         let unix_ms = self.sent_at_unix_ms?;
         let utc = DateTime::from_timestamp_millis(unix_ms)?;
@@ -99,15 +112,24 @@ impl ResponseInfo {
     }
 }
 
+/// Complete captured HTTP response ready for inspection and optional SQLite persistence.
 #[derive(Debug, Clone)]
 pub struct ResponseData {
+    /// Numeric HTTP status code (e.g. `200`).
     pub status: u16,
+    /// Status reason phrase (e.g. `"OK"`).
     pub reason: String,
+    /// End-to-end wall-clock duration of the HTTP exchange.
     pub elapsed: std::time::Duration,
+    /// Total wire body size in bytes as received by the client.
     pub body_size: u64,
+    /// Exchange metadata (`sent_at`, final URL, remote address, HTTP version).
     pub info: ResponseInfo,
+    /// Effective headers actually sent over the wire.
     pub request_headers: Vec<ResponseHeader>,
+    /// Sorted response headers received from the server.
     pub headers: Vec<ResponseHeader>,
+    /// Decoded preview or streamed download outcome.
     pub body: ResponseBody,
 }
 
@@ -116,6 +138,7 @@ impl ResponseData {
     ///
     /// Downloaded bodies and file-backed text previews deliberately remain
     /// excluded so SQLite never retains external file responses.
+    #[must_use]
     pub fn is_persistable(&self) -> bool {
         matches!(
             &self.body,
@@ -127,6 +150,8 @@ impl ResponseData {
         )
     }
 
+    /// Formats the compact status, elapsed time, and size summary badge string.
+    #[must_use]
     pub fn summary(&self) -> String {
         let status = if self.reason.trim().is_empty() {
             self.status.to_string()
@@ -141,6 +166,8 @@ impl ResponseData {
         )
     }
 
+    /// Returns display-ready body text, borrowing directly when no formatting or notices apply.
+    #[must_use]
     pub fn display_body(&self) -> Cow<'_, str> {
         match &self.body {
             ResponseBody::Empty => Cow::Borrowed("This response has no body."),
@@ -160,8 +187,7 @@ impl ResponseData {
                 let mut displayed = if *kind == ResponseTextKind::Json && !truncated {
                     match serde_json::from_str::<serde_json::Value>(text) {
                         Ok(value) => serde_json::to_string_pretty(&value)
-                            .map(Cow::Owned)
-                            .unwrap_or(Cow::Borrowed(text.as_str())),
+                            .map_or(Cow::Borrowed(text.as_str()), Cow::Owned),
                         Err(error) => {
                             let mut raw = text.clone();
                             append_notice(&mut raw, &format!("Invalid JSON: {error}"));
@@ -169,20 +195,20 @@ impl ResponseData {
                         }
                     }
                 } else if *kind == ResponseTextKind::Html && !truncated {
-                    format_html(text)
-                        .map(Cow::Owned)
-                        .unwrap_or(Cow::Borrowed(text.as_str()))
+                    format_html(text).map_or(Cow::Borrowed(text.as_str()), Cow::Owned)
                 } else {
                     Cow::Borrowed(text.as_str())
                 };
 
                 if *truncated {
+                    #[expect(
+                        clippy::cast_precision_loss,
+                        reason = "display-only MiB formatting for preview limit"
+                    )]
+                    let limit_mib = RESPONSE_PREVIEW_LIMIT as f64 / (1024.0 * 1024.0);
                     append_notice(
                         displayed.to_mut(),
-                        &format!(
-                            "Preview stopped at {} MiB",
-                            RESPONSE_PREVIEW_LIMIT as f64 / (1024.0 * 1024.0)
-                        ),
+                        &format!("Preview stopped at {limit_mib} MiB"),
                     );
                 }
                 if let Some(path) = saved_path {
@@ -199,6 +225,8 @@ impl ResponseData {
         }
     }
 
+    /// Formats the response headers as `Name: Value` lines.
+    #[must_use]
     pub fn display_headers(&self) -> String {
         let mut text = String::new();
         append_header_lines(&mut text, &self.headers);
@@ -207,6 +235,7 @@ impl ResponseData {
 
     /// Formats the visible Headers tab sections (`Info`, `Request Headers`, and
     /// `Response Headers`) as plain text for clipboard copy.
+    #[must_use]
     pub fn display_headers_summary(&self) -> String {
         let mut sections = Vec::new();
 
@@ -242,6 +271,8 @@ impl ResponseData {
         sections.join("\n\n")
     }
 
+    /// Returns the first `Content-Type` response header value, if present.
+    #[must_use]
     pub fn content_type(&self) -> Option<&str> {
         self.headers
             .iter()
@@ -298,6 +329,10 @@ fn format_byte_count(bytes: u64) -> String {
         return format!("{bytes} B");
     }
 
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "display-only human-readable byte size formatting"
+    )]
     let mut value = bytes as f64;
     let mut unit = 0;
     while value >= 1024.0 && unit < UNITS.len() - 1 {
@@ -395,7 +430,7 @@ impl ResponseBodyCollector {
 
         if let Some(partial) = self.partial.as_mut() {
             if let Err(error) = partial.write_all(bytes) {
-                self.fail_download(error);
+                self.fail_download(&error);
             }
             return;
         }
@@ -413,7 +448,7 @@ impl ResponseBodyCollector {
                 .write_all(&self.prefix)
                 .and_then(|()| partial.write_all(bytes));
             if let Err(error) = write_result {
-                self.fail_download(error);
+                self.fail_download(&error);
             }
         }
         self.prefix.extend_from_slice(&bytes[..remaining]);
@@ -439,7 +474,7 @@ impl ResponseBodyCollector {
                 && let Some(partial) = self.partial.as_mut()
                 && let Err(error) = partial.write_all(&self.prefix)
             {
-                self.fail_download(error);
+                self.fail_download(&error);
             }
             return match self.finalize_download() {
                 Ok(path) => ResponseBody::Downloaded { path },
@@ -456,19 +491,24 @@ impl ResponseBodyCollector {
             }
         };
         let source_was_truncated = self.body_size > self.prefix.len() as u64;
+        let is_utf8_charset = self.charset.as_deref().is_none_or(|charset| {
+            let charset = charset.trim().trim_matches(['"', '\'']);
+            charset.eq_ignore_ascii_case("utf-8") || charset.eq_ignore_ascii_case("utf8")
+        });
         let decoded = if !source_was_truncated
             && self.prefix.len() <= RESPONSE_PREVIEW_LIMIT
-            && self.charset.as_deref().is_none_or(|charset| {
-                let charset = charset.trim().trim_matches(['"', '\'']);
-                charset.eq_ignore_ascii_case("utf-8") || charset.eq_ignore_ascii_case("utf8")
-            })
-            && std::str::from_utf8(&self.prefix).is_ok()
+            && is_utf8_charset
         {
-            DecodedText {
-                text: String::from_utf8(std::mem::take(&mut self.prefix))
-                    .expect("UTF-8 checked above"),
-                truncated: false,
-                notices: Vec::new(),
+            match String::from_utf8(std::mem::take(&mut self.prefix)) {
+                Ok(text) => DecodedText {
+                    text,
+                    truncated: false,
+                    notices: Vec::new(),
+                },
+                Err(error) => {
+                    self.prefix = error.into_bytes();
+                    decode_text(&self.prefix, self.charset.as_deref(), source_was_truncated)
+                }
             }
         } else {
             decode_text(&self.prefix, self.charset.as_deref(), source_was_truncated)
@@ -483,7 +523,7 @@ impl ResponseBodyCollector {
                 && let Some(partial) = self.partial.as_mut()
                 && let Err(error) = partial.write_all(&self.prefix)
             {
-                self.fail_download(error);
+                self.fail_download(&error);
             }
             if self.download_error.is_none() {
                 match self.finalize_download() {
@@ -540,11 +580,11 @@ impl ResponseBodyCollector {
         if let Some(partial) = self.partial.as_mut()
             && let Err(error) = partial.write_all(bytes)
         {
-            self.fail_download(error);
+            self.fail_download(&error);
         }
     }
 
-    fn fail_download(&mut self, error: io::Error) {
+    fn fail_download(&mut self, error: &io::Error) {
         self.partial.take();
         self.download_error = Some(error.to_string());
     }
@@ -753,6 +793,12 @@ fn sanitize_filename(value: &str) -> String {
     }
 }
 
+/// Resolves the user's Linux Downloads directory from XDG `user-dirs.dirs`,
+/// falling back to `$HOME/Downloads`.
+///
+/// # Errors
+///
+/// Returns an error message if `HOME` is unset or empty.
 pub fn system_download_directory() -> Result<PathBuf, String> {
     let home = std::env::var_os("HOME")
         .filter(|value| !value.is_empty())
@@ -760,8 +806,7 @@ pub fn system_download_directory() -> Result<PathBuf, String> {
         .ok_or_else(|| "Could not resolve the home directory for Downloads.".to_owned())?;
     let config_home = std::env::var_os("XDG_CONFIG_HOME")
         .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home.join(".config"));
+        .map_or_else(|| home.join(".config"), PathBuf::from);
     let configured = fs::read_to_string(config_home.join("user-dirs.dirs"))
         .ok()
         .and_then(|content| parse_download_directory(&content, &home));
@@ -786,7 +831,8 @@ fn parse_download_directory(content: &str, home: &Path) -> Option<PathBuf> {
 
 struct PartialDownload {
     file: File,
-    partial_path: Option<PathBuf>,
+    partial_path: PathBuf,
+    finalized: bool,
     directory: PathBuf,
     filename: String,
 }
@@ -804,12 +850,13 @@ impl PartialDownload {
                 Ok(file) => {
                     return Ok(Self {
                         file,
-                        partial_path: Some(partial_path),
+                        partial_path,
+                        finalized: false,
                         directory: directory.to_path_buf(),
                         filename: filename.to_owned(),
                     });
                 }
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(error) => return Err(error),
             }
         }
@@ -826,21 +873,18 @@ impl PartialDownload {
     fn finalize(mut self) -> io::Result<PathBuf> {
         self.file.flush()?;
         self.file.sync_all()?;
-        let partial_path = self.partial_path.as_ref().ok_or_else(|| {
-            io::Error::other("partial download path was unavailable during finalization")
-        })?;
         for suffix in 0..10_000 {
             let filename = filename_with_suffix(&self.filename, suffix);
             let final_path = self.directory.join(filename.as_ref());
             // A hard link fails atomically when the destination exists, avoiding
             // the check-then-rename race that could overwrite another download.
-            match fs::hard_link(partial_path, &final_path) {
+            match fs::hard_link(&self.partial_path, &final_path) {
                 Ok(()) => {
-                    fs::remove_file(partial_path)?;
-                    self.partial_path = None;
+                    fs::remove_file(&self.partial_path)?;
+                    self.finalized = true;
                     return Ok(final_path);
                 }
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(error) => return Err(error),
             }
         }
@@ -853,8 +897,8 @@ impl PartialDownload {
 
 impl Drop for PartialDownload {
     fn drop(&mut self) {
-        if let Some(path) = self.partial_path.take() {
-            let _ = fs::remove_file(path);
+        if !self.finalized {
+            let _ = fs::remove_file(&self.partial_path);
         }
     }
 }
@@ -932,7 +976,6 @@ impl Utf8Probe {
 
 fn utf8_sequence_length(first: u8) -> usize {
     match first {
-        0x00..=0x7f => 1,
         0xc2..=0xdf => 2,
         0xe0..=0xef => 3,
         0xf0..=0xf4 => 4,
@@ -1102,7 +1145,7 @@ fn decode_utf16(bytes: &[u8], little_endian: bool, source_truncated: bool) -> (S
                 if (0xdc00..=0xdfff).contains(&second) {
                     index += 2;
                     char::from_u32(
-                        0x10000 + (((first - 0xd800) as u32) << 10) + (second - 0xdc00) as u32,
+                        0x10000 + (u32::from(first - 0xd800) << 10) + u32::from(second - 0xdc00),
                     )
                     .unwrap_or('\u{fffd}')
                 } else {
@@ -1120,7 +1163,7 @@ fn decode_utf16(bytes: &[u8], little_endian: bool, source_truncated: bool) -> (S
             replacements = true;
             '\u{fffd}'
         } else {
-            char::from_u32(first as u32).unwrap_or('\u{fffd}')
+            char::from_u32(u32::from(first)).unwrap_or('\u{fffd}')
         };
         if !push_char_bounded(&mut output, character) {
             truncated = true;
@@ -1193,7 +1236,7 @@ mod tests {
         let response = |body| ResponseData {
             status: 200,
             reason: "OK".into(),
-            elapsed: Default::default(),
+            elapsed: std::time::Duration::default(),
             body_size: 0,
             info: ResponseInfo::default(),
             request_headers: Vec::new(),
@@ -1244,7 +1287,7 @@ mod tests {
         let response = ResponseData {
             status: 200,
             reason: "OK".into(),
-            elapsed: Default::default(),
+            elapsed: std::time::Duration::default(),
             body_size: text.len() as u64,
             info: ResponseInfo::default(),
             request_headers: Vec::new(),
@@ -1260,7 +1303,7 @@ mod tests {
         let response = ResponseData {
             status: 200,
             reason: "OK".into(),
-            elapsed: Default::default(),
+            elapsed: std::time::Duration::default(),
             body_size: 0,
             info: ResponseInfo::default(),
             request_headers: Vec::new(),
@@ -1291,16 +1334,10 @@ mod tests {
             format_elapsed(std::time::Duration::from_secs(90)),
             "1.5 min"
         );
+        assert_eq!(format_elapsed(std::time::Duration::from_mins(90)), "1.5 h");
+        assert_eq!(format_elapsed(std::time::Duration::from_hours(36)), "1.5 d");
         assert_eq!(
-            format_elapsed(std::time::Duration::from_secs(5_400)),
-            "1.5 h"
-        );
-        assert_eq!(
-            format_elapsed(std::time::Duration::from_secs(129_600)),
-            "1.5 d"
-        );
-        assert_eq!(
-            format_elapsed(std::time::Duration::from_secs(907_200)),
+            format_elapsed(std::time::Duration::from_hours(252)),
             "1.5 wk"
         );
     }
@@ -1468,7 +1505,7 @@ mod tests {
             panic!("expected text");
         };
         assert_eq!(text, "café");
-        assert!(notices.is_empty());
+        assert_eq!(notices, Vec::<String>::new());
 
         let mut utf8 = collector(Some("text/plain; charset=utf-8"), None, &directory);
         utf8.push(b"bad \xff text");
@@ -1675,6 +1712,6 @@ mod tests {
             ..response
         };
         assert!(empty.info.is_empty());
-        assert!(empty.display_headers_summary().is_empty());
+        assert_eq!(empty.display_headers_summary(), "");
     }
 }

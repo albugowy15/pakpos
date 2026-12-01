@@ -4,6 +4,8 @@
 //! [`store::WorkspaceStore`] model entity and [`views::WorkspaceView`] root
 //! view, and syncs the UI theme with the Linux system appearance.
 
+#![forbid(unsafe_code)]
+
 mod store;
 mod views;
 
@@ -72,12 +74,15 @@ fn main() {
             ..Default::default()
         };
 
-        gpui_kit::open_window(options, cx, |window, cx| {
+        if let Err(error) = gpui_kit::open_window(options, cx, |window, cx| {
             Theme::sync_system_appearance(Some(window), cx);
             let store = cx.new(|_| store::WorkspaceStore::new(store::StoreTarget::Default));
             cx.new(|cx| views::WorkspaceView::new(store, window, cx))
-        })
-        .expect("failed to open Pakpos window");
+        }) {
+            eprintln!("Failed to open Pakpos window: {error}");
+            cx.quit();
+            return;
+        }
 
         cx.activate(true);
     });

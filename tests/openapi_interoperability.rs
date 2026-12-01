@@ -223,7 +223,7 @@ fn exported_openapi_30_and_31_validate_against_official_schemas_in_json_and_yaml
             &fixture_directory(),
         )
         .expect("export should succeed");
-        assert!(exported.warnings.is_empty());
+        assert_eq!(exported.warnings, Vec::<String>::new());
 
         let (parsed_doc, detected_encoding) =
             interchange::parse_document(&exported.content).expect("exported doc should parse");

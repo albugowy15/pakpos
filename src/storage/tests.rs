@@ -572,7 +572,10 @@ fn failed_save_rolls_back_all_changes() {
         store.save_collection(&collection, std::slice::from_ref(&missing), &[], &[]),
         Err(StorageError::RequestNotFound(_))
     ));
-    assert!(store.list_collections().unwrap().is_empty());
+    assert_eq!(
+        store.list_collections().unwrap(),
+        Vec::<CollectionSummary>::new()
+    );
 }
 
 #[test]
@@ -597,7 +600,10 @@ fn deletion_cascades_to_request_details() {
         .save_collection(&collection, &[], &[], &[request.summary.id])
         .unwrap();
 
-    assert!(store.list_requests(collection.id).unwrap().is_empty());
+    assert_eq!(
+        store.list_requests(collection.id).unwrap(),
+        Vec::<RequestSummary>::new()
+    );
     assert!(matches!(
         store.load_request(request.summary.id),
         Err(StorageError::RequestNotFound(_))
@@ -870,6 +876,114 @@ fn drops_orphaned_legacy_tables_so_foreign_key_writes_succeed() {
     fs::remove_file(path).unwrap();
 }
 
+const PRE_PARAMS_SCHEMA_SQL: &str = "
+    CREATE TABLE collections (
+        id TEXT PRIMARY KEY NOT NULL,
+        name TEXT NOT NULL
+    ) STRICT;
+    CREATE TABLE requests (
+        id TEXT PRIMARY KEY NOT NULL,
+        collection_id TEXT NOT NULL REFERENCES collections(id) ON DELETE CASCADE,
+        name TEXT NOT NULL,
+        position INTEGER NOT NULL CHECK (position >= 0),
+        method TEXT NOT NULL,
+        url TEXT NOT NULL,
+        body_mode TEXT NOT NULL CHECK (
+            body_mode IN ('none', 'json', 'xml', 'form_urlencoded', 'text', 'multipart')
+        )
+    ) STRICT;
+    CREATE INDEX requests_order ON requests(collection_id, position, id);
+    CREATE TABLE request_bodies (
+        request_id TEXT NOT NULL REFERENCES requests(id) ON DELETE CASCADE,
+        mode TEXT NOT NULL CHECK (mode IN ('json', 'xml', 'text')),
+        content TEXT NOT NULL,
+        PRIMARY KEY (request_id, mode)
+    ) STRICT;
+    CREATE TABLE request_fields (
+        request_id TEXT NOT NULL REFERENCES requests(id) ON DELETE CASCADE,
+        section TEXT NOT NULL CHECK (
+            section IN ('header', 'form_urlencoded', 'multipart')
+        ),
+        position INTEGER NOT NULL CHECK (position >= 0),
+        enabled INTEGER NOT NULL CHECK (enabled IN (0, 1)),
+        name TEXT NOT NULL,
+        value_kind TEXT NOT NULL DEFAULT 'text' CHECK (value_kind IN ('text', 'file')),
+        value ANY NOT NULL,
+        PRIMARY KEY (request_id, section, position),
+        CHECK (
+            (value_kind = 'text' AND typeof(value) = 'text')
+            OR (section = 'multipart' AND value_kind = 'file' AND typeof(value) = 'blob')
+        )
+    ) STRICT;
+    CREATE TABLE responses (
+        request_id TEXT PRIMARY KEY NOT NULL
+            REFERENCES requests(id) ON DELETE CASCADE,
+        status INTEGER NOT NULL CHECK (status BETWEEN 100 AND 999),
+        reason TEXT NOT NULL,
+        elapsed_micros INTEGER NOT NULL CHECK (elapsed_micros >= 0),
+        body_size INTEGER NOT NULL CHECK (body_size >= 0),
+        body_kind TEXT NOT NULL CHECK (
+            body_kind IN ('empty', 'json', 'plain', 'html')
+        ),
+        body_text TEXT,
+        truncated INTEGER NOT NULL CHECK (truncated IN (0, 1)),
+        headers_json TEXT NOT NULL DEFAULT '[]',
+        notices_json TEXT NOT NULL DEFAULT '[]'
+    ) STRICT;
+    CREATE TABLE application_settings (
+        key TEXT PRIMARY KEY NOT NULL,
+        value TEXT NOT NULL
+    ) STRICT;
+";
+
+fn seed_pre_params_schema(
+    path: &std::path::Path,
+    collection_id: Uuid,
+    request_id: Uuid,
+    binary_path: &std::path::Path,
+) {
+    let connection = Connection::open(path).unwrap();
+    connection
+        .pragma_update(None, "foreign_keys", "ON")
+        .unwrap();
+    // Seed a v0.5.1 database whose `request_fields.section` omits `'param'`.
+    connection.execute_batch(PRE_PARAMS_SCHEMA_SQL).unwrap();
+    connection
+        .execute(
+            "INSERT INTO collections (id, name) VALUES (?1, 'Legacy')",
+            [SqlId::new(collection_id)],
+        )
+        .unwrap();
+    connection
+        .execute(
+            "INSERT INTO requests (id, collection_id, name, position, method, url, body_mode)
+             VALUES (?1, ?2, 'Upload', 0, 'POST', 'https://example.com/upload', 'multipart')",
+            params![SqlId::new(request_id), SqlId::new(collection_id)],
+        )
+        .unwrap();
+    connection
+        .execute(
+            "INSERT INTO request_fields (request_id, section, position, enabled, name, value_kind, value)
+             VALUES (?1, 'header', 0, 1, 'X-Legacy', 'text', 'preserved')",
+            [SqlId::new(request_id)],
+        )
+        .unwrap();
+    connection
+        .execute(
+            "INSERT INTO request_fields (request_id, section, position, enabled, name, value_kind, value)
+             VALUES (?1, 'form_urlencoded', 0, 1, 'saved', 'text', 'form-value')",
+            [SqlId::new(request_id)],
+        )
+        .unwrap();
+    connection
+        .execute(
+            "INSERT INTO request_fields (request_id, section, position, enabled, name, value_kind, value)
+             VALUES (?1, 'multipart', 0, 1, 'asset', 'file', ?2)",
+            params![SqlId::new(request_id), path_to_bytes(binary_path)],
+        )
+        .unwrap();
+}
+
 #[test]
 fn migrates_request_fields_check_constraint_to_allow_params_without_losing_rows() {
     use std::os::unix::ffi::OsStringExt;
@@ -884,114 +998,11 @@ fn migrates_request_fields_check_constraint_to_allow_params_without_losing_rows(
         b'/', b't', b'm', b'p', b'/', 0xff, b'.', b'b', b'i', b'n',
     ]));
 
-    {
-        let connection = Connection::open(&path).unwrap();
-        connection
-            .pragma_update(None, "foreign_keys", "ON")
-            .unwrap();
-        // Seed a v0.5.1 database whose `request_fields.section` omits `'param'`.
-        connection
-            .execute_batch(
-                "
-                CREATE TABLE collections (
-                    id TEXT PRIMARY KEY NOT NULL,
-                    name TEXT NOT NULL
-                ) STRICT;
-                CREATE TABLE requests (
-                    id TEXT PRIMARY KEY NOT NULL,
-                    collection_id TEXT NOT NULL REFERENCES collections(id) ON DELETE CASCADE,
-                    name TEXT NOT NULL,
-                    position INTEGER NOT NULL CHECK (position >= 0),
-                    method TEXT NOT NULL,
-                    url TEXT NOT NULL,
-                    body_mode TEXT NOT NULL CHECK (
-                        body_mode IN ('none', 'json', 'xml', 'form_urlencoded', 'text', 'multipart')
-                    )
-                ) STRICT;
-                CREATE INDEX requests_order ON requests(collection_id, position, id);
-                CREATE TABLE request_bodies (
-                    request_id TEXT NOT NULL REFERENCES requests(id) ON DELETE CASCADE,
-                    mode TEXT NOT NULL CHECK (mode IN ('json', 'xml', 'text')),
-                    content TEXT NOT NULL,
-                    PRIMARY KEY (request_id, mode)
-                ) STRICT;
-                CREATE TABLE request_fields (
-                    request_id TEXT NOT NULL REFERENCES requests(id) ON DELETE CASCADE,
-                    section TEXT NOT NULL CHECK (
-                        section IN ('header', 'form_urlencoded', 'multipart')
-                    ),
-                    position INTEGER NOT NULL CHECK (position >= 0),
-                    enabled INTEGER NOT NULL CHECK (enabled IN (0, 1)),
-                    name TEXT NOT NULL,
-                    value_kind TEXT NOT NULL DEFAULT 'text' CHECK (value_kind IN ('text', 'file')),
-                    value ANY NOT NULL,
-                    PRIMARY KEY (request_id, section, position),
-                    CHECK (
-                        (value_kind = 'text' AND typeof(value) = 'text')
-                        OR (section = 'multipart' AND value_kind = 'file' AND typeof(value) = 'blob')
-                    )
-                ) STRICT;
-                CREATE TABLE responses (
-                    request_id TEXT PRIMARY KEY NOT NULL
-                        REFERENCES requests(id) ON DELETE CASCADE,
-                    status INTEGER NOT NULL CHECK (status BETWEEN 100 AND 999),
-                    reason TEXT NOT NULL,
-                    elapsed_micros INTEGER NOT NULL CHECK (elapsed_micros >= 0),
-                    body_size INTEGER NOT NULL CHECK (body_size >= 0),
-                    body_kind TEXT NOT NULL CHECK (
-                        body_kind IN ('empty', 'json', 'plain', 'html')
-                    ),
-                    body_text TEXT,
-                    truncated INTEGER NOT NULL CHECK (truncated IN (0, 1)),
-                    headers_json TEXT NOT NULL DEFAULT '[]',
-                    notices_json TEXT NOT NULL DEFAULT '[]'
-                ) STRICT;
-                CREATE TABLE application_settings (
-                    key TEXT PRIMARY KEY NOT NULL,
-                    value TEXT NOT NULL
-                ) STRICT;
-                ",
-            )
-            .unwrap();
-        connection
-            .execute(
-                "INSERT INTO collections (id, name) VALUES (?1, 'Legacy')",
-                [SqlId::new(collection_id)],
-            )
-            .unwrap();
-        connection
-            .execute(
-                "INSERT INTO requests (id, collection_id, name, position, method, url, body_mode)
-                 VALUES (?1, ?2, 'Upload', 0, 'POST', 'https://example.com/upload', 'multipart')",
-                params![SqlId::new(request_id), SqlId::new(collection_id)],
-            )
-            .unwrap();
-        connection
-            .execute(
-                "INSERT INTO request_fields (request_id, section, position, enabled, name, value_kind, value)
-                 VALUES (?1, 'header', 0, 1, 'X-Legacy', 'text', 'preserved')",
-                [SqlId::new(request_id)],
-            )
-            .unwrap();
-        connection
-            .execute(
-                "INSERT INTO request_fields (request_id, section, position, enabled, name, value_kind, value)
-                 VALUES (?1, 'form_urlencoded', 0, 1, 'saved', 'text', 'form-value')",
-                [SqlId::new(request_id)],
-            )
-            .unwrap();
-        connection
-            .execute(
-                "INSERT INTO request_fields (request_id, section, position, enabled, name, value_kind, value)
-                 VALUES (?1, 'multipart', 0, 1, 'asset', 'file', ?2)",
-                params![SqlId::new(request_id), path_to_bytes(&binary_path)],
-            )
-            .unwrap();
-    }
+    seed_pre_params_schema(&path, collection_id, request_id, &binary_path);
 
     let mut store = CollectionStore::open(&path).unwrap();
     let mut loaded = store.load_request(request_id).unwrap();
-    assert!(loaded.request.params.is_empty());
+    assert_eq!(loaded.request.params, Vec::<KeyValue>::new());
     assert_eq!(
         loaded.request.headers,
         vec![KeyValue::enabled("X-Legacy", "preserved")]
@@ -1033,6 +1044,101 @@ fn migrates_request_fields_check_constraint_to_allow_params_without_losing_rows(
     fs::remove_file(path).unwrap();
 }
 
+fn seed_legacy_responses_schema(path: &std::path::Path, collection_id: Uuid, request_id: Uuid) {
+    let connection = Connection::open(path).unwrap();
+    connection
+        .execute_batch(
+            "
+            PRAGMA foreign_keys = ON;
+            CREATE TABLE collections (
+                id TEXT PRIMARY KEY NOT NULL,
+                name TEXT NOT NULL
+            ) STRICT;
+            CREATE TABLE requests (
+                id TEXT PRIMARY KEY NOT NULL,
+                collection_id TEXT NOT NULL REFERENCES collections(id) ON DELETE CASCADE,
+                name TEXT NOT NULL,
+                position INTEGER NOT NULL CHECK (position >= 0),
+                method TEXT NOT NULL,
+                url TEXT NOT NULL,
+                body_mode TEXT NOT NULL CHECK (
+                    body_mode IN ('none', 'json', 'xml', 'form_urlencoded', 'text', 'multipart')
+                )
+            ) STRICT;
+            CREATE TABLE request_bodies (
+                request_id TEXT NOT NULL REFERENCES requests(id) ON DELETE CASCADE,
+                mode TEXT NOT NULL CHECK (mode IN ('json', 'xml', 'text')),
+                content TEXT NOT NULL,
+                PRIMARY KEY (request_id, mode)
+            ) STRICT;
+            CREATE TABLE request_fields (
+                request_id TEXT NOT NULL REFERENCES requests(id) ON DELETE CASCADE,
+                section TEXT NOT NULL CHECK (
+                    section IN ('param', 'header', 'form_urlencoded', 'multipart')
+                ),
+                position INTEGER NOT NULL CHECK (position >= 0),
+                enabled INTEGER NOT NULL CHECK (enabled IN (0, 1)),
+                name TEXT NOT NULL,
+                value_kind TEXT NOT NULL DEFAULT 'text' CHECK (value_kind IN ('text', 'file')),
+                value ANY NOT NULL,
+                PRIMARY KEY (request_id, section, position),
+                CHECK (
+                    (value_kind = 'text' AND typeof(value) = 'text')
+                    OR (section = 'multipart' AND value_kind = 'file' AND typeof(value) = 'blob')
+                )
+            ) STRICT;
+            CREATE TABLE responses (
+                request_id TEXT PRIMARY KEY NOT NULL
+                    REFERENCES requests(id) ON DELETE CASCADE,
+                status INTEGER NOT NULL CHECK (status BETWEEN 100 AND 999),
+                reason TEXT NOT NULL,
+                elapsed_micros INTEGER NOT NULL CHECK (elapsed_micros >= 0),
+                body_size INTEGER NOT NULL CHECK (body_size >= 0),
+                body_kind TEXT NOT NULL CHECK (
+                    body_kind IN ('empty', 'json', 'plain', 'html')
+                ),
+                body_text TEXT,
+                truncated INTEGER NOT NULL CHECK (truncated IN (0, 1)),
+                headers_json TEXT NOT NULL DEFAULT '[]',
+                notices_json TEXT NOT NULL DEFAULT '[]',
+                CHECK (
+                    (body_kind = 'empty' AND body_text IS NULL AND truncated = 0)
+                    OR (body_kind != 'empty' AND body_text IS NOT NULL)
+                )
+            ) STRICT;
+            CREATE TABLE application_settings (
+                key TEXT PRIMARY KEY NOT NULL,
+                value TEXT NOT NULL
+            ) STRICT;
+            ",
+        )
+        .unwrap();
+    connection
+        .execute(
+            "INSERT INTO collections (id, name) VALUES (?1, 'Legacy')",
+            [SqlId::new(collection_id)],
+        )
+        .unwrap();
+    connection
+        .execute(
+            "INSERT INTO requests (id, collection_id, name, position, method, url, body_mode)
+             VALUES (?1, ?2, 'Status', 0, 'GET', 'https://example.com/status', 'none')",
+            params![SqlId::new(request_id), SqlId::new(collection_id)],
+        )
+        .unwrap();
+    connection
+        .execute(
+            "INSERT INTO responses (
+                request_id, status, reason, elapsed_micros, body_size,
+                body_kind, body_text, truncated, headers_json, notices_json
+             )
+             VALUES (?1, 200, 'OK', 42000, 11, 'json', '{\"ok\":true}', 0,
+                     '[[\"content-type\",\"application/json\"]]', '[]')",
+            [SqlId::new(request_id)],
+        )
+        .unwrap();
+}
+
 #[test]
 fn upgrades_legacy_responses_table_without_losing_saved_responses() {
     let path = env::temp_dir().join(format!(
@@ -1041,106 +1147,13 @@ fn upgrades_legacy_responses_table_without_losing_saved_responses() {
     ));
     let collection_id = Uuid::new_v4();
     let request_id = Uuid::new_v4();
-    {
-        let connection = Connection::open(&path).unwrap();
-        connection
-            .execute_batch(
-                "
-                PRAGMA foreign_keys = ON;
-                CREATE TABLE collections (
-                    id TEXT PRIMARY KEY NOT NULL,
-                    name TEXT NOT NULL
-                ) STRICT;
-                CREATE TABLE requests (
-                    id TEXT PRIMARY KEY NOT NULL,
-                    collection_id TEXT NOT NULL REFERENCES collections(id) ON DELETE CASCADE,
-                    name TEXT NOT NULL,
-                    position INTEGER NOT NULL CHECK (position >= 0),
-                    method TEXT NOT NULL,
-                    url TEXT NOT NULL,
-                    body_mode TEXT NOT NULL CHECK (
-                        body_mode IN ('none', 'json', 'xml', 'form_urlencoded', 'text', 'multipart')
-                    )
-                ) STRICT;
-                CREATE TABLE request_bodies (
-                    request_id TEXT NOT NULL REFERENCES requests(id) ON DELETE CASCADE,
-                    mode TEXT NOT NULL CHECK (mode IN ('json', 'xml', 'text')),
-                    content TEXT NOT NULL,
-                    PRIMARY KEY (request_id, mode)
-                ) STRICT;
-                CREATE TABLE request_fields (
-                    request_id TEXT NOT NULL REFERENCES requests(id) ON DELETE CASCADE,
-                    section TEXT NOT NULL CHECK (
-                        section IN ('param', 'header', 'form_urlencoded', 'multipart')
-                    ),
-                    position INTEGER NOT NULL CHECK (position >= 0),
-                    enabled INTEGER NOT NULL CHECK (enabled IN (0, 1)),
-                    name TEXT NOT NULL,
-                    value_kind TEXT NOT NULL DEFAULT 'text' CHECK (value_kind IN ('text', 'file')),
-                    value ANY NOT NULL,
-                    PRIMARY KEY (request_id, section, position),
-                    CHECK (
-                        (value_kind = 'text' AND typeof(value) = 'text')
-                        OR (section = 'multipart' AND value_kind = 'file' AND typeof(value) = 'blob')
-                    )
-                ) STRICT;
-                CREATE TABLE responses (
-                    request_id TEXT PRIMARY KEY NOT NULL
-                        REFERENCES requests(id) ON DELETE CASCADE,
-                    status INTEGER NOT NULL CHECK (status BETWEEN 100 AND 999),
-                    reason TEXT NOT NULL,
-                    elapsed_micros INTEGER NOT NULL CHECK (elapsed_micros >= 0),
-                    body_size INTEGER NOT NULL CHECK (body_size >= 0),
-                    body_kind TEXT NOT NULL CHECK (
-                        body_kind IN ('empty', 'json', 'plain', 'html')
-                    ),
-                    body_text TEXT,
-                    truncated INTEGER NOT NULL CHECK (truncated IN (0, 1)),
-                    headers_json TEXT NOT NULL DEFAULT '[]',
-                    notices_json TEXT NOT NULL DEFAULT '[]',
-                    CHECK (
-                        (body_kind = 'empty' AND body_text IS NULL AND truncated = 0)
-                        OR (body_kind != 'empty' AND body_text IS NOT NULL)
-                    )
-                ) STRICT;
-                CREATE TABLE application_settings (
-                    key TEXT PRIMARY KEY NOT NULL,
-                    value TEXT NOT NULL
-                ) STRICT;
-                ",
-            )
-            .unwrap();
-        connection
-            .execute(
-                "INSERT INTO collections (id, name) VALUES (?1, 'Legacy')",
-                [SqlId::new(collection_id)],
-            )
-            .unwrap();
-        connection
-            .execute(
-                "INSERT INTO requests (id, collection_id, name, position, method, url, body_mode)
-                 VALUES (?1, ?2, 'Status', 0, 'GET', 'https://example.com/status', 'none')",
-                params![SqlId::new(request_id), SqlId::new(collection_id)],
-            )
-            .unwrap();
-        connection
-            .execute(
-                "INSERT INTO responses (
-                    request_id, status, reason, elapsed_micros, body_size,
-                    body_kind, body_text, truncated, headers_json, notices_json
-                 )
-                 VALUES (?1, 200, 'OK', 42000, 11, 'json', '{\"ok\":true}', 0,
-                         '[[\"content-type\",\"application/json\"]]', '[]')",
-                [SqlId::new(request_id)],
-            )
-            .unwrap();
-    }
+    seed_legacy_responses_schema(&path, collection_id, request_id);
 
     let mut store = CollectionStore::open(&path).unwrap();
     let legacy = store.load_response(request_id).unwrap().unwrap();
     assert_eq!(legacy.status, 200);
     assert!(legacy.info.is_empty());
-    assert!(legacy.request_headers.is_empty());
+    assert_eq!(legacy.request_headers, Vec::<ResponseHeader>::new());
     assert_eq!(
         legacy.headers,
         vec![ResponseHeader {

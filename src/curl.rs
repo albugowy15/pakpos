@@ -10,23 +10,27 @@
 //! access belongs to request validation/runtime work, and HTTP behavior belongs
 //! to the network adapter.
 
-use std::{
-    borrow::{Borrow, Cow},
-    fmt,
-};
+use std::borrow::{Borrow, Cow};
+
+use thiserror::Error;
 
 use crate::models::{
-    KeyValue, Method, MultipartField, MultipartValue, Request, RequestBody, parse_supported_method,
-    split_url_and_query_params,
+    KeyValue, Method, MultipartField, MultipartValue, Request, RequestBody, ValidationError,
+    parse_supported_method, split_url_and_query_params,
 };
 
+/// Result of parsing a cURL command into a native [`Request`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CurlImport {
+    /// Parsed Pakpos request.
     pub request: Request,
+    /// Non-fatal warnings describing harmless presentation differences or ignored flags.
     pub warnings: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Errors produced when importing from or exporting to cURL syntax.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("{0}")]
 pub struct CurlError(String);
 
 impl CurlError {
@@ -35,22 +39,34 @@ impl CurlError {
     }
 }
 
-impl fmt::Display for CurlError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.0)
+impl From<ValidationError> for CurlError {
+    fn from(error: ValidationError) -> Self {
+        Self(error.to_string())
     }
 }
 
-impl std::error::Error for CurlError {}
-
+/// Converts a Pakpos [`Request`] into a shell-quoted `curl` command string.
+///
+/// # Errors
+///
+/// Returns [`CurlError`] if `request` fails send-time validation or URL resolution.
+///
+/// # Examples
+///
+/// ```
+/// use pakpos::{curl::to_command, models::Request};
+///
+/// let request = Request {
+///     url: "https://api.example.com/health".to_owned(),
+///     ..Request::default()
+/// };
+/// let command = to_command(&request).unwrap();
+/// assert!(command.contains("https://api.example.com/health"));
+/// ```
 pub fn to_command(request: impl Borrow<Request>) -> Result<String, CurlError> {
     let request = request.borrow();
-    request
-        .check(true)
-        .map_err(|error| CurlError::new(error.to_string()))?;
-    let resolved_url = request
-        .resolved_url()
-        .map_err(|error| CurlError::new(error.to_string()))?;
+    request.check(true)?;
+    let resolved_url = request.resolved_url()?;
     let mut command = format!("curl --request {} --url ", request.method);
     shell_quote_into(&mut command, resolved_url.as_ref());
 
@@ -123,6 +139,34 @@ pub fn to_command(request: impl Borrow<Request>) -> Result<String, CurlError> {
     Ok(command)
 }
 
+#[derive(Default)]
+struct ParsedCurlArgs<'a> {
+    method: Option<Method>,
+    url: Option<String>,
+    headers: Vec<KeyValue>,
+    data_parts: Vec<&'a str>,
+    multipart_fields: Vec<MultipartField>,
+    json_option: bool,
+    warnings: Vec<String>,
+}
+
+/// Parses a `curl` command string into a Pakpos [`Request`] without invoking a shell.
+///
+/// # Errors
+///
+/// Returns [`CurlError`] if shell quoting is invalid, the input does not start
+/// with `curl`, an unsupported/unsafe flag (such as `--insecure`) is present,
+/// data and multipart options are mixed, or the resulting request fails validation.
+///
+/// # Examples
+///
+/// ```
+/// use pakpos::{curl::from_command, models::Method};
+///
+/// let imported = from_command("curl -X POST https://api.example.com/items -d '{\"ok\":true}'").unwrap();
+/// assert_eq!(imported.request.method, Method::POST);
+/// assert_eq!(imported.request.url, "https://api.example.com/items");
+/// ```
 pub fn from_command(command: &str) -> Result<CurlImport, CurlError> {
     let normalized = remove_line_continuations(command);
     // Tokenization reproduces shell quoting rules without giving pasted text an
@@ -141,20 +185,58 @@ pub fn from_command(command: &str) -> Result<CurlImport, CurlError> {
         return Err(CurlError::new("The pasted text must start with curl."));
     }
 
-    let mut method = None;
-    let mut url = None;
-    let mut headers = Vec::new();
-    let mut data_parts = Vec::new();
-    let mut multipart_fields = Vec::new();
-    let mut json_option = false;
-    let mut warnings = Vec::new();
-    let mut index = 1;
+    let mut parsed = parse_curl_arguments(&arguments[1..])?;
+    let raw_url = parsed
+        .url
+        .ok_or_else(|| CurlError::new("The cURL command does not contain a URL."))?;
+    let (url, params) = split_url_and_query_params(&raw_url);
+    if !parsed.data_parts.is_empty() && !parsed.multipart_fields.is_empty() {
+        return Err(CurlError::new(
+            "Pakpos cannot import a cURL command that mixes data and multipart form options.",
+        ));
+    }
+    if parsed.json_option {
+        add_header_if_missing(&mut parsed.headers, "Content-Type", "application/json");
+        add_header_if_missing(&mut parsed.headers, "Accept", "application/json");
+    }
+
+    let body = build_curl_body(
+        &parsed.data_parts,
+        parsed.multipart_fields,
+        &parsed.headers,
+        parsed.json_option,
+    )?;
+    let inferred_method = if matches!(body, RequestBody::None) {
+        Method::GET
+    } else {
+        Method::POST
+    };
+    let request = Request {
+        method: parsed.method.unwrap_or(inferred_method),
+        url,
+        params,
+        headers: parsed.headers,
+        body,
+    };
+    // Imported file references may no longer exist on this machine. Preserve
+    // them for user reselection and defer filesystem validation until sending.
+    request.check(false)?;
+
+    Ok(CurlImport {
+        request,
+        warnings: parsed.warnings,
+    })
+}
+
+fn parse_curl_arguments(arguments: &[String]) -> Result<ParsedCurlArgs<'_>, CurlError> {
+    let mut parsed = ParsedCurlArgs::default();
+    let mut index = 0;
     let mut options_ended = false;
 
     while index < arguments.len() {
         let argument = &arguments[index];
         if options_ended {
-            set_url(&mut url, argument)?;
+            set_url(&mut parsed.url, argument)?;
             index += 1;
             continue;
         }
@@ -167,169 +249,171 @@ pub fn from_command(command: &str) -> Result<CurlImport, CurlError> {
         if argument.starts_with("--")
             && let Some((option, value)) = argument.split_once('=')
         {
-            match option {
-                "--request" => method = Some(parse_method(value)?),
-                "--url" => set_url(&mut url, value)?,
-                "--header" => headers.push(parse_header(value)?),
-                "--data" | "--data-ascii" | "--data-raw" | "--data-binary" => {
-                    data_parts.push(parse_inline_data(value, option)?)
-                }
-                "--form" => multipart_fields.push(parse_form(value, false)?),
-                "--form-string" => multipart_fields.push(parse_form(value, true)?),
-                "--json" => {
-                    json_option = true;
-                    data_parts.push(parse_inline_data(value, option)?);
-                }
-                _ => handle_long_flag(option, &mut warnings)?,
-            }
+            apply_long_option_value(option, value, &mut parsed)?;
             index += 1;
             continue;
         }
 
-        match argument.as_str() {
-            "-X" | "--request" => {
-                let value = next_value(&arguments, &mut index, argument)?;
-                method = Some(parse_method(value)?);
-            }
-            "--url" => {
-                let value = next_value(&arguments, &mut index, argument)?;
-                set_url(&mut url, value)?;
-            }
-            "-H" | "--header" => {
-                let value = next_value(&arguments, &mut index, argument)?;
-                headers.push(parse_header(value)?);
-            }
-            "-d" | "--data" | "--data-ascii" | "--data-raw" | "--data-binary" => {
-                let value = next_value(&arguments, &mut index, argument)?;
-                data_parts.push(parse_inline_data(value, argument)?);
-            }
-            "--json" => {
-                let value = next_value(&arguments, &mut index, argument)?;
-                json_option = true;
-                data_parts.push(parse_inline_data(value, argument)?);
-            }
-            "-I" | "--head" => method = Some(Method::HEAD),
-            "-L" | "--location" => warnings.push(
-                "Ignored --location; Pakpos displays redirect responses without following them."
-                    .to_owned(),
-            ),
-            "-s" | "--silent" | "-S" | "--show-error" | "--compressed" | "--globoff"
-            | "--include" | "--fail" | "--fail-with-body" | "-v" | "--verbose" => {}
-            "-k" | "--insecure" => {
-                return Err(CurlError::new(
-                    "Pakpos always verifies HTTPS certificates. Remove --insecure before pasting.",
-                ));
-            }
-            "-F" | "--form" => {
-                let value = next_value(&arguments, &mut index, argument)?;
-                multipart_fields.push(parse_form(value, false)?);
-            }
-            "--form-string" => {
-                let value = next_value(&arguments, &mut index, argument)?;
-                multipart_fields.push(parse_form(value, true)?);
-            }
-            "--data-urlencode" | "-G" | "--get" | "-u" | "--user" | "-b" | "--cookie" | "-A"
-            | "--user-agent" | "-e" | "--referer" | "-K" | "--config" | "--connect-timeout"
-            | "-m" | "--max-time" | "--proxy" | "-x" | "--cert" | "--key" => {
-                return Err(unsupported_option(argument));
-            }
-            value if value.starts_with("-X") && value.len() > 2 => {
-                method = Some(parse_method(&value[2..])?);
-            }
-            value if value.starts_with("-H") && value.len() > 2 => {
-                headers.push(parse_header(&value[2..])?);
-            }
-            value if value.starts_with("-d") && value.len() > 2 => {
-                data_parts.push(parse_inline_data(&value[2..], "-d")?);
-            }
-            value if value.starts_with("-F") && value.len() > 2 => {
-                multipart_fields.push(parse_form(&value[2..], false)?);
-            }
-            value if value.starts_with('-') => return Err(unsupported_option(value)),
-            value => set_url(&mut url, value)?,
-        }
+        apply_curl_argument(arguments, &mut index, &mut parsed)?;
         index += 1;
     }
 
-    let raw_url = url.ok_or_else(|| CurlError::new("The cURL command does not contain a URL."))?;
-    let (url, params) = split_url_and_query_params(&raw_url);
-    if !data_parts.is_empty() && !multipart_fields.is_empty() {
-        return Err(CurlError::new(
-            "Pakpos cannot import a cURL command that mixes data and multipart form options.",
-        ));
-    }
-    if json_option {
-        add_header_if_missing(&mut headers, "Content-Type", "application/json");
-        add_header_if_missing(&mut headers, "Accept", "application/json");
-    }
-    let body = if !multipart_fields.is_empty() {
-        RequestBody::Multipart(multipart_fields)
-    } else if data_parts.is_empty() {
-        RequestBody::None
-    } else {
-        let text = data_parts.join("&");
-        let content_type = headers
-            .iter()
-            .find(|header| header.enabled && header.name.eq_ignore_ascii_case("content-type"))
-            .map(|header| {
-                header
-                    .value
-                    .split(';')
-                    .next()
-                    .unwrap_or_default()
-                    .trim()
-                    .to_ascii_lowercase()
-            });
-        let is_json = json_option
-            || content_type
-                .as_deref()
-                .is_some_and(|value| value == "application/json" || value.ends_with("+json"))
-            || (content_type.is_none() && crate::models::validate_json(&text).is_ok());
-        if is_json {
-            crate::models::validate_json(&text).map_err(|error| {
-                CurlError::new(format!(
-                    "The JSON body is invalid at line {}, column {}: {error}",
-                    error.line(),
-                    error.column()
-                ))
-            })?;
-            RequestBody::Json(text)
-        } else if content_type.as_deref().is_some_and(is_xml_media_type) {
-            RequestBody::Xml(text)
-        } else if content_type.as_deref() == Some("text/plain") {
-            RequestBody::Text(text)
-        } else if content_type.as_deref() == Some("application/x-www-form-urlencoded")
-            || content_type.is_none()
-        {
-            RequestBody::FormUrlEncoded(
-                url::form_urlencoded::parse(text.as_bytes())
-                    .map(|(name, value)| KeyValue::enabled(name, value))
-                    .collect(),
-            )
-        } else {
-            RequestBody::Text(text)
+    Ok(parsed)
+}
+
+fn apply_long_option_value<'a>(
+    option: &str,
+    value: &'a str,
+    parsed: &mut ParsedCurlArgs<'a>,
+) -> Result<(), CurlError> {
+    match option {
+        "--request" => parsed.method = Some(parse_method(value)?),
+        "--url" => set_url(&mut parsed.url, value)?,
+        "--header" => parsed.headers.push(parse_header(value)?),
+        "--data" | "--data-ascii" | "--data-raw" | "--data-binary" => {
+            parsed.data_parts.push(parse_inline_data(value, option)?);
         }
-    };
+        "--form" => parsed.multipart_fields.push(parse_form(value, false)?),
+        "--form-string" => parsed.multipart_fields.push(parse_form(value, true)?),
+        "--json" => {
+            parsed.json_option = true;
+            parsed.data_parts.push(parse_inline_data(value, option)?);
+        }
+        _ => handle_long_flag(option, &mut parsed.warnings)?,
+    }
+    Ok(())
+}
 
-    let inferred_method = if matches!(body, RequestBody::None) {
-        Method::GET
+fn apply_curl_argument<'a>(
+    arguments: &'a [String],
+    index: &mut usize,
+    parsed: &mut ParsedCurlArgs<'a>,
+) -> Result<(), CurlError> {
+    let argument = &arguments[*index];
+    match argument.as_str() {
+        "-X" | "--request" => {
+            let value = next_value(arguments, index, argument)?;
+            parsed.method = Some(parse_method(value)?);
+        }
+        "--url" => {
+            let value = next_value(arguments, index, argument)?;
+            set_url(&mut parsed.url, value)?;
+        }
+        "-H" | "--header" => {
+            let value = next_value(arguments, index, argument)?;
+            parsed.headers.push(parse_header(value)?);
+        }
+        "-d" | "--data" | "--data-ascii" | "--data-raw" | "--data-binary" => {
+            let value = next_value(arguments, index, argument)?;
+            parsed.data_parts.push(parse_inline_data(value, argument)?);
+        }
+        "--json" => {
+            let value = next_value(arguments, index, argument)?;
+            parsed.json_option = true;
+            parsed.data_parts.push(parse_inline_data(value, argument)?);
+        }
+        "-I" | "--head" => parsed.method = Some(Method::HEAD),
+        "-L" | "--location" => parsed.warnings.push(
+            "Ignored --location; Pakpos displays redirect responses without following them."
+                .to_owned(),
+        ),
+        "-s" | "--silent" | "-S" | "--show-error" | "--compressed" | "--globoff" | "--include"
+        | "--fail" | "--fail-with-body" | "-v" | "--verbose" => {}
+        "-k" | "--insecure" => {
+            return Err(CurlError::new(
+                "Pakpos always verifies HTTPS certificates. Remove --insecure before pasting.",
+            ));
+        }
+        "-F" | "--form" => {
+            let value = next_value(arguments, index, argument)?;
+            parsed.multipart_fields.push(parse_form(value, false)?);
+        }
+        "--form-string" => {
+            let value = next_value(arguments, index, argument)?;
+            parsed.multipart_fields.push(parse_form(value, true)?);
+        }
+        "--data-urlencode" | "-G" | "--get" | "-u" | "--user" | "-b" | "--cookie" | "-A"
+        | "--user-agent" | "-e" | "--referer" | "-K" | "--config" | "--connect-timeout" | "-m"
+        | "--max-time" | "--proxy" | "-x" | "--cert" | "--key" => {
+            return Err(unsupported_option(argument));
+        }
+        value if value.starts_with("-X") && value.len() > 2 => {
+            parsed.method = Some(parse_method(&value[2..])?);
+        }
+        value if value.starts_with("-H") && value.len() > 2 => {
+            parsed.headers.push(parse_header(&value[2..])?);
+        }
+        value if value.starts_with("-d") && value.len() > 2 => {
+            parsed
+                .data_parts
+                .push(parse_inline_data(&value[2..], "-d")?);
+        }
+        value if value.starts_with("-F") && value.len() > 2 => {
+            parsed
+                .multipart_fields
+                .push(parse_form(&value[2..], false)?);
+        }
+        value if value.starts_with('-') => return Err(unsupported_option(value)),
+        value => set_url(&mut parsed.url, value)?,
+    }
+    Ok(())
+}
+
+fn build_curl_body(
+    data_parts: &[&str],
+    multipart_fields: Vec<MultipartField>,
+    headers: &[KeyValue],
+    json_option: bool,
+) -> Result<RequestBody, CurlError> {
+    if !multipart_fields.is_empty() {
+        return Ok(RequestBody::Multipart(multipart_fields));
+    }
+    if data_parts.is_empty() {
+        return Ok(RequestBody::None);
+    }
+
+    let text = data_parts.join("&");
+    let content_type = headers
+        .iter()
+        .find(|header| header.enabled && header.name.eq_ignore_ascii_case("content-type"))
+        .map(|header| {
+            header
+                .value
+                .split(';')
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase()
+        });
+    let is_json = json_option
+        || content_type
+            .as_deref()
+            .is_some_and(|value| value == "application/json" || value.ends_with("+json"))
+        || (content_type.is_none() && crate::models::validate_json(&text).is_ok());
+    if is_json {
+        crate::models::validate_json(&text).map_err(|error| {
+            CurlError::new(format!(
+                "The JSON body is invalid at line {}, column {}: {error}",
+                error.line(),
+                error.column()
+            ))
+        })?;
+        Ok(RequestBody::Json(text))
+    } else if content_type.as_deref().is_some_and(is_xml_media_type) {
+        Ok(RequestBody::Xml(text))
+    } else if content_type.as_deref() == Some("text/plain") {
+        Ok(RequestBody::Text(text))
+    } else if content_type.as_deref() == Some("application/x-www-form-urlencoded")
+        || content_type.is_none()
+    {
+        Ok(RequestBody::FormUrlEncoded(
+            url::form_urlencoded::parse(text.as_bytes())
+                .map(|(name, value)| KeyValue::enabled(name, value))
+                .collect(),
+        ))
     } else {
-        Method::POST
-    };
-    let request = Request {
-        method: method.unwrap_or(inferred_method),
-        url,
-        params,
-        headers,
-        body,
-    };
-    // Imported file references may no longer exist on this machine. Preserve
-    // them for user reselection and defer filesystem validation until sending.
-    request
-        .check(false)
-        .map_err(|error| CurlError::new(error.to_string()))?;
-
-    Ok(CurlImport { request, warnings })
+        Ok(RequestBody::Text(text))
+    }
 }
 
 fn is_xml_media_type(value: &str) -> bool {

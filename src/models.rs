@@ -18,11 +18,27 @@ use reqwest::{
     header::{HeaderName, HeaderValue},
 };
 use serde::Deserialize;
+use thiserror::Error;
 
 use crate::config::{
     DEFAULT_ACCEPT, DEFAULT_ACCEPT_ENCODING, DEFAULT_USER_AGENT, SUPPORTED_METHODS,
 };
 
+/// Parses an HTTP method string and verifies it is in [`SUPPORTED_METHODS`].
+///
+/// # Errors
+///
+/// Returns [`ValidationError::UnsupportedMethod`] if `value` is not a valid
+/// HTTP method or is not supported by Pakpos.
+///
+/// # Examples
+///
+/// ```
+/// use pakpos::models::{Method, parse_supported_method};
+///
+/// assert_eq!(parse_supported_method("POST"), Ok(Method::POST));
+/// assert!(parse_supported_method("TRACE").is_err());
+/// ```
 pub fn parse_supported_method(value: &str) -> Result<Method, ValidationError> {
     value
         .parse::<Method>()
@@ -34,12 +50,17 @@ pub fn parse_supported_method(value: &str) -> Result<Method, ValidationError> {
 /// An enabled/disabled key-value row shared by query params, HTTP headers, and URL-encoded form fields.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct KeyValue {
+    /// Whether this row is included when sending or exporting the request.
     pub enabled: bool,
+    /// Parameter, header, or form field name.
     pub name: String,
+    /// Parameter, header, or form field value.
     pub value: String,
 }
 
 impl KeyValue {
+    /// Creates an enabled key-value row.
+    #[must_use]
     pub fn enabled(name: impl Into<String>, value: impl Into<String>) -> Self {
         Self {
             enabled: true,
@@ -61,18 +82,26 @@ impl KeyValue {
     }
 }
 
+/// Discriminant identifying the active [`RequestBody`] mode.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum BodyMode {
+    /// No request body.
     #[default]
     None,
+    /// Raw JSON text body (`application/json`).
     Json,
+    /// Raw XML text body (`application/xml`).
     Xml,
+    /// URL-encoded form key-value pairs (`application/x-www-form-urlencoded`).
     FormUrlEncoded,
+    /// Multipart form fields including text and file parts (`multipart/form-data`).
     Multipart,
+    /// Raw plain-text body (`text/plain`).
     Text,
 }
 
 impl BodyMode {
+    /// All body modes in UI presentation order.
     pub const ALL: [Self; 6] = [
         Self::None,
         Self::Json,
@@ -82,6 +111,8 @@ impl BodyMode {
         Self::Text,
     ];
 
+    /// Returns the stable SQLite storage identifier for this body mode.
+    #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::None => "none",
@@ -93,6 +124,8 @@ impl BodyMode {
         }
     }
 
+    /// Parses a SQLite body-mode identifier back into a [`BodyMode`].
+    #[must_use]
     pub fn parse(value: &str) -> Option<Self> {
         match value {
             "none" => Some(Self::None),
@@ -105,6 +138,8 @@ impl BodyMode {
         }
     }
 
+    /// Returns the human-readable UI label for this body mode.
+    #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
             Self::None => "None",
@@ -116,12 +151,15 @@ impl BodyMode {
         }
     }
 
+    /// Returns the [`BodyMode`] corresponding to `body`.
+    #[must_use]
     pub const fn from_body(body: &RequestBody) -> Self {
         body.mode()
     }
 
     /// Default `Content-Type` header value sent when a request body mode has a
     /// static media type and no manual `Content-Type` header is configured.
+    #[must_use]
     pub const fn default_content_type(self) -> Option<&'static str> {
         match self {
             Self::None | Self::Multipart => None,
@@ -141,14 +179,18 @@ impl BodyMode {
 /// `pakpos` and cannot be overridden.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DefaultHeader {
+    /// Canonical header name.
     pub name: &'static str,
+    /// Automatic header value.
     pub value: &'static str,
+    /// Whether an enabled user header overrides this default.
     pub overridden: bool,
 }
 
 /// Computes the default HTTP headers Pakpos will automatically send for a
 /// request with `body_mode`, marking overridable entries as `overridden` when
 /// an enabled user header already supplies that header name (case-insensitively).
+#[must_use]
 pub fn default_headers<'a>(
     body_mode: BodyMode,
     enabled_header_names: impl IntoIterator<Item = &'a str>,
@@ -208,18 +250,27 @@ pub fn default_headers<'a>(
     headers
 }
 
+/// Request payload variants supported by Pakpos.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum RequestBody {
+    /// No body sent.
     #[default]
     None,
+    /// Raw JSON source text.
     Json(String),
+    /// Raw XML source text.
     Xml(String),
+    /// URL-encoded form key-value rows.
     FormUrlEncoded(Vec<KeyValue>),
+    /// Raw plain-text payload.
     Text(String),
+    /// Multipart form fields containing text values or local file paths.
     Multipart(Vec<MultipartField>),
 }
 
 impl RequestBody {
+    /// Returns the [`BodyMode`] discriminant for this request body.
+    #[must_use]
     pub const fn mode(&self) -> BodyMode {
         match self {
             Self::None => BodyMode::None,
@@ -232,20 +283,29 @@ impl RequestBody {
     }
 }
 
+/// Value stored in a single multipart form field.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MultipartValue {
+    /// UTF-8 text field value.
     Text(String),
+    /// Local filesystem path streamed during upload.
     File(PathBuf),
 }
 
+/// A single row in a `multipart/form-data` request body.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MultipartField {
+    /// Whether this field is included when sending or exporting the request.
     pub enabled: bool,
+    /// Form part field name.
     pub name: String,
+    /// Text value or local file path.
     pub value: MultipartValue,
 }
 
 impl MultipartField {
+    /// Creates an enabled text multipart field.
+    #[must_use]
     pub fn text(name: impl Into<String>, value: impl Into<String>) -> Self {
         Self {
             enabled: true,
@@ -254,6 +314,8 @@ impl MultipartField {
         }
     }
 
+    /// Creates an enabled file multipart field.
+    #[must_use]
     pub fn file(name: impl Into<String>, path: impl Into<PathBuf>) -> Self {
         Self {
             enabled: true,
@@ -274,16 +336,22 @@ impl MultipartField {
 /// A request as edited and persisted by Pakpos.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Request {
+    /// HTTP method (`GET`, `POST`, `PUT`, `PATCH`, `DELETE`, or `HEAD`).
     pub method: Method,
+    /// Base URL as entered by the user.
     pub url: String,
+    /// Ordered query parameter rows appended on send/export when enabled.
     pub params: Vec<KeyValue>,
+    /// Ordered HTTP header rows.
     pub headers: Vec<KeyValue>,
+    /// Active request body payload.
     pub body: RequestBody,
 }
 
 impl Request {
     /// Returns the default headers Pakpos sends for this request alongside
     /// whether each one is overridden by an enabled header row.
+    #[must_use]
     pub fn default_headers(&self) -> Vec<DefaultHeader> {
         default_headers(
             self.body.mode(),
@@ -294,6 +362,29 @@ impl Request {
         )
     }
 
+    /// Validates this request and normalizes it in place for HTTP execution.
+    ///
+    /// Trims leading/trailing whitespace from `url` and strips disabled or
+    /// blank placeholder rows without cloning large request bodies.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ValidationError`] if the method, URL, enabled query params,
+    /// enabled headers, JSON syntax, or multipart file paths are invalid.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use pakpos::models::{KeyValue, Request};
+    ///
+    /// let request = Request {
+    ///     url: "  https://example.com/items  ".to_owned(),
+    ///     params: vec![KeyValue::enabled("page", "1")],
+    ///     ..Request::default()
+    /// };
+    /// let validated = request.validated().unwrap();
+    /// assert_eq!(validated.url, "https://example.com/items");
+    /// ```
     pub fn validated(mut self) -> Result<Self, ValidationError> {
         self.check(true)?;
         // Trim in place so validating a large request does not clone its URL or
@@ -320,6 +411,11 @@ impl Request {
     ///
     /// When no query parameters are active, returns the trimmed URL verbatim
     /// without rewriting existing query encoding or allocating.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ValidationError`] if the URL is missing, malformed, uses an
+    /// unsupported scheme, or an enabled query parameter is missing a name.
     pub fn resolved_url(&self) -> Result<Cow<'_, str>, ValidationError> {
         let entered_url = self.url.trim();
         let mut parsed = parse_validated_url(entered_url)?;
@@ -384,7 +480,10 @@ impl Request {
         }
 
         match &self.body {
-            RequestBody::None => {}
+            RequestBody::None
+            | RequestBody::Xml(_)
+            | RequestBody::FormUrlEncoded(_)
+            | RequestBody::Text(_) => {}
             RequestBody::Json(text) => {
                 if text.trim().is_empty() {
                     return Err(ValidationError::EmptyJsonBody);
@@ -395,7 +494,6 @@ impl Request {
                     message: error.to_string(),
                 })?;
             }
-            RequestBody::Xml(_) | RequestBody::FormUrlEncoded(_) | RequestBody::Text(_) => {}
             RequestBody::Multipart(fields) => {
                 if self.headers.iter().any(|header| {
                     header.enabled
@@ -500,6 +598,18 @@ pub(crate) fn validate_json(text: &str) -> Result<(), serde_json::Error> {
 ///
 /// Keep object order, duplicate keys, number spellings, and string escapes intact
 /// so formatting cannot change the request's data.
+///
+/// # Errors
+///
+/// Returns `serde_json::Error` if `text` is not syntactically valid JSON.
+///
+/// # Examples
+///
+/// ```
+/// use pakpos::models::format_json;
+///
+/// assert_eq!(format_json(r#"{"z":1,"a":2}"#, 2).unwrap(), "{\n  \"z\": 1,\n  \"a\": 2\n}");
+/// ```
 pub fn format_json(text: &str, indent_width: usize) -> Result<String, serde_json::Error> {
     validate_json(text)?;
     let indent = " ".repeat(indent_width);
@@ -530,10 +640,7 @@ pub fn format_json(text: &str, indent_width: usize) -> Result<String, serde_json
             '{' | '[' => {
                 formatted.push(character);
                 depth += 1;
-                while characters
-                    .peek()
-                    .is_some_and(|next| next.is_ascii_whitespace())
-                {
+                while characters.peek().is_some_and(char::is_ascii_whitespace) {
                     characters.next();
                 }
                 if !matches!(characters.peek(), Some('}' | ']')) {
@@ -612,111 +719,106 @@ impl<'de> serde::de::Visitor<'de> for ValidJson {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Validation errors returned when checking or normalizing a [`Request`].
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ValidationError {
+    /// The request URL is empty or whitespace only.
+    #[error("Enter an HTTP or HTTPS URL.")]
     MissingUrl,
+    /// The request URL failed parsing or lacked a host.
+    #[error("The URL is invalid: {reason}.")]
     InvalidUrl {
+        /// Details from URL parsing.
         reason: String,
     },
+    /// The request URL uses a scheme other than `http` or `https`.
+    #[error("The URL scheme ‘{0}’ is not supported. Use http:// or https://.")]
     UnsupportedScheme(String),
+    /// The HTTP method is outside [`SUPPORTED_METHODS`].
+    #[error("The request method ‘{0}’ is not supported.")]
     UnsupportedMethod(String),
+    /// An enabled query parameter has a value without a name.
+    #[error("Param row {row} needs a name.")]
     MissingParamName {
+        /// 1-based row index in [`Request::params`].
         row: usize,
     },
+    /// An enabled header row has a value without a name.
+    #[error("Header row {row} needs a name.")]
     MissingHeaderName {
+        /// 1-based row index in [`Request::headers`].
         row: usize,
     },
+    /// An enabled header row has an invalid HTTP header token name.
+    #[error("Header row {row} has an invalid name.")]
     InvalidHeaderName {
+        /// 1-based row index in [`Request::headers`].
         row: usize,
     },
+    /// An enabled header row contains CR or LF characters.
+    #[error("Header row {row} contains a line break.")]
     HeaderContainsNewline {
+        /// 1-based row index in [`Request::headers`].
         row: usize,
     },
+    /// An enabled header row contains bytes disallowed in an HTTP header value.
+    #[error("Header row {row} has an invalid value.")]
     InvalidHeaderValue {
+        /// 1-based row index in [`Request::headers`].
         row: usize,
     },
+    /// A JSON body mode was selected without any JSON content.
+    #[error("Enter a JSON body or select None.")]
     EmptyJsonBody,
+    /// A JSON body failed syntax validation.
+    #[error("The JSON body is invalid at line {line}, column {column}: {message}")]
     InvalidJson {
+        /// 1-based line number of the JSON error.
         line: usize,
+        /// 1-based column number of the JSON error.
         column: usize,
+        /// Parser diagnostic message.
         message: String,
     },
+    /// An enabled multipart row has a value without a field name.
+    #[error("Multipart row {row} needs a field name.")]
     MissingMultipartName {
+        /// 1-based row index in [`RequestBody::Multipart`].
         row: usize,
     },
+    /// An enabled multipart field name contains a CR or LF character.
+    #[error("Multipart row {row} has a line break in its name.")]
     MultipartNameContainsNewline {
+        /// 1-based row index in [`RequestBody::Multipart`].
         row: usize,
     },
+    /// An enabled file multipart row has no file path selected.
+    #[error("Multipart row {row} needs a file.")]
     MissingMultipartFile {
+        /// 1-based row index in [`RequestBody::Multipart`].
         row: usize,
     },
+    /// A selected multipart file does not exist, is not a regular file, or cannot be opened.
+    #[error("The file in multipart row {row} cannot be read ({}): {reason}.", path.display())]
     UnreadableMultipartFile {
+        /// 1-based row index in [`RequestBody::Multipart`].
         row: usize,
+        /// Path that failed validation.
         path: PathBuf,
+        /// Reason the file could not be read.
         reason: String,
     },
+    /// An enabled `User-Agent` header attempted to override Pakpos's fixed default.
+    #[error(
+        "Remove the manual User-Agent header. Pakpos always sends User-Agent: {DEFAULT_USER_AGENT}."
+    )]
     ManualUserAgent,
+    /// An enabled `Content-Type` header conflicts with a multipart request body.
+    #[error(
+        "Remove the manual Content-Type header. Pakpos generates the multipart boundary automatically."
+    )]
     MultipartContentType,
 }
-
-impl fmt::Display for ValidationError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::MissingUrl => formatter.write_str("Enter an HTTP or HTTPS URL."),
-            Self::InvalidUrl { reason } => write!(formatter, "The URL is invalid: {reason}."),
-            Self::UnsupportedScheme(scheme) => write!(
-                formatter,
-                "The URL scheme ‘{scheme}’ is not supported. Use http:// or https://."
-            ),
-            Self::UnsupportedMethod(method) => {
-                write!(formatter, "The request method ‘{method}’ is not supported.")
-            }
-            Self::MissingParamName { row } => write!(formatter, "Param row {row} needs a name."),
-            Self::MissingHeaderName { row } => write!(formatter, "Header row {row} needs a name."),
-            Self::InvalidHeaderName { row } => {
-                write!(formatter, "Header row {row} has an invalid name.")
-            }
-            Self::HeaderContainsNewline { row } => {
-                write!(formatter, "Header row {row} contains a line break.")
-            }
-            Self::InvalidHeaderValue { row } => {
-                write!(formatter, "Header row {row} has an invalid value.")
-            }
-            Self::EmptyJsonBody => formatter.write_str("Enter a JSON body or select None."),
-            Self::InvalidJson {
-                line,
-                column,
-                message,
-            } => write!(
-                formatter,
-                "The JSON body is invalid at line {line}, column {column}: {message}"
-            ),
-            Self::MissingMultipartName { row } => {
-                write!(formatter, "Multipart row {row} needs a field name.")
-            }
-            Self::MultipartNameContainsNewline { row } => {
-                write!(formatter, "Multipart row {row} has a line break in its name.")
-            }
-            Self::MissingMultipartFile { row } => {
-                write!(formatter, "Multipart row {row} needs a file.")
-            }
-            Self::UnreadableMultipartFile { row, path, reason } => write!(
-                formatter,
-                "The file in multipart row {row} cannot be read ({}): {reason}.",
-                path.display()
-            ),
-            Self::ManualUserAgent => write!(
-                formatter,
-                "Remove the manual User-Agent header. Pakpos always sends User-Agent: {DEFAULT_USER_AGENT}."
-            ),
-            Self::MultipartContentType => formatter.write_str(
-                "Remove the manual Content-Type header. Pakpos generates the multipart boundary automatically.",
-            ),
-        }
-    }
-}
-
-impl std::error::Error for ValidationError {}
 
 #[cfg(test)]
 mod tests {
@@ -1026,7 +1128,7 @@ mod tests {
             KeyValue::enabled("tag", "first"),
             KeyValue {
                 enabled: false,
-                name: "".to_owned(),
+                name: String::new(),
                 value: "ignored-disabled-without-name".to_owned(),
             },
             KeyValue::enabled("   ", ""),

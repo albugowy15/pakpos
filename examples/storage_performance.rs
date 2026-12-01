@@ -78,8 +78,48 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+enum MeasurementScenario {
+    List,
+    Open,
+    Select,
+    Save(CollectionRequest),
+}
+
+impl MeasurementScenario {
+    fn parse(
+        scenario: &str,
+        store: &mut CollectionStore,
+        request_id: Uuid,
+    ) -> Result<Self, StorageError> {
+        match scenario {
+            "list" => Ok(Self::List),
+            "open" => Ok(Self::Open),
+            "select" => Ok(Self::Select),
+            "save" => {
+                let mut request = store.load_request(request_id)?;
+                Arc::make_mut(&mut request.request)
+                    .url
+                    .push_str("?profiled-save=1");
+                Ok(Self::Save(request))
+            }
+            _ => Err(StorageError::InvalidData {
+                message: format!("unknown measurement scenario {scenario:?}"),
+            }),
+        }
+    }
+
+    const fn label(&self) -> &'static str {
+        match self {
+            Self::List => "List 100 collections",
+            Self::Open => "Open 1,000-request collection",
+            Self::Select => "Select one request",
+            Self::Save(_) => "Save one edited request",
+        }
+    }
+}
+
 fn run_measurement(arguments: &[std::ffi::OsString]) -> Result<(), Box<dyn std::error::Error>> {
-    let scenario = arguments.get(2).and_then(|value| value.to_str()).ok_or(
+    let scenario_arg = arguments.get(2).and_then(|value| value.to_str()).ok_or(
         "usage: storage_performance --measure <scenario> <database> <collection-id> <request-id>",
     )?;
     let database = Path::new(arguments.get(3).ok_or("missing database path")?);
@@ -87,29 +127,18 @@ fn run_measurement(arguments: &[std::ffi::OsString]) -> Result<(), Box<dyn std::
     let request_id = parse_uuid(arguments.get(5), "request")?;
     let mut store = CollectionStore::open(database)?;
 
-    let prepared_request = if scenario == "save" {
-        let mut request = store.load_request(request_id)?;
-        Arc::make_mut(&mut request.request)
-            .url
-            .push_str("?profiled-save=1");
-        Some(request)
-    } else {
-        None
-    };
+    let scenario = MeasurementScenario::parse(scenario_arg, &mut store, request_id)?;
 
     let baseline_rss = memory_kib("VmRSS:")?;
     let started = Instant::now();
-    let profile = store.profile(|store| match scenario {
-        "list" => Ok(store.list_collections()?.len()),
-        "open" => Ok(store.list_requests(collection_id)?.len()),
-        "select" => {
+    let profile = store.profile(|store| match &scenario {
+        MeasurementScenario::List => Ok(store.list_collections()?.len()),
+        MeasurementScenario::Open => Ok(store.list_requests(collection_id)?.len()),
+        MeasurementScenario::Select => {
             let _request = store.load_request(request_id)?;
             Ok(1)
         }
-        "save" => {
-            let request = prepared_request
-                .as_ref()
-                .expect("save request was prepared");
+        MeasurementScenario::Save(request) => {
             store.save_collection(
                 &CollectionSummary {
                     id: collection_id,
@@ -121,9 +150,6 @@ fn run_measurement(arguments: &[std::ffi::OsString]) -> Result<(), Box<dyn std::
             )?;
             Ok(1)
         }
-        _ => Err(StorageError::InvalidData {
-            message: format!("unknown measurement scenario {scenario:?}"),
-        }),
     })?;
     let elapsed = started.elapsed();
     let settled_rss = memory_kib("VmRSS:")?;
@@ -131,7 +157,7 @@ fn run_measurement(arguments: &[std::ffi::OsString]) -> Result<(), Box<dyn std::
 
     println!(
         "| {} | {} | {:.3} ms | {} | {} | {} | {} |",
-        scenario_label(scenario),
+        scenario.label(),
         profile.statement_count,
         elapsed.as_secs_f64() * 1_000.0,
         format_kib(baseline_rss),
@@ -155,16 +181,6 @@ fn parse_uuid(
     Ok(Uuid::parse_str(value)?)
 }
 
-fn scenario_label(scenario: &str) -> &'static str {
-    match scenario {
-        "list" => "List 100 collections",
-        "open" => "Open 1,000-request collection",
-        "select" => "Select one request",
-        "save" => "Save one edited request",
-        _ => "Unknown",
-    }
-}
-
 fn memory_kib(field: &str) -> Result<u64, Box<dyn std::error::Error>> {
     let status = fs::read_to_string("/proc/self/status")?;
     let line = status
@@ -179,7 +195,9 @@ fn memory_kib(field: &str) -> Result<u64, Box<dyn std::error::Error>> {
 }
 
 fn format_kib(kib: u64) -> String {
-    format!("{:.1} MiB", kib as f64 / 1024.0)
+    #[expect(clippy::cast_precision_loss, reason = "display-only MiB formatting")]
+    let mib = kib as f64 / 1024.0;
+    format!("{mib:.1} MiB")
 }
 
 struct Fixture {
@@ -215,7 +233,7 @@ impl Fixture {
                 CollectionRequest::new(
                     collection.id,
                     format!("Request {index:04}"),
-                    index as u32,
+                    u32::try_from(index).unwrap_or(u32::MAX),
                     Request {
                         method: Method::POST,
                         url: format!("https://example.invalid/items/{index}"),

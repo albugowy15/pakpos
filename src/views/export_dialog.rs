@@ -68,6 +68,83 @@ impl ExportCollectionDialogView {
             cx.notify();
         }
     }
+    fn render_format_section(&self, cx: &Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let spacing = theme.spacing_tokens();
+        let muted_fg = theme.muted_foreground;
+        let selected_format_index = ExportFormat::ALL
+            .iter()
+            .position(|format| *format == self.format)
+            .unwrap_or(0);
+        let format_entity = cx.entity().downgrade();
+
+        v_flex().gap(spacing.sm).child(Label::new("Format")).child(
+            RadioGroup::vertical("export-format-group")
+                .selected_index(Some(selected_format_index))
+                .on_click(move |index, _, cx| {
+                    if let Some(&chosen) = ExportFormat::ALL.get(*index) {
+                        let _ = format_entity.update(cx, |this, cx| {
+                            this.set_format(chosen, cx);
+                        });
+                    }
+                })
+                .children(ExportFormat::ALL.into_iter().map(|format| {
+                    Radio::new(format.label()).label(format.label()).child(
+                        div()
+                            .text_xs()
+                            .text_color(muted_fg)
+                            .child(format.description()),
+                    )
+                })),
+        )
+    }
+
+    fn render_encoding_section(&self, cx: &Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let spacing = theme.spacing_tokens();
+        let muted_fg = theme.muted_foreground;
+        let selected_encoding_index = match self.effective_encoding() {
+            TextEncoding::Json => 0,
+            TextEncoding::Yaml => 1,
+        };
+        let supports_yaml = self.format.supports_yaml();
+        let encoding_entity = cx.entity().downgrade();
+
+        v_flex()
+            .gap(spacing.xs)
+            .child(Label::new("File encoding"))
+            .child(
+                TabBar::new("export-encoding-tabs")
+                    .segmented()
+                    .selected_index(selected_encoding_index)
+                    .on_click(move |index, _, cx| {
+                        let chosen = match *index {
+                            1 => TextEncoding::Yaml,
+                            _ => TextEncoding::Json,
+                        };
+                        let _ = encoding_entity.update(cx, |this, cx| {
+                            this.set_encoding(chosen, cx);
+                        });
+                    })
+                    .child(Tab::new().label("JSON").aria_label("Export as JSON"))
+                    .child(
+                        Tab::new()
+                            .label("YAML")
+                            .aria_label("Export as YAML")
+                            .disabled(!supports_yaml),
+                    ),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(muted_fg)
+                    .child(if supports_yaml {
+                        "Choose JSON or YAML for the exported OpenAPI document."
+                    } else {
+                        "Postman Collection v2.1 files are always exported as JSON."
+                    }),
+            )
+    }
 }
 
 impl Render for ExportCollectionDialogView {
@@ -90,84 +167,14 @@ impl Render for ExportCollectionDialogView {
             "Exporting ‘{}’ ({} {noun})",
             self.collection_name, self.request_count
         );
-
-        let selected_format_index = ExportFormat::ALL
-            .iter()
-            .position(|format| *format == self.format)
-            .unwrap_or(0);
-        let effective_encoding = self.effective_encoding();
-        let selected_encoding_index = match effective_encoding {
-            TextEncoding::Json => 0,
-            TextEncoding::Yaml => 1,
-        };
-        let supports_yaml = self.format.supports_yaml();
         let suggested = self.suggested_filename();
-
-        let entity = cx.entity().downgrade();
-        let format_entity = entity.clone();
-        let encoding_entity = entity;
 
         v_flex()
             .w_full()
             .gap(spacing.md)
             .child(div().text_xs().text_color(muted_fg).child(summary))
-            .child(
-                v_flex().gap(spacing.sm).child(Label::new("Format")).child(
-                    RadioGroup::vertical("export-format-group")
-                        .selected_index(Some(selected_format_index))
-                        .on_click(move |index, _, cx| {
-                            if let Some(&chosen) = ExportFormat::ALL.get(*index) {
-                                let _ = format_entity.update(cx, |this, cx| {
-                                    this.set_format(chosen, cx);
-                                });
-                            }
-                        })
-                        .children(ExportFormat::ALL.into_iter().map(|format| {
-                            Radio::new(format.label()).label(format.label()).child(
-                                div()
-                                    .text_xs()
-                                    .text_color(muted_fg)
-                                    .child(format.description()),
-                            )
-                        })),
-                ),
-            )
-            .child(
-                v_flex()
-                    .gap(spacing.xs)
-                    .child(Label::new("File encoding"))
-                    .child(
-                        TabBar::new("export-encoding-tabs")
-                            .segmented()
-                            .selected_index(selected_encoding_index)
-                            .on_click(move |index, _, cx| {
-                                let chosen = match *index {
-                                    1 => TextEncoding::Yaml,
-                                    _ => TextEncoding::Json,
-                                };
-                                let _ = encoding_entity.update(cx, |this, cx| {
-                                    this.set_encoding(chosen, cx);
-                                });
-                            })
-                            .child(Tab::new().label("JSON").aria_label("Export as JSON"))
-                            .child(
-                                Tab::new()
-                                    .label("YAML")
-                                    .aria_label("Export as YAML")
-                                    .disabled(!supports_yaml),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(muted_fg)
-                            .child(if supports_yaml {
-                                "Choose JSON or YAML for the exported OpenAPI document."
-                            } else {
-                                "Postman Collection v2.1 files are always exported as JSON."
-                            }),
-                    ),
-            )
+            .child(self.render_format_section(cx))
+            .child(self.render_encoding_section(cx))
             .child(
                 h_flex()
                     .w_full()

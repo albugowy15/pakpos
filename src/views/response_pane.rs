@@ -219,27 +219,24 @@ impl ResponsePaneView {
 
         self.last_revealed_search_match = None;
 
-        match snapshot {
-            Some((summary, language, body, headers)) => {
-                self.metadata = Some(summary);
-                self.headers_snapshot = Some(headers);
-                self.body_editor.update(cx, |editor, cx| {
-                    editor.close_search(cx);
-                    editor.unfold_all(cx);
-                    editor.set_highlighter(language, cx);
-                    editor.set_value(body, window, cx);
-                });
-            }
-            None => {
-                self.metadata = None;
-                self.headers_snapshot = None;
-                self.body_editor.update(cx, |editor, cx| {
-                    editor.close_search(cx);
-                    editor.unfold_all(cx);
-                    editor.set_highlighter("text", cx);
-                    editor.set_value("", window, cx);
-                });
-            }
+        if let Some((summary, language, body, headers)) = snapshot {
+            self.metadata = Some(summary);
+            self.headers_snapshot = Some(headers);
+            self.body_editor.update(cx, |editor, cx| {
+                editor.close_search(cx);
+                editor.unfold_all(cx);
+                editor.set_highlighter(language, cx);
+                editor.set_value(body, window, cx);
+            });
+        } else {
+            self.metadata = None;
+            self.headers_snapshot = None;
+            self.body_editor.update(cx, |editor, cx| {
+                editor.close_search(cx);
+                editor.unfold_all(cx);
+                editor.set_highlighter("text", cx);
+                editor.set_value("", window, cx);
+            });
         }
         self.body_folds
             .refresh_after_programmatic_update(Self::body_folds_mut, cx);
@@ -266,7 +263,7 @@ impl ResponsePaneView {
         if current == self.last_revealed_search_match {
             return;
         }
-        self.last_revealed_search_match = current.clone();
+        self.last_revealed_search_match.clone_from(&current);
 
         let Some((_, Some(range))) = current else {
             return;
@@ -300,8 +297,7 @@ impl ResponsePaneView {
             ResponseTab::Headers => self
                 .headers_snapshot
                 .as_ref()
-                .map(|snapshot| snapshot.copy_text.clone())
-                .unwrap_or_default(),
+                .map_or_else(SharedString::default, |snapshot| snapshot.copy_text.clone()),
         };
         if text.is_empty() {
             return;
@@ -338,8 +334,8 @@ impl ResponsePaneView {
         if !snapshot.info_rows.is_empty() {
             sections.push(self.render_info_section(&snapshot.info_rows, cx));
         }
-        sections.push(self.render_headers_section(
-            HeaderSectionSpec {
+        sections.push(Self::render_headers_section(
+            &HeaderSectionSpec {
                 section_id: "response-request-headers-section",
                 toggle_id: "response-request-headers-toggle",
                 row_prefix: "response-request-header-row",
@@ -354,8 +350,8 @@ impl ResponsePaneView {
             },
             cx,
         ));
-        sections.push(self.render_headers_section(
-            HeaderSectionSpec {
+        sections.push(Self::render_headers_section(
+            &HeaderSectionSpec {
                 section_id: "response-response-headers-section",
                 toggle_id: "response-response-headers-toggle",
                 row_prefix: "response-response-header-row",
@@ -390,13 +386,10 @@ impl ResponsePaneView {
     fn render_info_section(&self, rows: &[InfoRow], cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let border = theme.border;
-        let row_border = theme.table_row_border;
         let list_hover = theme.list_hover;
-        let fg = theme.foreground;
         let muted_fg = theme.muted_foreground;
-        let title_fg = fg.opacity(0.82);
+        let title_fg = theme.foreground.opacity(0.82);
         let radius = theme.radius;
-        let mono_font = theme.mono_font_family.clone();
         let expanded = self.info_expanded;
 
         v_flex()
@@ -440,114 +433,116 @@ impl ResponsePaneView {
             )
             .when(expanded, |this| {
                 this.child(
-                    v_flex()
-                        .w_full()
-                        .pb_1p5()
-                        .children(rows.iter().enumerate().map(|(index, row)| {
-                            let label = row.label;
-                            let value = row.value.clone();
-                            let external_url = row.external_url.clone();
-                            let copy_value = value.clone();
-                            let copy_row = SharedString::from(format!("{label}: {value}"));
-
-                            h_flex()
-                                .id(("response-info-row", index))
-                                .w_full()
-                                .items_center()
-                                .gap_3()
-                                .px_3()
-                                .py_1p5()
-                                .when(index > 0, |el| el.border_t_1().border_color(row_border))
-                                .hover(move |style| style.bg(list_hover))
-                                .test_support()
-                                .context_menu(move |menu, _, _| {
-                                    let copy_value = copy_value.clone();
-                                    let copy_row = copy_row.clone();
-                                    menu.item(
-                                        PopupMenuItem::new("Copy value")
-                                            .icon(IconName::Copy)
-                                            .on_click(move |_, window, cx| {
-                                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                                    copy_value.to_string(),
-                                                ));
-                                                push_toast(window, cx, "Copied value.", false);
-                                            }),
-                                    )
-                                    .item(
-                                        PopupMenuItem::new("Copy row")
-                                            .icon(IconName::Copy)
-                                            .on_click(move |_, window, cx| {
-                                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                                    copy_row.to_string(),
-                                                ));
-                                                push_toast(window, cx, "Copied row.", false);
-                                            }),
-                                    )
-                                })
-                                .child(
-                                    div()
-                                        .w(relative(0.35))
-                                        .min_w(px(110.))
-                                        .max_w(px(320.))
-                                        .flex_shrink_0()
-                                        .text_xs()
-                                        .text_color(muted_fg)
-                                        .child(label),
-                                )
-                                .child(
-                                    h_flex()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .items_center()
-                                        .gap_1p5()
-                                        .child(
-                                            div()
-                                                .min_w_0()
-                                                .flex_shrink(1.)
-                                                .font_family(mono_font.clone())
-                                                .text_xs()
-                                                .text_color(fg)
-                                                .child(value),
-                                        )
-                                        .when_some(external_url, |el, url| {
-                                            el.child(
-                                                Button::new("open-response-request-url")
-                                                    .ghost()
-                                                    .xsmall()
-                                                    .icon(IconName::ExternalLink)
-                                                    .tooltip("Open URL in browser")
-                                                    .accessibility_label(
-                                                        "Open request URL in browser",
-                                                    )
-                                                    .on_click(move |_, _, cx| {
-                                                        cx.open_url(url.as_ref());
-                                                    }),
-                                            )
-                                        }),
-                                )
-                        })),
+                    v_flex().w_full().pb_1p5().children(
+                        rows.iter()
+                            .enumerate()
+                            .map(|(index, row)| Self::render_info_row(index, row, cx)),
+                    ),
                 )
             })
             .test_support()
             .into_any_element()
     }
 
+    fn render_info_row(index: usize, row: &InfoRow, cx: &Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let row_border = theme.table_row_border;
+        let list_hover = theme.list_hover;
+        let fg = theme.foreground;
+        let muted_fg = theme.muted_foreground;
+        let mono_font = theme.mono_font_family.clone();
+
+        let label = row.label;
+        let value = row.value.clone();
+        let external_url = row.external_url.clone();
+        let copy_value = value.clone();
+        let copy_row = SharedString::from(format!("{label}: {value}"));
+
+        h_flex()
+            .id(("response-info-row", index))
+            .w_full()
+            .items_center()
+            .gap_3()
+            .px_3()
+            .py_1p5()
+            .when(index > 0, |el| el.border_t_1().border_color(row_border))
+            .hover(move |style| style.bg(list_hover))
+            .test_support()
+            .context_menu(move |menu, _, _| {
+                let copy_value = copy_value.clone();
+                let copy_row = copy_row.clone();
+                menu.item(
+                    PopupMenuItem::new("Copy value")
+                        .icon(IconName::Copy)
+                        .on_click(move |_, window, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                copy_value.to_string(),
+                            ));
+                            push_toast(window, cx, "Copied value.", false);
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new("Copy row")
+                        .icon(IconName::Copy)
+                        .on_click(move |_, window, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(copy_row.to_string()));
+                            push_toast(window, cx, "Copied row.", false);
+                        }),
+                )
+            })
+            .child(
+                div()
+                    .w(relative(0.35))
+                    .min_w(px(110.))
+                    .max_w(px(320.))
+                    .flex_shrink_0()
+                    .text_xs()
+                    .text_color(muted_fg)
+                    .child(label),
+            )
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .items_center()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_shrink(1.)
+                            .font_family(mono_font)
+                            .text_xs()
+                            .text_color(fg)
+                            .child(value),
+                    )
+                    .when_some(external_url, |el, url| {
+                        el.child(
+                            Button::new("open-response-request-url")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::ExternalLink)
+                                .tooltip("Open URL in browser")
+                                .accessibility_label("Open request URL in browser")
+                                .on_click(move |_, _, cx| {
+                                    cx.open_url(url.as_ref());
+                                }),
+                        )
+                    }),
+            )
+    }
+
     fn render_headers_section(
-        &self,
-        spec: HeaderSectionSpec,
+        spec: &HeaderSectionSpec,
         headers: &[(SharedString, SharedString)],
         toggle: fn(&mut Self),
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = cx.theme();
         let border = theme.border;
-        let row_border = theme.table_row_border;
         let list_hover = theme.list_hover;
-        let fg = theme.foreground;
         let muted_fg = theme.muted_foreground;
-        let title_fg = fg.opacity(0.82);
+        let title_fg = theme.foreground.opacity(0.82);
         let radius = theme.radius;
-        let mono_font = theme.mono_font_family.clone();
 
         v_flex()
             .id(spec.section_id)
@@ -604,82 +599,91 @@ impl ResponsePaneView {
                         .w_full()
                         .pb_1p5()
                         .children(headers.iter().enumerate().map(|(index, (name, value))| {
-                            let name = name.clone();
-                            let value = value.clone();
-                            let copy_value = value.clone();
-                            let copy_header = SharedString::from(format!("{name}: {value}"));
-
-                            h_flex()
-                                .id((spec.row_prefix, index))
-                                .w_full()
-                                .items_start()
-                                .gap_3()
-                                .px_3()
-                                .py_1p5()
-                                .when(index > 0, |el| el.border_t_1().border_color(row_border))
-                                .hover(move |style| style.bg(list_hover))
-                                .test_support()
-                                .context_menu(move |menu, _, _| {
-                                    let copy_value = copy_value.clone();
-                                    let copy_header = copy_header.clone();
-                                    let menu = if !copy_value.is_empty() {
-                                        menu.item(
-                                            PopupMenuItem::new("Copy value")
-                                                .icon(IconName::Copy)
-                                                .on_click(move |_, window, cx| {
-                                                    cx.write_to_clipboard(
-                                                        ClipboardItem::new_string(
-                                                            copy_value.to_string(),
-                                                        ),
-                                                    );
-                                                    push_toast(
-                                                        window,
-                                                        cx,
-                                                        "Copied header value.",
-                                                        false,
-                                                    );
-                                                }),
-                                        )
-                                    } else {
-                                        menu
-                                    };
-                                    menu.item(
-                                        PopupMenuItem::new("Copy header")
-                                            .icon(IconName::Copy)
-                                            .on_click(move |_, window, cx| {
-                                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                                    copy_header.to_string(),
-                                                ));
-                                                push_toast(window, cx, "Copied header.", false);
-                                            }),
-                                    )
-                                })
-                                .child(
-                                    div()
-                                        .w(relative(0.35))
-                                        .min_w(px(110.))
-                                        .max_w(px(320.))
-                                        .flex_shrink_0()
-                                        .font_family(mono_font.clone())
-                                        .text_xs()
-                                        .text_color(spec.name_color)
-                                        .child(name),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .font_family(mono_font.clone())
-                                        .text_xs()
-                                        .text_color(fg)
-                                        .child(value),
-                                )
+                            Self::render_header_row(spec, index, name, value, cx)
                         }))
                         .into_any_element()
                 })
             })
             .test_support()
             .into_any_element()
+    }
+
+    fn render_header_row(
+        spec: &HeaderSectionSpec,
+        index: usize,
+        name: &SharedString,
+        value: &SharedString,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let theme = cx.theme();
+        let row_border = theme.table_row_border;
+        let list_hover = theme.list_hover;
+        let fg = theme.foreground;
+        let mono_font = theme.mono_font_family.clone();
+
+        let name = name.clone();
+        let value = value.clone();
+        let copy_value = value.clone();
+        let copy_header = SharedString::from(format!("{name}: {value}"));
+
+        h_flex()
+            .id((spec.row_prefix, index))
+            .w_full()
+            .items_start()
+            .gap_3()
+            .px_3()
+            .py_1p5()
+            .when(index > 0, |el| el.border_t_1().border_color(row_border))
+            .hover(move |style| style.bg(list_hover))
+            .test_support()
+            .context_menu(move |menu, _, _| {
+                let copy_value = copy_value.clone();
+                let copy_header = copy_header.clone();
+                let menu = if copy_value.is_empty() {
+                    menu
+                } else {
+                    menu.item(
+                        PopupMenuItem::new("Copy value")
+                            .icon(IconName::Copy)
+                            .on_click(move |_, window, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                    copy_value.to_string(),
+                                ));
+                                push_toast(window, cx, "Copied header value.", false);
+                            }),
+                    )
+                };
+                menu.item(
+                    PopupMenuItem::new("Copy header")
+                        .icon(IconName::Copy)
+                        .on_click(move |_, window, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                copy_header.to_string(),
+                            ));
+                            push_toast(window, cx, "Copied header.", false);
+                        }),
+                )
+            })
+            .child(
+                div()
+                    .w(relative(0.35))
+                    .min_w(px(110.))
+                    .max_w(px(320.))
+                    .flex_shrink_0()
+                    .font_family(mono_font.clone())
+                    .text_xs()
+                    .text_color(spec.name_color)
+                    .child(name),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .font_family(mono_font)
+                    .text_xs()
+                    .text_color(fg)
+                    .child(value),
+            )
     }
 
     #[cfg(test)]
@@ -696,50 +700,46 @@ impl ResponsePaneView {
     pub(crate) fn headers_text(&self) -> &str {
         self.headers_snapshot
             .as_ref()
-            .map(|snapshot| snapshot.copy_text.as_ref())
-            .unwrap_or("")
+            .map_or("", |snapshot| snapshot.copy_text.as_ref())
     }
 
     #[cfg(test)]
     pub(crate) fn info_rows(&self) -> Vec<(&'static str, &str)> {
         self.headers_snapshot
             .as_ref()
-            .map(|snapshot| {
+            .map_or_else(Vec::new, |snapshot| {
                 snapshot
                     .info_rows
                     .iter()
                     .map(|row| (row.label, row.value.as_ref()))
                     .collect()
             })
-            .unwrap_or_default()
     }
 
     #[cfg(test)]
     pub(crate) fn request_header_rows(&self) -> Vec<(&str, &str)> {
         self.headers_snapshot
             .as_ref()
-            .map(|snapshot| {
+            .map_or_else(Vec::new, |snapshot| {
                 snapshot
                     .request_headers
                     .iter()
                     .map(|(name, value)| (name.as_ref(), value.as_ref()))
                     .collect()
             })
-            .unwrap_or_default()
     }
 
     #[cfg(test)]
     pub(crate) fn response_header_rows(&self) -> Vec<(&str, &str)> {
         self.headers_snapshot
             .as_ref()
-            .map(|snapshot| {
+            .map_or_else(Vec::new, |snapshot| {
                 snapshot
                     .response_headers
                     .iter()
                     .map(|(name, value)| (name.as_ref(), value.as_ref()))
                     .collect()
             })
-            .unwrap_or_default()
     }
 
     #[cfg(test)]
@@ -757,6 +757,85 @@ impl ResponsePaneView {
     pub(crate) fn show_response_tab(&mut self, cx: &mut Context<Self>) {
         self.active_tab = ResponseTab::Response;
         cx.notify();
+    }
+
+    fn render_tab_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let border = cx.theme().border;
+        let muted_fg = cx.theme().muted_foreground;
+        let mono_font = cx.theme().mono_font_family.clone();
+        let spacing = cx.theme().spacing_tokens();
+        let selected_tab = match self.active_tab {
+            ResponseTab::Response => 0,
+            ResponseTab::Headers => 1,
+        };
+        let body_empty = self.body_editor.read(cx).value().is_empty();
+        let find_disabled = self.active_tab != ResponseTab::Response || body_empty;
+        let copy_disabled = match self.active_tab {
+            ResponseTab::Response => body_empty,
+            ResponseTab::Headers => self
+                .headers_snapshot
+                .as_ref()
+                .is_none_or(|snapshot| snapshot.copy_text.is_empty()),
+        };
+        let metadata = self.metadata.clone();
+
+        div()
+            .w_full()
+            .px(spacing.md)
+            .border_b_1()
+            .border_color(border)
+            .child(
+                TabBar::new("response-tabs")
+                    .underline()
+                    .selected_index(selected_tab)
+                    .on_click(cx.listener(|this, index, _, cx| {
+                        this.active_tab = if *index == 1 {
+                            ResponseTab::Headers
+                        } else {
+                            ResponseTab::Response
+                        };
+                        cx.notify();
+                    }))
+                    .child(Tab::new().label("Response"))
+                    .child(Tab::new().label("Headers"))
+                    .suffix(
+                        h_flex()
+                            .items_center()
+                            .gap(spacing.sm)
+                            .when_some(metadata, |this, summary| {
+                                this.child(
+                                    div()
+                                        .pr(spacing.xs)
+                                        .font_family(mono_font)
+                                        .text_xs()
+                                        .text_color(muted_fg)
+                                        .child(summary),
+                                )
+                            })
+                            .child(
+                                Button::new("find-response-button")
+                                    .ghost()
+                                    .icon(IconName::Search)
+                                    .tooltip("Find in response (Ctrl+F)")
+                                    .accessibility_label("Find in response")
+                                    .disabled(find_disabled)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.open_active_search(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("copy-response-button")
+                                    .ghost()
+                                    .icon(IconName::Copy)
+                                    .tooltip("Copy displayed response")
+                                    .accessibility_label("Copy displayed response")
+                                    .disabled(copy_disabled)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.copy_displayed_text(window, cx);
+                                    })),
+                            ),
+                    ),
+            )
     }
 }
 
@@ -777,24 +856,6 @@ impl Render for ResponsePaneView {
                 .schedule_post_render_if_needed(Self::body_folds_mut, window, cx);
         }
 
-        let border = cx.theme().border;
-        let muted_fg = cx.theme().muted_foreground;
-        let mono_font = cx.theme().mono_font_family.clone();
-        let selected_tab = match self.active_tab {
-            ResponseTab::Response => 0,
-            ResponseTab::Headers => 1,
-        };
-        let body_empty = self.body_editor.read(cx).value().is_empty();
-        let find_disabled = self.active_tab != ResponseTab::Response || body_empty;
-        let copy_disabled = match self.active_tab {
-            ResponseTab::Response => body_empty,
-            ResponseTab::Headers => self
-                .headers_snapshot
-                .as_ref()
-                .is_none_or(|snapshot| snapshot.copy_text.is_empty()),
-        };
-        let metadata = self.metadata.clone();
-
         let spacing = cx.theme().spacing_tokens();
         let body_menu_editor = self.body_editor.clone();
 
@@ -807,65 +868,7 @@ impl Render for ResponsePaneView {
                     this.open_active_search(cx);
                 }
             }))
-            .child(
-                div()
-                    .w_full()
-                    .px(spacing.md)
-                    .border_b_1()
-                    .border_color(border)
-                    .child(
-                        TabBar::new("response-tabs")
-                            .underline()
-                            .selected_index(selected_tab)
-                            .on_click(cx.listener(|this, index, _, cx| {
-                                this.active_tab = if *index == 1 {
-                                    ResponseTab::Headers
-                                } else {
-                                    ResponseTab::Response
-                                };
-                                cx.notify();
-                            }))
-                            .child(Tab::new().label("Response"))
-                            .child(Tab::new().label("Headers"))
-                            .suffix(
-                                h_flex()
-                                    .items_center()
-                                    .gap(spacing.sm)
-                                    .when_some(metadata, |this, summary| {
-                                        this.child(
-                                            div()
-                                                .pr(spacing.xs)
-                                                .font_family(mono_font)
-                                                .text_xs()
-                                                .text_color(muted_fg)
-                                                .child(summary),
-                                        )
-                                    })
-                                    .child(
-                                        Button::new("find-response-button")
-                                            .ghost()
-                                            .icon(IconName::Search)
-                                            .tooltip("Find in response (Ctrl+F)")
-                                            .accessibility_label("Find in response")
-                                            .disabled(find_disabled)
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.open_active_search(cx);
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("copy-response-button")
-                                            .ghost()
-                                            .icon(IconName::Copy)
-                                            .tooltip("Copy displayed response")
-                                            .accessibility_label("Copy displayed response")
-                                            .disabled(copy_disabled)
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.copy_displayed_text(window, cx);
-                                            })),
-                                    ),
-                            ),
-                    ),
-            )
+            .child(self.render_tab_bar(cx))
             .child(
                 div()
                     .flex_1()

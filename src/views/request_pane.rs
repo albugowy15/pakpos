@@ -118,7 +118,7 @@ enum RequestTab {
 }
 
 struct KeyValueRow {
-    id: u64,
+    id: usize,
     enabled: bool,
     name: Entity<InputState>,
     value: Entity<InputState>,
@@ -127,7 +127,7 @@ struct KeyValueRow {
 
 impl KeyValueRow {
     fn new(
-        id: u64,
+        id: usize,
         enabled: bool,
         placeholders: (&'static str, &'static str),
         initial: (&str, &str),
@@ -236,7 +236,7 @@ impl KeyValueList {
 
     fn push_row(
         &mut self,
-        id: u64,
+        id: usize,
         enabled: bool,
         name_text: &str,
         value_text: &str,
@@ -295,7 +295,7 @@ pub(crate) struct RequestPaneView {
     method_select: Entity<SelectState<SearchableVec<MethodChoice>>>,
     url_input: Entity<InputState>,
     active_tab: RequestTab,
-    next_row_id: u64,
+    next_row_id: usize,
     params: KeyValueList,
     headers: KeyValueList,
     default_headers_expanded: bool,
@@ -310,19 +310,52 @@ pub(crate) struct RequestPaneView {
 
 impl EventEmitter<RequestPaneEvent> for RequestPaneView {}
 
-fn text_body_config(
-    mode: BodyMode,
-) -> Option<(&'static str, BodyFormat, &'static str, &'static str)> {
-    match mode {
-        BodyMode::Json => Some(("json", BodyFormat::Json, "JSON request body", "Format JSON")),
-        BodyMode::Xml => Some(("xml", BodyFormat::Xml, "XML request body", "Format XML")),
-        BodyMode::Text => Some((
-            "text",
-            BodyFormat::Auto,
-            "Text request body",
-            "Format body (JSON or XML)",
-        )),
-        BodyMode::None | BodyMode::FormUrlEncoded | BodyMode::Multipart => None,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TextBodyMode {
+    Json,
+    Xml,
+    Text,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct TextBodyConfig {
+    language: &'static str,
+    format: BodyFormat,
+    aria_label: &'static str,
+    format_label: &'static str,
+}
+
+impl TextBodyMode {
+    const fn from_body_mode(mode: BodyMode) -> Option<Self> {
+        match mode {
+            BodyMode::Json => Some(Self::Json),
+            BodyMode::Xml => Some(Self::Xml),
+            BodyMode::Text => Some(Self::Text),
+            BodyMode::None | BodyMode::FormUrlEncoded | BodyMode::Multipart => None,
+        }
+    }
+
+    const fn config(self) -> TextBodyConfig {
+        match self {
+            Self::Json => TextBodyConfig {
+                language: "json",
+                format: BodyFormat::Json,
+                aria_label: "JSON request body",
+                format_label: "Format JSON",
+            },
+            Self::Xml => TextBodyConfig {
+                language: "xml",
+                format: BodyFormat::Xml,
+                aria_label: "XML request body",
+                format_label: "Format XML",
+            },
+            Self::Text => TextBodyConfig {
+                language: "text",
+                format: BodyFormat::Auto,
+                aria_label: "Text request body",
+                format_label: "Format body (JSON or XML)",
+            },
+        }
     }
 }
 
@@ -362,73 +395,15 @@ impl RequestPaneView {
 
         let body_editor = build_body_editor("text", window, cx);
         let body_folds = FoldSync::new(body_editor.clone());
-
-        let mut subscriptions = Vec::new();
-        subscriptions.push(cx.observe(&store, |_, _, cx| cx.notify()));
-
-        subscriptions.push(cx.subscribe_in(
+        let subscriptions = Self::wire_subscriptions(
             &store,
-            window,
-            |this, _, event: &WorkspaceEvent, window, cx| {
-                if let WorkspaceEvent::RequestActivated(request) = event {
-                    match request {
-                        Some(request) => this.apply_request(request, window, cx),
-                        None => this.apply_request(&Request::default(), window, cx),
-                    }
-                }
-            },
-        ));
-
-        subscriptions.push(cx.subscribe_in(
             &method_select,
-            window,
-            |_, _, event: &SelectEvent<SearchableVec<MethodChoice>>, _, cx| {
-                if matches!(event, SelectEvent::Confirm(Some(_))) {
-                    cx.emit(RequestPaneEvent::AutosaveRequested);
-                }
-            },
-        ));
-
-        subscriptions.push(cx.subscribe_in(
             &url_input,
-            window,
-            |_, _, event: &InputEvent, _, cx| match event {
-                InputEvent::Blur => cx.emit(RequestPaneEvent::AutosaveRequested),
-                InputEvent::PressEnter {
-                    secondary: true, ..
-                } => cx.emit(RequestPaneEvent::SendRequested),
-                _ => {}
-            },
-        ));
-
-        subscriptions.push(cx.subscribe_in(
             &body_mode_select,
-            window,
-            |this, _, event: &SelectEvent<SearchableVec<BodyModeChoice>>, window, cx| {
-                if let SelectEvent::Confirm(Some(mode)) = event {
-                    this.handle_body_mode_selected(*mode, window, cx);
-                }
-            },
-        ));
-
-        subscriptions.push(cx.subscribe_in(
             &body_editor,
             window,
-            |this, _, event: &InputEvent, _, cx| match event {
-                InputEvent::Change => {
-                    this.body_folds.refresh_after_edit(Self::body_folds_mut, cx);
-                    cx.notify();
-                }
-                InputEvent::Blur => cx.emit(RequestPaneEvent::AutosaveRequested),
-                InputEvent::PressEnter {
-                    secondary: true, ..
-                } => cx.emit(RequestPaneEvent::SendRequested),
-                _ => {}
-            },
-        ));
-        subscriptions.push(cx.observe(&body_editor, |this, _, cx| {
-            this.body_folds.enforce_cached_candidates(cx);
-        }));
+            cx,
+        );
 
         let mut view = Self {
             store,
@@ -456,7 +431,7 @@ impl RequestPaneView {
         self.url_input.focus_handle(cx).focus(window, cx);
     }
 
-    fn alloc_row_id(&mut self) -> u64 {
+    fn alloc_row_id(&mut self) -> usize {
         let id = self.next_row_id;
         self.next_row_id = self.next_row_id.wrapping_add(1);
         id
@@ -633,10 +608,11 @@ impl RequestPaneView {
         cx: &mut Context<Self>,
     ) {
         self.body_mode = mode;
-        if let Some((lang, _, _, _)) = text_body_config(mode) {
+        if let Some(text_mode) = TextBodyMode::from_body_mode(mode) {
+            let config = text_mode.config();
             self.body_editor.update(cx, |editor, cx| {
                 editor.unfold_all(cx);
-                editor.set_highlighter(lang, cx);
+                editor.set_highlighter(config.language, cx);
             });
             self.body_folds
                 .refresh_after_programmatic_update(Self::body_folds_mut, cx);
@@ -762,9 +738,10 @@ impl RequestPaneView {
     }
 
     pub(crate) fn format_active_body(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((_, format, _, _)) = text_body_config(self.body_mode) else {
+        let Some(text_mode) = TextBodyMode::from_body_mode(self.body_mode) else {
             return;
         };
+        let format = text_mode.config().format;
         let current = self.body_editor.read(cx).value();
         match format_body(current.as_str(), format, EDITOR_INDENT_WIDTH) {
             Ok(formatted) => {
@@ -808,7 +785,7 @@ impl RequestPaneView {
     }
 
     #[cfg(test)]
-    pub(crate) fn first_param_row_id(&self) -> Option<u64> {
+    pub(crate) fn first_param_row_id(&self) -> Option<usize> {
         self.params.rows.first().map(|row| row.id)
     }
 
@@ -821,7 +798,7 @@ impl RequestPaneView {
     }
 
     #[cfg(test)]
-    pub(crate) fn first_header_row_id(&self) -> Option<u64> {
+    pub(crate) fn first_header_row_id(&self) -> Option<usize> {
         self.headers.rows.first().map(|row| row.id)
     }
 
@@ -838,8 +815,80 @@ impl RequestPaneView {
         self.handle_body_mode_selected(mode, window, cx);
     }
 
+    fn wire_subscriptions(
+        store: &Entity<WorkspaceStore>,
+        method_select: &Entity<SelectState<SearchableVec<MethodChoice>>>,
+        url_input: &Entity<InputState>,
+        body_mode_select: &Entity<SelectState<SearchableVec<BodyModeChoice>>>,
+        body_editor: &Entity<EditorState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<Subscription> {
+        vec![
+            cx.observe(store, |_, _, cx| cx.notify()),
+            cx.subscribe_in(
+                store,
+                window,
+                |this, _, event: &WorkspaceEvent, window, cx| {
+                    if let WorkspaceEvent::RequestActivated(request) = event {
+                        match request {
+                            Some(request) => this.apply_request(request, window, cx),
+                            None => this.apply_request(&Request::default(), window, cx),
+                        }
+                    }
+                },
+            ),
+            cx.subscribe_in(
+                method_select,
+                window,
+                |_, _, event: &SelectEvent<SearchableVec<MethodChoice>>, _, cx| {
+                    if matches!(event, SelectEvent::Confirm(Some(_))) {
+                        cx.emit(RequestPaneEvent::AutosaveRequested);
+                    }
+                },
+            ),
+            cx.subscribe_in(
+                url_input,
+                window,
+                |_, _, event: &InputEvent, _, cx| match event {
+                    InputEvent::Blur => cx.emit(RequestPaneEvent::AutosaveRequested),
+                    InputEvent::PressEnter {
+                        secondary: true, ..
+                    } => cx.emit(RequestPaneEvent::SendRequested),
+                    _ => {}
+                },
+            ),
+            cx.subscribe_in(
+                body_mode_select,
+                window,
+                |this, _, event: &SelectEvent<SearchableVec<BodyModeChoice>>, window, cx| {
+                    if let SelectEvent::Confirm(Some(mode)) = event {
+                        this.handle_body_mode_selected(*mode, window, cx);
+                    }
+                },
+            ),
+            cx.subscribe_in(
+                body_editor,
+                window,
+                |this, _, event: &InputEvent, _, cx| match event {
+                    InputEvent::Change => {
+                        this.body_folds.refresh_after_edit(Self::body_folds_mut, cx);
+                        cx.notify();
+                    }
+                    InputEvent::Blur => cx.emit(RequestPaneEvent::AutosaveRequested),
+                    InputEvent::PressEnter {
+                        secondary: true, ..
+                    } => cx.emit(RequestPaneEvent::SendRequested),
+                    _ => {}
+                },
+            ),
+            cx.observe(body_editor, |this, _, cx| {
+                this.body_folds.enforce_cached_candidates(cx);
+            }),
+        ]
+    }
+
     fn render_key_value_tab(
-        &self,
         get_list: fn(&mut Self) -> &mut KeyValueList,
         list: &KeyValueList,
         header: Option<AnyElement>,
@@ -855,12 +904,12 @@ impl RequestPaneView {
                 let row_id = row.id;
                 let enabled = row.enabled;
                 h_flex()
-                    .id((spec.row_prefix, row_id as usize))
+                    .id((spec.row_prefix, row_id))
                     .w_full()
                     .items_center()
                     .gap_2()
                     .child(
-                        Checkbox::new((spec.enabled_prefix, row_id as usize))
+                        Checkbox::new((spec.enabled_prefix, row_id))
                             .checked(enabled)
                             .tooltip(spec.enabled_label)
                             .accessibility_label(spec.enabled_label)
@@ -889,7 +938,7 @@ impl RequestPaneView {
                         ),
                     )
                     .child(
-                        Button::new((spec.remove_prefix, row_id as usize))
+                        Button::new((spec.remove_prefix, row_id))
                             .ghost()
                             .icon(LucideIcon::Trash)
                             .tooltip(spec.remove_label)
@@ -1053,12 +1102,12 @@ impl RequestPaneView {
                 let is_file = item.kind(cx) == MultipartKind::File;
                 let value_input = item.row.value.clone();
                 h_flex()
-                    .id(("multipart-row", row_id as usize))
+                    .id(("multipart-row", row_id))
                     .w_full()
                     .items_center()
                     .gap_2()
                     .child(
-                        Checkbox::new(("multipart-enabled", row_id as usize))
+                        Checkbox::new(("multipart-enabled", row_id))
                             .checked(enabled)
                             .tooltip("Send this multipart field")
                             .accessibility_label("Send this multipart field")
@@ -1082,7 +1131,7 @@ impl RequestPaneView {
                     .child(
                         div().w(px(96.)).flex_shrink_0().child(
                             Select::new(&item.kind_select)
-                                .id(("multipart-kind", row_id as usize))
+                                .id(("multipart-kind", row_id))
                                 .accessibility_label("Multipart field type"),
                         ),
                     )
@@ -1095,7 +1144,7 @@ impl RequestPaneView {
                     )
                     .when(is_file, |this| {
                         this.child(
-                            Button::new(("multipart-choose", row_id as usize))
+                            Button::new(("multipart-choose", row_id))
                                 .outline()
                                 .label("Choose…")
                                 .accessibility_label("Choose multipart file")
@@ -1120,7 +1169,7 @@ impl RequestPaneView {
                         )
                     })
                     .child(
-                        Button::new(("multipart-remove", row_id as usize))
+                        Button::new(("multipart-remove", row_id))
                             .ghost()
                             .icon(LucideIcon::Trash)
                             .tooltip("Remove multipart field")
@@ -1168,15 +1217,25 @@ impl RequestPaneView {
                     .text_color(muted_fg)
                     .child("This request has no body.")
                     .into_any_element(),
-                BodyMode::Json | BodyMode::Xml | BodyMode::Text => {
-                    let (_, _, aria_label, format_label) =
-                        text_body_config(self.body_mode).expect("text body mode");
-                    self.render_body_editor(aria_label, format_label, cx)
+                BodyMode::Json => {
+                    let config = TextBodyMode::Json.config();
+                    self.render_body_editor(config.aria_label, config.format_label, cx)
                         .into_any_element()
                 }
-                BodyMode::FormUrlEncoded => self
-                    .render_key_value_tab(Self::form_rows_mut, &self.form_rows, None, cx)
-                    .into_any_element(),
+                BodyMode::Xml => {
+                    let config = TextBodyMode::Xml.config();
+                    self.render_body_editor(config.aria_label, config.format_label, cx)
+                        .into_any_element()
+                }
+                BodyMode::Text => {
+                    let config = TextBodyMode::Text.config();
+                    self.render_body_editor(config.aria_label, config.format_label, cx)
+                        .into_any_element()
+                }
+                BodyMode::FormUrlEncoded => {
+                    Self::render_key_value_tab(Self::form_rows_mut, &self.form_rows, None, cx)
+                        .into_any_element()
+                }
                 BodyMode::Multipart => self.render_multipart_tab(cx).into_any_element(),
             })
     }
@@ -1208,7 +1267,7 @@ where
                 .children(rows)
                 .child(
                     h_flex()
-                        .when(has_rows, |this| this.pt_1())
+                        .when(has_rows, gpui_kit::Styled::pt_1)
                         .child(add_button),
                 ),
         )
@@ -1235,16 +1294,91 @@ fn build_body_editor(
     })
 }
 
+impl RequestPaneView {
+    fn render_url_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let is_running = self.store.read(cx).is_request_running();
+        let weak = cx.entity().downgrade();
+        let mono_font = cx.theme().mono_font_family.clone();
+
+        h_flex()
+            .w_full()
+            .px_3()
+            .pt_3()
+            .pb_2()
+            .gap_2()
+            .items_center()
+            .child(
+                div().w(px(116.)).flex_shrink_0().child(
+                    Select::new(&self.method_select)
+                        .id("method-select")
+                        .accessibility_label("HTTP request method"),
+                ),
+            )
+            .child(
+                div().flex_1().min_w_0().child(
+                    Input::new(&self.url_input)
+                        .id("url-input")
+                        .font_family(mono_font)
+                        .aria_label("Request URL"),
+                ),
+            )
+            .child(if is_running {
+                Button::new("cancel-request")
+                    .danger()
+                    .icon(IconName::Close)
+                    .label("Cancel")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.store.update(cx, WorkspaceStore::cancel_request);
+                    }))
+                    .into_any_element()
+            } else {
+                DropdownButton::new("send-split-button")
+                    .primary()
+                    .menu_accessibility_label("More request actions")
+                    .button(
+                        Button::new("send-request")
+                            .label("Send")
+                            .tooltip("Send request (Ctrl+Enter)")
+                            .on_click(cx.listener(|_, _, _, cx| {
+                                cx.emit(RequestPaneEvent::SendRequested);
+                            })),
+                    )
+                    .dropdown_menu(move |menu, _, _| {
+                        let w_copy = weak.clone();
+                        let w_paste = weak.clone();
+                        menu.item(
+                            PopupMenuItem::new("Copy as cURL")
+                                .icon(IconName::Copy)
+                                .on_click(move |_, _, cx| {
+                                    let _ = w_copy.update(cx, |_, cx| {
+                                        cx.emit(RequestPaneEvent::CopyCurl);
+                                    });
+                                }),
+                        )
+                        .item(
+                            PopupMenuItem::new("Paste cURL")
+                                .icon(IconName::SquareTerminal)
+                                .on_click(move |_, _, cx| {
+                                    let _ = w_paste.update(cx, |_, cx| {
+                                        cx.emit(RequestPaneEvent::PasteCurl);
+                                    });
+                                }),
+                        )
+                    })
+                    .into_any_element()
+            })
+    }
+}
+
 impl Render for RequestPaneView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.active_tab == RequestTab::Body && text_body_config(self.body_mode).is_some() {
+        if self.active_tab == RequestTab::Body
+            && TextBodyMode::from_body_mode(self.body_mode).is_some()
+        {
             self.body_folds
                 .schedule_post_render_if_needed(Self::body_folds_mut, window, cx);
         }
-        let is_running = self.store.read(cx).is_request_running();
-        let weak = cx.entity().downgrade();
         let border = cx.theme().border;
-        let mono_font = cx.theme().mono_font_family.clone();
         let selected_tab = match self.active_tab {
             RequestTab::Params => 0,
             RequestTab::Headers => 1,
@@ -1254,75 +1388,7 @@ impl Render for RequestPaneView {
         v_flex()
             .size_full()
             .min_h_0()
-            .child(
-                h_flex()
-                    .w_full()
-                    .px_3()
-                    .pt_3()
-                    .pb_2()
-                    .gap_2()
-                    .items_center()
-                    .child(
-                        div().w(px(116.)).flex_shrink_0().child(
-                            Select::new(&self.method_select)
-                                .id("method-select")
-                                .accessibility_label("HTTP request method"),
-                        ),
-                    )
-                    .child(
-                        div().flex_1().min_w_0().child(
-                            Input::new(&self.url_input)
-                                .id("url-input")
-                                .font_family(mono_font)
-                                .aria_label("Request URL"),
-                        ),
-                    )
-                    .child(if is_running {
-                        Button::new("cancel-request")
-                            .danger()
-                            .icon(IconName::Close)
-                            .label("Cancel")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.store.update(cx, |store, cx| store.cancel_request(cx));
-                            }))
-                            .into_any_element()
-                    } else {
-                        DropdownButton::new("send-split-button")
-                            .primary()
-                            .menu_accessibility_label("More request actions")
-                            .button(
-                                Button::new("send-request")
-                                    .label("Send")
-                                    .tooltip("Send request (Ctrl+Enter)")
-                                    .on_click(cx.listener(|_, _, _, cx| {
-                                        cx.emit(RequestPaneEvent::SendRequested);
-                                    })),
-                            )
-                            .dropdown_menu(move |menu, _, _| {
-                                let w_copy = weak.clone();
-                                let w_paste = weak.clone();
-                                menu.item(
-                                    PopupMenuItem::new("Copy as cURL")
-                                        .icon(IconName::Copy)
-                                        .on_click(move |_, _, cx| {
-                                            let _ = w_copy.update(cx, |_, cx| {
-                                                cx.emit(RequestPaneEvent::CopyCurl);
-                                            });
-                                        }),
-                                )
-                                .item(
-                                    PopupMenuItem::new("Paste cURL")
-                                        .icon(IconName::SquareTerminal)
-                                        .on_click(move |_, _, cx| {
-                                            let _ = w_paste.update(cx, |_, cx| {
-                                                cx.emit(RequestPaneEvent::PasteCurl);
-                                            });
-                                        }),
-                                )
-                            })
-                            .into_any_element()
-                    }),
-            )
+            .child(self.render_url_bar(cx))
             .child(
                 div()
                     .w_full()
@@ -1335,7 +1401,6 @@ impl Render for RequestPaneView {
                             .selected_index(selected_tab)
                             .on_click(cx.listener(|this, index, _, cx| {
                                 this.active_tab = match *index {
-                                    0 => RequestTab::Params,
                                     1 => RequestTab::Headers,
                                     2 => RequestTab::Body,
                                     _ => RequestTab::Params,
@@ -1356,7 +1421,7 @@ impl Render for RequestPaneView {
                         RequestTab::Params => v_flex()
                             .size_full()
                             .p_3()
-                            .child(self.render_key_value_tab(
+                            .child(Self::render_key_value_tab(
                                 Self::params_mut,
                                 &self.params,
                                 None,
@@ -1366,7 +1431,7 @@ impl Render for RequestPaneView {
                         RequestTab::Headers => v_flex()
                             .size_full()
                             .p_3()
-                            .child(self.render_key_value_tab(
+                            .child(Self::render_key_value_tab(
                                 Self::headers_mut,
                                 &self.headers,
                                 Some(self.render_default_headers_section(cx)),
@@ -1429,7 +1494,7 @@ mod tests {
         add_button_id: &'static str,
         enabled_prefix: &'static str,
         remove_prefix: &'static str,
-        row_ids: fn(&RequestPaneView) -> Vec<u64>,
+        row_ids: fn(&RequestPaneView) -> Vec<usize>,
         push_row: fn(&mut RequestPaneView, &mut Window, &mut Context<RequestPaneView>),
     }
 
@@ -1446,7 +1511,7 @@ mod tests {
             let body_select_initial = window.try_find("body-mode-select").map(|s| s.bounds());
             let ids = (spec.row_ids)(pane.read(cx));
             assert_eq!(ids.len(), 1);
-            let row1_id = ids[0] as usize;
+            let row1_id = ids[0];
             let row1_checkbox_bounds = window.find((spec.enabled_prefix, row1_id)).bounds();
             let row1_bounds = window.find((spec.remove_prefix, row1_id)).bounds();
             let add1 = window.find(spec.add_button_id);
@@ -1470,7 +1535,7 @@ mod tests {
             window.render_frame(cx);
             let ids = (spec.row_ids)(pane.read(cx));
             assert_eq!(ids.len(), 2);
-            let row2_id = ids[1] as usize;
+            let row2_id = ids[1];
             let row2_bounds = window.find((spec.remove_prefix, row2_id)).bounds();
             let add2 = window.find(spec.add_button_id);
             assert!(add2.visible());
@@ -1489,7 +1554,7 @@ mod tests {
             // and clicking it inserts a row directly above the button again.
             window.click((spec.remove_prefix, row1_id), cx);
             window.render_frame(cx);
-            assert!((spec.row_ids)(pane.read(cx)).is_empty());
+            assert_eq!((spec.row_ids)(pane.read(cx)), Vec::<usize>::new());
             let add_empty = window.find(spec.add_button_id);
             assert!(
                 add_empty.visible(),
@@ -1512,7 +1577,7 @@ mod tests {
             window.render_frame(cx);
             let ids = (spec.row_ids)(pane.read(cx));
             assert_eq!(ids.len(), 1);
-            let readded_bounds = window.find((spec.remove_prefix, ids[0] as usize)).bounds();
+            let readded_bounds = window.find((spec.remove_prefix, ids[0])).bounds();
             let add_readded = window.find(spec.add_button_id);
             assert_button_directly_below_row(
                 readded_bounds,
@@ -1521,78 +1586,88 @@ mod tests {
             );
 
             // 5. Overflowing list: button stays directly below the last row and scrolls with rows.
-            pane.update(cx, |view, cx| {
-                for _ in 0..19 {
-                    (spec.push_row)(view, window, cx);
-                }
-                cx.notify();
-            });
-            window.render_frame(cx);
-
-            let ids = (spec.row_ids)(pane.read(cx));
-            assert_eq!(ids.len(), 20);
-            let first_id = ids[0] as usize;
-            let last_id = *ids.last().expect("last row") as usize;
-            let last_before_scroll = window.find((spec.remove_prefix, last_id)).bounds();
-            let add_before_scroll = window.find(spec.add_button_id);
-            assert_button_directly_below_row(
-                last_before_scroll,
-                add_before_scroll.bounds(),
-                "overflowing list before scroll",
-            );
-            assert!(
-                add_before_scroll.bounds().bottom() > px(600.),
-                "with 20 rows in a 600px window, add button ({:?}) should be below viewport fold",
-                add_before_scroll.bounds()
-            );
-
-            window.scroll(
-                (spec.enabled_prefix, first_id),
-                ScrollDelta::Pixels(point(px(0.), px(-1200.))),
-                cx,
-            );
-            window.render_frame(cx);
-
-            let last_after_scroll = window.find((spec.remove_prefix, last_id)).bounds();
-            let add_after_scroll = window.find(spec.add_button_id);
-            assert!(
-                add_after_scroll.bounds().top() < add_before_scroll.bounds().top(),
-                "scrolling should move add button up with rows (before {:?}, after {:?})",
-                add_before_scroll.bounds().top(),
-                add_after_scroll.bounds().top()
-            );
-            assert!(
-                add_after_scroll.visible(),
-                "add button should become visible after scrolling to bottom"
-            );
-            assert_button_directly_below_row(
-                last_after_scroll,
-                add_after_scroll.bounds(),
-                "overflowing list after scroll",
-            );
-
-            window.click(spec.add_button_id, cx);
-            window.render_frame(cx);
-            assert_eq!((spec.row_ids)(pane.read(cx)).len(), 21);
-
-            if let Some(expected_select_bounds) = body_select_initial {
-                let select_after = window.find("body-mode-select");
-                assert!(
-                    select_after.visible(),
-                    "body mode selector must remain visible after scrolling rows"
-                );
-                assert_eq!(
-                    select_after.bounds(),
-                    expected_select_bounds,
-                    "body mode selector must stay anchored while rows scroll"
-                );
-            }
+            verify_add_button_scrolls_with_overflow(window, cx, pane, spec, body_select_initial);
         })
         .expect("verify key-value add button layout");
     }
 
+    fn verify_add_button_scrolls_with_overflow(
+        window: &mut Window,
+        cx: &mut gpui_kit::App,
+        pane: &Entity<RequestPaneView>,
+        spec: &KeyValueEditorSpec,
+        body_select_initial: Option<gpui_kit::Bounds<gpui_kit::Pixels>>,
+    ) {
+        pane.update(cx, |view, cx| {
+            for _ in 0..19 {
+                (spec.push_row)(view, window, cx);
+            }
+            cx.notify();
+        });
+        window.render_frame(cx);
+
+        let ids = (spec.row_ids)(pane.read(cx));
+        assert_eq!(ids.len(), 20);
+        let first_id = ids[0];
+        let last_id = *ids.last().expect("last row");
+        let last_before_scroll = window.find((spec.remove_prefix, last_id)).bounds();
+        let add_before_scroll = window.find(spec.add_button_id);
+        assert_button_directly_below_row(
+            last_before_scroll,
+            add_before_scroll.bounds(),
+            "overflowing list before scroll",
+        );
+        assert!(
+            add_before_scroll.bounds().bottom() > px(600.),
+            "with 20 rows in a 600px window, add button ({:?}) should be below viewport fold",
+            add_before_scroll.bounds()
+        );
+
+        window.scroll(
+            (spec.enabled_prefix, first_id),
+            ScrollDelta::Pixels(point(px(0.), px(-1200.))),
+            cx,
+        );
+        window.render_frame(cx);
+
+        let last_after_scroll = window.find((spec.remove_prefix, last_id)).bounds();
+        let add_after_scroll = window.find(spec.add_button_id);
+        assert!(
+            add_after_scroll.bounds().top() < add_before_scroll.bounds().top(),
+            "scrolling should move add button up with rows (before {:?}, after {:?})",
+            add_before_scroll.bounds().top(),
+            add_after_scroll.bounds().top()
+        );
+        assert!(
+            add_after_scroll.visible(),
+            "add button should become visible after scrolling to bottom"
+        );
+        assert_button_directly_below_row(
+            last_after_scroll,
+            add_after_scroll.bounds(),
+            "overflowing list after scroll",
+        );
+
+        window.click(spec.add_button_id, cx);
+        window.render_frame(cx);
+        assert_eq!((spec.row_ids)(pane.read(cx)).len(), 21);
+
+        if let Some(expected_select_bounds) = body_select_initial {
+            let select_after = window.find("body-mode-select");
+            assert!(
+                select_after.visible(),
+                "body mode selector must remain visible after scrolling rows"
+            );
+            assert_eq!(
+                select_after.bounds(),
+                expected_select_bounds,
+                "body mode selector must stay anchored while rows scroll"
+            );
+        }
+    }
+
     #[gpui_kit::test]
-    async fn params_add_button_renders_below_last_row(cx: &mut TestAppContext) {
+    fn params_add_button_renders_below_last_row(cx: &mut TestAppContext) {
         let (window, pane) = open_request_pane(cx);
         verify_add_button_tracks_last_row(
             cx,
@@ -1605,17 +1680,17 @@ mod tests {
                 remove_prefix: "param-remove",
                 row_ids: |view| view.params.rows.iter().map(|row| row.id).collect(),
                 push_row: |view, window, cx| {
-                    view.push_kv_row(RequestPaneView::params_mut, true, "", "", window, cx)
+                    view.push_kv_row(RequestPaneView::params_mut, true, "", "", window, cx);
                 },
             },
         );
     }
 
     #[gpui_kit::test]
-    async fn headers_add_button_renders_below_last_row(cx: &mut TestAppContext) {
+    fn headers_add_button_renders_below_last_row(cx: &mut TestAppContext) {
         let (window, pane) = open_request_pane(cx);
         cx.update_window(window, |_, _, cx| {
-            pane.update(cx, |view, cx| view.show_headers_tab(cx));
+            pane.update(cx, RequestPaneView::show_headers_tab);
         })
         .expect("switch to headers tab");
         verify_add_button_tracks_last_row(
@@ -1629,14 +1704,14 @@ mod tests {
                 remove_prefix: "header-remove",
                 row_ids: |view| view.headers.rows.iter().map(|row| row.id).collect(),
                 push_row: |view, window, cx| {
-                    view.push_kv_row(RequestPaneView::headers_mut, true, "", "", window, cx)
+                    view.push_kv_row(RequestPaneView::headers_mut, true, "", "", window, cx);
                 },
             },
         );
     }
 
     #[gpui_kit::test]
-    async fn form_urlencoded_add_button_renders_below_last_row(cx: &mut TestAppContext) {
+    fn form_urlencoded_add_button_renders_below_last_row(cx: &mut TestAppContext) {
         let (window, pane) = open_request_pane(cx);
         cx.update_window(window, |_, window, cx| {
             pane.update(cx, |view, cx| {
@@ -1656,14 +1731,14 @@ mod tests {
                 remove_prefix: "form-remove",
                 row_ids: |view| view.form_rows.rows.iter().map(|row| row.id).collect(),
                 push_row: |view, window, cx| {
-                    view.push_kv_row(RequestPaneView::form_rows_mut, true, "", "", window, cx)
+                    view.push_kv_row(RequestPaneView::form_rows_mut, true, "", "", window, cx);
                 },
             },
         );
     }
 
     #[gpui_kit::test]
-    async fn multipart_add_button_renders_below_last_row(cx: &mut TestAppContext) {
+    fn multipart_add_button_renders_below_last_row(cx: &mut TestAppContext) {
         let (window, pane) = open_request_pane(cx);
         cx.update_window(window, |_, window, cx| {
             pane.update(cx, |view, cx| {
@@ -1690,18 +1765,16 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    async fn default_headers_render_above_editor_collapse_and_reflect_overrides(
-        cx: &mut TestAppContext,
-    ) {
+    fn default_headers_render_above_editor_collapse_and_reflect_overrides(cx: &mut TestAppContext) {
         let (window, pane) = open_request_pane(cx);
         cx.update_window(window, |_, window, cx| {
-            pane.update(cx, |view, cx| view.show_headers_tab(cx));
+            pane.update(cx, RequestPaneView::show_headers_tab);
             window.render_frame(cx);
 
             // Default headers sit above the editable headers key-value editor with no
             // Override buttons or Overridden status badges.
             let toggle_bounds = window.find("default-headers-toggle").bounds();
-            let first_row_id = pane.read(cx).headers.rows[0].id as usize;
+            let first_row_id = pane.read(cx).headers.rows[0].id;
             let row1_expanded_bounds = window.find(("header-enabled", first_row_id)).bounds();
             assert!(
                 toggle_bounds.bottom() < row1_expanded_bounds.top(),
@@ -1719,7 +1792,7 @@ mod tests {
             );
             // Defaults are not persisted into the request's user headers.
             assert_eq!(pane.read(cx).collect_request(cx).headers.len(), 1);
-            assert!(pane.read(cx).collect_request(cx).headers[0].name.is_empty());
+            assert_eq!(pane.read(cx).collect_request(cx).headers[0].name, "");
 
             // Clicking the toggle collapses the default headers list and shifts row 1 upward.
             window.click("default-headers-toggle", cx);

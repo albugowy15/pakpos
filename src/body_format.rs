@@ -1,56 +1,61 @@
 //! Explicit formatting of textual request bodies, independent of GPUI.
 
-use std::fmt;
+use thiserror::Error;
 
 use crate::{config::XML_FORMAT_MAX_DEPTH, models::format_json};
 
-#[derive(Clone, Copy)]
+/// Target formatting mode for textual request bodies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BodyFormat {
+    /// Format as JSON without rewriting keys, numbers, or escapes.
     Json,
+    /// Format as XML while preserving declarations, attributes, and mixed content.
     Xml,
+    /// Detect XML (leading `<`) or JSON automatically for plain-text bodies.
     Auto,
 }
 
-#[derive(Debug)]
+/// Errors produced when formatting a textual request body.
+#[derive(Debug, Error)]
 pub enum FormatError {
-    Json(serde_json::Error),
-    Xml(roxmltree::Error),
+    /// Input was not valid JSON.
+    #[error("Invalid JSON: {0}")]
+    Json(#[from] serde_json::Error),
+    /// Input was not valid XML.
+    #[error("Invalid XML: {0}")]
+    Xml(#[from] roxmltree::Error),
+    /// Auto-detection could not parse the plain-text body as JSON or XML.
+    #[error("Plain Text formatting supports JSON or XML. This body is neither.")]
     UnsupportedText,
+    /// XML element depth exceeded [`XML_FORMAT_MAX_DEPTH`].
+    #[error("XML is nested too deeply to format (maximum {XML_FORMAT_MAX_DEPTH} levels).")]
     XmlNestingLimit,
 }
 
-impl fmt::Display for FormatError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Json(error) => write!(formatter, "Invalid JSON: {error}"),
-            Self::Xml(error) => write!(formatter, "Invalid XML: {error}"),
-            Self::UnsupportedText => formatter
-                .write_str("Plain Text formatting supports JSON or XML. This body is neither."),
-            Self::XmlNestingLimit => write!(
-                formatter,
-                "XML is nested too deeply to format (maximum {XML_FORMAT_MAX_DEPTH} levels)."
-            ),
-        }
-    }
-}
-
-impl std::error::Error for FormatError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Json(error) => Some(error),
-            Self::Xml(error) => Some(error),
-            Self::UnsupportedText | Self::XmlNestingLimit => None,
-        }
-    }
-}
-
+/// Formats `text` according to `format` using `indent_width` spaces per level.
+///
+/// # Errors
+///
+/// Returns [`FormatError::Json`] or [`FormatError::Xml`] when the input is
+/// syntactically invalid for the requested format, [`FormatError::UnsupportedText`]
+/// when [`BodyFormat::Auto`] detects neither JSON nor XML, or
+/// [`FormatError::XmlNestingLimit`] when XML nesting exceeds [`XML_FORMAT_MAX_DEPTH`].
+///
+/// # Examples
+///
+/// ```
+/// use pakpos::body_format::{BodyFormat, format_body};
+///
+/// let pretty = format_body(r#"{"a":1}"#, BodyFormat::Json, 2).unwrap();
+/// assert_eq!(pretty, "{\n  \"a\": 1\n}");
+/// ```
 pub fn format_body(
     text: &str,
     format: BodyFormat,
     indent_width: usize,
 ) -> Result<String, FormatError> {
     match format {
-        BodyFormat::Json => format_json(text, indent_width).map_err(FormatError::Json),
+        BodyFormat::Json => Ok(format_json(text, indent_width)?),
         BodyFormat::Xml => format_xml(text, indent_width),
         BodyFormat::Auto if text.trim_start().starts_with('<') => format_xml(text, indent_width),
         BodyFormat::Auto => {
@@ -60,7 +65,7 @@ pub fn format_body(
 }
 
 fn format_xml(text: &str, indent_width: usize) -> Result<String, FormatError> {
-    let document = roxmltree::Document::parse(text).map_err(FormatError::Xml)?;
+    let document = roxmltree::Document::parse(text)?;
     let root = document.root_element();
     let range = root.range();
     let mut output = String::with_capacity(text.len());
@@ -103,8 +108,8 @@ fn format_xml_node(
     // Use raw source ranges rather than serializing a DOM. This keeps attribute
     // order, quotes, namespace prefixes, entities, CDATA, and comments intact.
     let mut quote = None;
-    let opening_end = range.start
-        + source
+    let Some(opening_offset) =
+        source
             .char_indices()
             .find_map(|(index, character)| match (quote, character) {
                 (Some(delimiter), character) if delimiter == character => {
@@ -118,8 +123,16 @@ fn format_xml_node(
                 (None, '>') => Some(index + 1),
                 _ => None,
             })
-            .expect("validated XML has an opening tag");
-    let closing_start = range.start + source.rfind("</").expect("element has children");
+    else {
+        output.push_str(source);
+        return Ok(());
+    };
+    let Some(closing_offset) = source.rfind("</") else {
+        output.push_str(source);
+        return Ok(());
+    };
+    let opening_end = range.start + opening_offset;
+    let closing_start = range.start + closing_offset;
     let mut cursor = opening_end;
     for child in children.clone() {
         // Significant text or CDATA makes this mixed content. Preserve the

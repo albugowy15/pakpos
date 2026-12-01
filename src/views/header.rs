@@ -159,6 +159,50 @@ impl HeaderBarView {
                 });
         }
     }
+    fn render_collection_menu(
+        weak: gpui_kit::WeakEntity<Self>,
+        has_active_collection: bool,
+    ) -> impl IntoElement {
+        Button::new("collection-actions-menu")
+            .ghost()
+            .icon(IconName::Menu)
+            .tooltip("Collection actions")
+            .accessibility_label("Collection actions")
+            .dropdown_menu(move |menu, _, _| {
+                let w_new = weak.clone();
+                let w_imp = weak.clone();
+                let w_exp = weak.clone();
+                menu.item(
+                    PopupMenuItem::new("New Collection…")
+                        .icon(IconName::Plus)
+                        .on_click(move |_, _, cx| {
+                            let _ = w_new.update(cx, |_, cx| {
+                                cx.emit(HeaderEvent::NewCollection);
+                            });
+                        }),
+                )
+                .separator()
+                .item(
+                    PopupMenuItem::new("Import Collection…")
+                        .icon(IconName::FolderOpen)
+                        .on_click(move |_, _, cx| {
+                            let _ = w_imp.update(cx, |_, cx| {
+                                cx.emit(HeaderEvent::ImportCollection);
+                            });
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new("Export Collection…")
+                        .icon(IconName::ExternalLink)
+                        .disabled(!has_active_collection)
+                        .on_click(move |_, _, cx| {
+                            let _ = w_exp.update(cx, |_, cx| {
+                                cx.emit(HeaderEvent::ExportCollection);
+                            });
+                        }),
+                )
+            })
+    }
 }
 
 impl Render for HeaderBarView {
@@ -200,50 +244,10 @@ impl Render for HeaderBarView {
                     .justify_between()
                     .gap(spacing.md)
                     .child(
-                        h_flex().items_center().gap(spacing.sm).child(
-                            Button::new("collection-actions-menu")
-                                .ghost()
-                                .icon(IconName::Menu)
-                                .tooltip("Collection actions")
-                                .accessibility_label("Collection actions")
-                                .dropdown_menu({
-                                    let weak = weak.clone();
-                                    move |menu, _, _| {
-                                        let w_new = weak.clone();
-                                        let w_imp = weak.clone();
-                                        let w_exp = weak.clone();
-                                        menu.item(
-                                            PopupMenuItem::new("New Collection…")
-                                                .icon(IconName::Plus)
-                                                .on_click(move |_, _, cx| {
-                                                    let _ = w_new.update(cx, |_, cx| {
-                                                        cx.emit(HeaderEvent::NewCollection);
-                                                    });
-                                                }),
-                                        )
-                                        .separator()
-                                        .item(
-                                            PopupMenuItem::new("Import Collection…")
-                                                .icon(IconName::FolderOpen)
-                                                .on_click(move |_, _, cx| {
-                                                    let _ = w_imp.update(cx, |_, cx| {
-                                                        cx.emit(HeaderEvent::ImportCollection);
-                                                    });
-                                                }),
-                                        )
-                                        .item(
-                                            PopupMenuItem::new("Export Collection…")
-                                                .icon(IconName::ExternalLink)
-                                                .disabled(!has_active_collection)
-                                                .on_click(move |_, _, cx| {
-                                                    let _ = w_exp.update(cx, |_, cx| {
-                                                        cx.emit(HeaderEvent::ExportCollection);
-                                                    });
-                                                }),
-                                        )
-                                    }
-                                }),
-                        ),
+                        h_flex()
+                            .items_center()
+                            .gap(spacing.sm)
+                            .child(Self::render_collection_menu(weak, has_active_collection)),
                     )
                     .child(
                         div().w(px(260.)).child(
@@ -263,7 +267,7 @@ impl Render for HeaderBarView {
                                 .tooltip(layout_tooltip)
                                 .accessibility_label(layout_tooltip)
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.store.update(cx, |store, cx| store.toggle_layout(cx));
+                                    this.store.update(cx, WorkspaceStore::toggle_layout);
                                 })),
                         ),
                     ),

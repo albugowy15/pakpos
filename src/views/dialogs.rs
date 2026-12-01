@@ -35,7 +35,7 @@ struct NameDialogSpec {
 }
 
 fn open_name_dialog(
-    spec: NameDialogSpec,
+    spec: &'static NameDialogSpec,
     initial_value: Option<String>,
     window: &mut Window,
     cx: &mut App,
@@ -116,21 +116,16 @@ pub(crate) fn open_create_collection_dialog(
     cx: &mut App,
     on_create: impl Fn(String, &mut Window, &mut App) + 'static,
 ) {
-    open_name_dialog(
-        NameDialogSpec {
-            title: "Create collection",
-            label: "Collection name",
-            placeholder: "Collection name",
-            input_id: "create-collection-name",
-            cancel_id: "cancel-create-collection",
-            confirm_id: "confirm-create-collection",
-            confirm_label: "Create Collection",
-        },
-        None,
-        window,
-        cx,
-        on_create,
-    );
+    const SPEC: NameDialogSpec = NameDialogSpec {
+        title: "Create collection",
+        label: "Collection name",
+        placeholder: "Collection name",
+        input_id: "create-collection-name",
+        cancel_id: "cancel-create-collection",
+        confirm_id: "confirm-create-collection",
+        confirm_label: "Create Collection",
+    };
+    open_name_dialog(&SPEC, None, window, cx, on_create);
 }
 
 /// Opens the modal Rename Request dialog pre-filled with `current_name`.
@@ -140,21 +135,16 @@ pub(crate) fn open_rename_request_dialog(
     cx: &mut App,
     on_rename: impl Fn(String, &mut Window, &mut App) + 'static,
 ) {
-    open_name_dialog(
-        NameDialogSpec {
-            title: "Rename request",
-            label: "Request name",
-            placeholder: "Request name",
-            input_id: "rename-request-name",
-            cancel_id: "cancel-rename-request",
-            confirm_id: "confirm-rename-request",
-            confirm_label: "Done",
-        },
-        Some(current_name),
-        window,
-        cx,
-        on_rename,
-    );
+    const SPEC: NameDialogSpec = NameDialogSpec {
+        title: "Rename request",
+        label: "Request name",
+        placeholder: "Request name",
+        input_id: "rename-request-name",
+        cancel_id: "cancel-rename-request",
+        confirm_id: "confirm-rename-request",
+        confirm_label: "Done",
+    };
+    open_name_dialog(&SPEC, Some(current_name), window, cx, on_rename);
 }
 
 /// Opens the delete-request confirmation alert dialog.
@@ -184,8 +174,7 @@ pub(crate) fn open_delete_request_dialog(
 fn default_file_dialog_dir() -> PathBuf {
     std::env::var_os("HOME")
         .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
+        .map_or_else(|| PathBuf::from("."), PathBuf::from)
 }
 
 /// Prompts via the Linux XDG Desktop Portal for a single existing file.
@@ -235,7 +224,7 @@ pub(crate) fn open_import_collection_dialog(
             .title("Import collection")
             .w(px(560.))
             .on_close(move |_, _, cx| {
-                view_for_on_close.update(cx, |view, cx| view.cancel_active_op(cx));
+                view_for_on_close.update(cx, ImportCollectionDialogView::cancel_active_op);
             })
             .child(view_for_dialog.clone())
             .footer(
@@ -244,7 +233,8 @@ pub(crate) fn open_import_collection_dialog(
                         Button::new("cancel-import-collection")
                             .label("Cancel")
                             .on_click(move |_, window, cx| {
-                                view_for_cancel.update(cx, |view, cx| view.cancel_active_op(cx));
+                                view_for_cancel
+                                    .update(cx, ImportCollectionDialogView::cancel_active_op);
                                 window.close_dialog(cx);
                             }),
                     )
@@ -324,13 +314,13 @@ pub(crate) fn open_export_collection_dialog(
 /// Prompts via the Linux XDG Desktop Portal for a destination path to export a
 /// collection file.
 pub(crate) fn prompt_export_file<V: 'static>(
-    suggested_filename: String,
+    suggested_filename: &str,
     window: &mut Window,
     cx: &mut Context<V>,
     on_selected: impl FnOnce(&mut V, PathBuf, &mut Window, &mut Context<V>) + 'static,
 ) {
     let directory = default_file_dialog_dir();
-    let receiver = cx.prompt_for_new_path(&directory, Some(&suggested_filename));
+    let receiver = cx.prompt_for_new_path(&directory, Some(suggested_filename));
     cx.spawn_in(window, async move |view, cx| {
         if let Ok(Ok(Some(path))) = receiver.await {
             let _ = view.update_in(cx, |view, window, cx| {

@@ -11,10 +11,11 @@
 //! production lightweight; the integration suite validates exports against the
 //! vendored official schema.
 
-use std::{fmt, path::Path};
+use std::path::Path;
 
 use percent_encoding::percent_decode_str;
 use serde_json::{Map, Value, json};
+use thiserror::Error;
 use url::Url;
 
 use crate::{
@@ -26,13 +27,18 @@ use crate::{
     },
 };
 
+/// A Pakpos collection and its ordered requests produced by an importer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImportedCollection {
+    /// Collection metadata.
     pub summary: CollectionSummary,
+    /// Flattened, ordered requests belonging to the collection.
     pub requests: Vec<CollectionRequest>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Errors produced when importing or exporting Postman Collection v2.1 JSON.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("{0}")]
 pub struct PostmanError(String);
 
 impl PostmanError {
@@ -40,14 +46,6 @@ impl PostmanError {
         Self(message.into())
     }
 }
-
-impl fmt::Display for PostmanError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for PostmanError {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PostmanInspection {
@@ -61,6 +59,11 @@ pub(crate) struct PostmanInspection {
 /// Folder nodes are traversed only to find request leaves. Unsupported methods
 /// are skipped, while unsupported body modes are imported as an empty body.
 /// Postman-only behavior and unknown fields are intentionally discarded.
+///
+/// # Errors
+///
+/// Returns [`PostmanError`] if `source` is invalid JSON, does not match the
+/// Postman Collection v2.1 structure, or exceeds request count limits.
 pub fn import_collection(
     source: &str,
     source_directory: &Path,
@@ -154,6 +157,25 @@ fn count_items(items: &[Value], request_count: &mut usize, skipped_method_count:
     }
 }
 
+/// Serializes a Pakpos collection and its requests as Postman Collection v2.1 JSON.
+///
+/// Multipart file paths are rebased relative to `destination_directory` when
+/// possible so exported files remain portable across machines.
+///
+/// # Errors
+///
+/// Returns [`PostmanError`] if JSON serialization fails.
+///
+/// # Examples
+///
+/// ```
+/// use std::path::Path;
+/// use pakpos::{collections::CollectionSummary, postman::export_collection};
+///
+/// let summary = CollectionSummary::new("Demo");
+/// let json = export_collection(&summary, &[], Path::new(".")).unwrap();
+/// assert!(json.contains("\"name\": \"Demo\""));
+/// ```
 pub fn export_collection(
     collection: &CollectionSummary,
     requests: &[CollectionRequest],
@@ -226,8 +248,7 @@ fn import_request(
     let headers = request
         .get("header")
         .and_then(Value::as_array)
-        .map(|headers| import_key_values(headers))
-        .unwrap_or_default();
+        .map_or_else(Vec::new, |headers| import_key_values(headers));
     let body = import_body(request.get("body"), &headers, source_directory);
     let name = item
         .get("name")
@@ -412,14 +433,12 @@ fn import_body(body: Option<&Value>, headers: &[KeyValue], source_directory: &Pa
         Some("urlencoded") => RequestBody::FormUrlEncoded(import_key_values(
             body.get("urlencoded")
                 .and_then(Value::as_array)
-                .map(Vec::as_slice)
-                .unwrap_or_default(),
+                .map_or(&[], Vec::as_slice),
         )),
         Some("formdata") => RequestBody::Multipart(
             body.get("formdata")
                 .and_then(Value::as_array)
-                .map(|fields| import_formdata(fields, source_directory))
-                .unwrap_or_default(),
+                .map_or_else(Vec::new, |fields| import_formdata(fields, source_directory)),
         ),
         Some(mode) if mode != "none" => RequestBody::None,
         _ => RequestBody::None,

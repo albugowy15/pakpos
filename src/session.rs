@@ -42,27 +42,51 @@ impl SessionRequest {
     }
 }
 
+/// Minimal delta snapshot captured from a dirty [`CollectionSession`] for atomic persistence.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CollectionChanges {
+    /// Collection metadata to upsert.
     pub summary: CollectionSummary,
+    /// Request summaries whose metadata changed since the last saved baseline.
     pub changed_summaries: Vec<RequestSummary>,
+    /// Full request details whose payload changed since the last saved baseline.
     pub changed_requests: Vec<CollectionRequest>,
+    /// Previously persisted request UUIDs removed from the collection.
     pub deleted_requests: Vec<Uuid>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Borrowed view of one request row for sidebar rendering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RequestListItem<'a> {
+    /// Stable request UUID.
     pub id: Uuid,
+    /// Display title in the sidebar.
     pub name: &'a str,
+    /// Zero-based ordering position.
     pub position: u32,
+    /// Effective HTTP method (live editor method when loaded, cached summary method otherwise).
     pub method: &'a Method,
 }
 
+/// Outcome of removing a request from a [`CollectionSession`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RemoveRequestResult {
+    /// `true` if the removed request was the currently active selection.
     pub removed_active: bool,
 }
 
+/// In-memory aggregate tracking the open collection's selection, baselines, and dirty state.
+///
+/// # Examples
+///
+/// ```
+/// use pakpos::{collections::CollectionSummary, session::CollectionSession};
+///
+/// let mut session = CollectionSession::empty(CollectionSummary::new("Demo"));
+/// let request_id = session.add_request();
+/// assert_eq!(session.active_request(), Some(request_id));
+/// assert!(session.is_dirty());
+/// ```
 #[derive(Debug, Clone)]
 pub struct CollectionSession {
     summary: CollectionSummary,
@@ -72,6 +96,8 @@ pub struct CollectionSession {
 }
 
 impl CollectionSession {
+    /// Creates an empty session for a newly created collection.
+    #[must_use]
     pub fn empty(summary: CollectionSummary) -> Self {
         Self {
             summary,
@@ -81,6 +107,8 @@ impl CollectionSession {
         }
     }
 
+    /// Creates a session initialized from persisted request summaries, selecting the first request if any.
+    #[must_use]
     pub fn from_requests(summary: CollectionSummary, summaries: Vec<RequestSummary>) -> Self {
         let requests = summaries
             .into_iter()
@@ -100,18 +128,26 @@ impl CollectionSession {
         }
     }
 
+    /// Returns the open collection's metadata summary.
+    #[must_use]
     pub fn summary(&self) -> &CollectionSummary {
         &self.summary
     }
 
+    /// Returns the UUID of the currently selected request, if any.
+    #[must_use]
     pub fn active_request(&self) -> Option<Uuid> {
         self.active_request
     }
 
+    /// Returns the UUID of the first request in collection order, if any.
+    #[must_use]
     pub fn first_request(&self) -> Option<Uuid> {
         self.requests.first().map(|request| request.summary.id)
     }
 
+    /// Returns the display name of `request_id`, if it exists in this session.
+    #[must_use]
     pub fn request_name(&self, request_id: Uuid) -> Option<&str> {
         self.requests
             .iter()
@@ -119,6 +155,8 @@ impl CollectionSession {
             .map(|request| request.summary.name.as_str())
     }
 
+    /// Returns a reference to the loaded [`Request`] details for `request_id`, if resident in memory.
+    #[must_use]
     pub fn request(&self, request_id: Uuid) -> Option<&Request> {
         self.requests
             .iter()
@@ -126,6 +164,8 @@ impl CollectionSession {
             .and_then(|request| request.request.as_deref())
     }
 
+    /// Returns a cheap [`Arc`] clone of the loaded [`Request`] details for `request_id`, if resident.
+    #[must_use]
     pub fn shared_request(&self, request_id: Uuid) -> Option<Arc<Request>> {
         self.requests
             .iter()
@@ -133,6 +173,8 @@ impl CollectionSession {
             .and_then(|entry| entry.request.clone())
     }
 
+    /// Returns the summary and optionally loaded request details for `request_id`.
+    #[must_use]
     pub fn request_source(
         &self,
         request_id: Uuid,
@@ -143,6 +185,7 @@ impl CollectionSession {
             .map(|request| (request.summary.clone(), request.request.clone()))
     }
 
+    /// Iterates over lightweight sidebar entries for all requests in collection order.
     pub fn request_items(&self) -> impl Iterator<Item = RequestListItem<'_>> {
         self.requests.iter().map(|request| RequestListItem {
             id: request.summary.id,
@@ -151,15 +194,17 @@ impl CollectionSession {
             method: request
                 .request
                 .as_ref()
-                .map(|request| &request.method)
-                .unwrap_or(&request.summary.method),
+                .map_or(&request.summary.method, |request| &request.method),
         })
     }
 
+    /// Returns `true` when any request summary, loaded detail, or deletion awaits persistence.
+    #[must_use]
     pub fn is_dirty(&self) -> bool {
         !self.deleted_requests.is_empty() || self.requests.iter().any(SessionRequest::is_dirty)
     }
 
+    /// Records the latest editor state for the active request without cloning unchanged baselines.
     pub fn capture_active(&mut self, request: Request) {
         let Some(active_id) = self.active_request else {
             return;
@@ -182,6 +227,7 @@ impl CollectionSession {
         }
     }
 
+    /// Selects `request_id`, evicts clean inactive details, and reports whether its details are loaded.
     pub fn select_request(&mut self, request_id: Uuid) -> Option<bool> {
         let request = self
             .requests
@@ -193,6 +239,7 @@ impl CollectionSession {
         Some(loaded)
     }
 
+    /// Merges request details loaded from SQLite without overwriting newer local metadata edits.
     pub fn apply_loaded_request(&mut self, loaded: CollectionRequest) -> bool {
         let request_id = loaded.summary.id;
         let Some(request) = self
@@ -233,10 +280,12 @@ impl CollectionSession {
         Some(shared)
     }
 
+    /// Appends a new default HTTP request, selects it, and returns its UUID.
     pub fn add_request(&mut self) -> Uuid {
         self.add_request_with(Request::default())
     }
 
+    /// Appends a new request initialized with `request`, selects it, and returns its UUID.
     pub fn add_request_with(&mut self, request: Request) -> Uuid {
         let position = self.next_position();
         let request = CollectionRequest::new(self.summary.id, "HTTP Request", position, request);
@@ -252,9 +301,10 @@ impl CollectionSession {
         request_id
     }
 
+    /// Duplicates `source_summary` and its shared `request` payload as a new active request.
     pub fn duplicate_request(
         &mut self,
-        source_summary: RequestSummary,
+        source_summary: &RequestSummary,
         request: Arc<Request>,
     ) -> Uuid {
         let duplicate = CollectionRequest::new(
@@ -275,6 +325,7 @@ impl CollectionSession {
         request_id
     }
 
+    /// Renames `request_id` if it exists and the new name differs, returning whether a change occurred.
     pub fn rename_request(&mut self, request_id: Uuid, name: impl Into<String>) -> bool {
         let name = name.into();
         let Some(request) = self
@@ -291,6 +342,7 @@ impl CollectionSession {
         true
     }
 
+    /// Removes `request_id` from the session, recording a pending deletion if it was previously saved.
     pub fn remove_request(&mut self, request_id: Uuid) -> RemoveRequestResult {
         let removed_active = self.active_request == Some(request_id);
         if let Some(index) = self
@@ -309,6 +361,8 @@ impl CollectionSession {
         RemoveRequestResult { removed_active }
     }
 
+    /// Builds a minimal [`CollectionChanges`] delta for persistence, or returns `None` if clean.
+    #[must_use]
     pub fn pending_changes(&self) -> Option<CollectionChanges> {
         if !self.is_dirty() {
             return None;
@@ -338,6 +392,7 @@ impl CollectionSession {
         })
     }
 
+    /// Reconciles saved baselines against a completed [`CollectionChanges`] snapshot and evicts clean inactive details.
     pub fn apply_saved(&mut self, saved: &CollectionChanges) {
         if self.summary.id != saved.summary.id {
             return;
@@ -500,7 +555,7 @@ mod tests {
         let (summary, Some(source)) = session.request_source(id).unwrap() else {
             panic!("loaded request");
         };
-        let duplicate = session.duplicate_request(summary, Arc::clone(&source));
+        let duplicate = session.duplicate_request(&summary, Arc::clone(&source));
         assert!(Arc::ptr_eq(
             &source,
             &session.shared_request(duplicate).unwrap()
@@ -563,7 +618,7 @@ mod tests {
         let changes = session.pending_changes().unwrap();
         assert_eq!(changes.changed_summaries[0].name, "Create user");
         assert_eq!(changes.changed_requests.len(), 1);
-        assert!(changes.deleted_requests.is_empty());
+        assert_eq!(changes.deleted_requests, Vec::<Uuid>::new());
 
         session.apply_saved(&changes);
         assert!(!session.is_dirty());
