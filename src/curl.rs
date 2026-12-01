@@ -73,14 +73,7 @@ pub fn to_command(request: impl Borrow<Request>) -> Result<String, CurlError> {
             && !header.is_blank_header()
             && header.name.eq_ignore_ascii_case("content-type")
     });
-    let generated_content_type = match &request.body {
-        RequestBody::Json(_) => Some("application/json"),
-        RequestBody::Xml(_) => Some("application/xml"),
-        RequestBody::FormUrlEncoded(_) => Some("application/x-www-form-urlencoded"),
-        RequestBody::Text(_) => Some("text/plain"),
-        RequestBody::None | RequestBody::Multipart(_) => None,
-    };
-    if !has_content_type && let Some(content_type) = generated_content_type {
+    if !has_content_type && let Some(content_type) = request.body.mode().default_content_type() {
         command.push_str(" --header ");
         shell_quote_into(&mut command, &format!("Content-Type: {content_type}"));
     }
@@ -830,5 +823,12 @@ mod tests {
                 .is_err()
         );
         assert!(from_command("curl -d '{}' -F 'name=value' https://example.com").is_err());
+    }
+
+    #[test]
+    fn rejects_user_agent_flag_and_header_override() {
+        assert!(from_command("curl -A 'CustomBot' https://example.com").is_err());
+        assert!(from_command("curl --user-agent 'CustomBot' https://example.com").is_err());
+        assert!(from_command("curl -H 'User-Agent: CustomBot' https://example.com").is_err());
     }
 }

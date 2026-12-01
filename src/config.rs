@@ -8,6 +8,14 @@ use std::time::Duration;
 use reqwest::Method;
 
 pub const APPLICATION_ID: &str = "com.bughowi.Pakpos";
+/// Default `User-Agent` header sent when a request does not specify one.
+pub const DEFAULT_USER_AGENT: &str = "pakpos";
+/// Default `Accept` header sent when a request does not specify one.
+pub const DEFAULT_ACCEPT: &str = "*/*";
+/// Default `Accept-Encoding` header sent by Reqwest's decompression middleware
+/// when a request does not specify one (matches enabled Cargo features:
+/// `zstd`, `gzip`, `deflate`, `brotli`).
+pub const DEFAULT_ACCEPT_ENCODING: &str = "zstd,gzip,deflate,br";
 pub const POSTMAN_COLLECTION_SCHEMA: &str =
     "https://schema.getpostman.com/json/collection/v2.1.0/collection.json";
 pub const OPENAPI_3_0_VERSION: &str = "3.0.3";

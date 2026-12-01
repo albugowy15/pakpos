@@ -5,18 +5,18 @@
 use std::path::PathBuf;
 
 use gpui_kit::{
-    App, AppContext as _, Context, Div, Entity, EventEmitter, Focusable as _,
+    AnyElement, App, AppContext as _, Context, Div, Entity, EventEmitter, Focusable as _,
     InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString, Styled as _,
     Subscription, Window,
     assets::IconName as LucideIcon,
     component::{
-        ActiveTheme as _, Disableable as _, IconName,
+        ActiveTheme as _, Disableable as _, IconName, Sizable as _,
         button::{Button, ButtonVariants as _, DropdownButton},
         checkbox::Checkbox,
         h_flex,
         input::{Editor, EditorState, Input, InputEvent, InputState, TabSize},
         menu::PopupMenuItem,
-        scroll::{Scrollable, ScrollableElement as _},
+        scroll::{Scrollable, ScrollableElement as _, Scrollbar},
         select::{SearchableVec, Select, SelectEvent, SelectItem, SelectState},
         tab::{Tab, TabBar},
         v_flex,
@@ -28,7 +28,10 @@ use gpui_kit::{
 use pakpos::{
     body_format::{BodyFormat, format_body},
     config::{EDITOR_INDENT_WIDTH, EDITOR_TAB_WIDTH, SUPPORTED_METHODS},
-    models::{BodyMode, KeyValue, Method, MultipartField, MultipartValue, Request, RequestBody},
+    models::{
+        BodyMode, DefaultHeader, KeyValue, Method, MultipartField, MultipartValue, Request,
+        RequestBody, default_headers,
+    },
 };
 
 use crate::{
@@ -295,6 +298,7 @@ pub(crate) struct RequestPaneView {
     next_row_id: u64,
     params: KeyValueList,
     headers: KeyValueList,
+    default_headers_expanded: bool,
     body_mode_select: Entity<SelectState<SearchableVec<BodyModeChoice>>>,
     body_mode: BodyMode,
     body_editor: Entity<EditorState>,
@@ -434,6 +438,7 @@ impl RequestPaneView {
             next_row_id: 1,
             params: KeyValueList::new(PARAMS_SPEC),
             headers: KeyValueList::new(HEADERS_SPEC),
+            default_headers_expanded: true,
             body_mode_select,
             body_mode: BodyMode::None,
             body_editor,
@@ -481,13 +486,42 @@ impl RequestPaneView {
         cx.subscribe_in(
             input,
             window,
-            |_, _, event: &InputEvent, _, cx| match event {
+            |this, _, event: &InputEvent, _, cx| match event {
+                InputEvent::Change => {
+                    if this.active_tab == RequestTab::Headers {
+                        cx.notify();
+                    }
+                }
                 InputEvent::Blur => cx.emit(RequestPaneEvent::AutosaveRequested),
                 InputEvent::PressEnter {
                     secondary: true, ..
                 } => cx.emit(RequestPaneEvent::SendRequested),
                 _ => {}
             },
+        )
+    }
+
+    fn current_default_headers(&self, cx: &App) -> Vec<DefaultHeader> {
+        let active_names: Vec<SharedString> = self
+            .headers
+            .rows
+            .iter()
+            .filter_map(|row| {
+                if !row.enabled {
+                    return None;
+                }
+                let name = row.name.read(cx).value();
+                let value = row.value.read(cx).value();
+                if name.trim().is_empty() && value.is_empty() {
+                    None
+                } else {
+                    Some(name)
+                }
+            })
+            .collect();
+        default_headers(
+            self.body_mode,
+            active_names.iter().map(SharedString::as_str),
         )
     }
 
@@ -808,6 +842,7 @@ impl RequestPaneView {
         &self,
         get_list: fn(&mut Self) -> &mut KeyValueList,
         list: &KeyValueList,
+        header: Option<AnyElement>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let spec = list.spec;
@@ -815,6 +850,7 @@ impl RequestPaneView {
         render_key_value_list(
             spec.scroll_id,
             !list.rows.is_empty(),
+            header,
             list.rows.iter().map(|row| {
                 let row_id = row.id;
                 let enabled = row.enabled;
@@ -877,6 +913,97 @@ impl RequestPaneView {
         )
     }
 
+    fn render_default_headers_section(&self, cx: &mut Context<Self>) -> AnyElement {
+        let defaults = self.current_default_headers(cx);
+        let toggle_label = format!("Default headers ({})", defaults.len());
+
+        let theme = cx.theme();
+        let border = theme.border;
+        let muted_fg = theme.muted_foreground;
+        let secondary_bg = theme.secondary;
+        let radius = theme.radius;
+        let mono_font = theme.mono_font_family.clone();
+        let expanded = self.default_headers_expanded;
+
+        v_flex()
+            .id("default-headers-section")
+            .w_full()
+            .pb_2()
+            .mb_1()
+            .border_b_1()
+            .border_color(border)
+            .gap_1p5()
+            .child(
+                h_flex().w_full().items_center().child(
+                    Button::new("default-headers-toggle")
+                        .ghost()
+                        .xsmall()
+                        .icon(if expanded {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronRight
+                        })
+                        .label(toggle_label)
+                        .tooltip("Headers sent automatically; add a matching header below to override (except User-Agent)")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.default_headers_expanded = !this.default_headers_expanded;
+                            cx.notify();
+                        })),
+                ),
+            )
+            .when(expanded, |this| {
+                this.child(
+                    v_flex()
+                        .id("default-headers-list")
+                        .w_full()
+                        .gap_1()
+                        .children(defaults.into_iter().enumerate().map(|(index, header)| {
+                            let overridden = header.overridden;
+                            h_flex()
+                                .id(("default-header-row", index))
+                                .w_full()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .px_2()
+                                        .py_1()
+                                        .rounded(radius)
+                                        .bg(secondary_bg)
+                                        .border_1()
+                                        .border_color(border)
+                                        .font_family(mono_font.clone())
+                                        .text_xs()
+                                        .text_color(muted_fg)
+                                        .truncate()
+                                        .when(overridden, |el| el.line_through().opacity(0.6))
+                                        .child(header.name),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .px_2()
+                                        .py_1()
+                                        .rounded(radius)
+                                        .bg(secondary_bg)
+                                        .border_1()
+                                        .border_color(border)
+                                        .font_family(mono_font.clone())
+                                        .text_xs()
+                                        .text_color(muted_fg)
+                                        .truncate()
+                                        .when(overridden, |el| el.line_through().opacity(0.6))
+                                        .child(header.value),
+                                )
+                        })),
+                )
+            })
+            .into_any_element()
+    }
+
     fn render_body_editor(
         &self,
         aria_label: &'static str,
@@ -919,6 +1046,7 @@ impl RequestPaneView {
         render_key_value_list(
             "multipart-rows-scroll",
             !self.multipart_rows.is_empty(),
+            None,
             self.multipart_rows.iter().map(|item| {
                 let row_id = item.row.id;
                 let enabled = item.row.enabled;
@@ -1047,7 +1175,7 @@ impl RequestPaneView {
                         .into_any_element()
                 }
                 BodyMode::FormUrlEncoded => self
-                    .render_key_value_tab(Self::form_rows_mut, &self.form_rows, cx)
+                    .render_key_value_tab(Self::form_rows_mut, &self.form_rows, None, cx)
                     .into_any_element(),
                 BodyMode::Multipart => self.render_multipart_tab(cx).into_any_element(),
             })
@@ -1057,6 +1185,7 @@ impl RequestPaneView {
 fn render_key_value_list<R>(
     scroll_id: &'static str,
     has_rows: bool,
+    header: Option<AnyElement>,
     rows: impl IntoIterator<Item = R>,
     add_button: Button,
 ) -> Scrollable<Div>
@@ -1070,11 +1199,18 @@ where
         .overflow_y_scrollbar()
         .id(scroll_id)
         .child(
-            v_flex().w_full().gap_2().pb_1().children(rows).child(
-                h_flex()
-                    .when(has_rows, |this| this.pt_1())
-                    .child(add_button),
-            ),
+            v_flex()
+                .w_full()
+                .pr(Scrollbar::width())
+                .gap_2()
+                .pb_1()
+                .children(header)
+                .children(rows)
+                .child(
+                    h_flex()
+                        .when(has_rows, |this| this.pt_1())
+                        .child(add_button),
+                ),
         )
 }
 
@@ -1220,12 +1356,22 @@ impl Render for RequestPaneView {
                         RequestTab::Params => v_flex()
                             .size_full()
                             .p_3()
-                            .child(self.render_key_value_tab(Self::params_mut, &self.params, cx))
+                            .child(self.render_key_value_tab(
+                                Self::params_mut,
+                                &self.params,
+                                None,
+                                cx,
+                            ))
                             .into_any_element(),
                         RequestTab::Headers => v_flex()
                             .size_full()
                             .p_3()
-                            .child(self.render_key_value_tab(Self::headers_mut, &self.headers, cx))
+                            .child(self.render_key_value_tab(
+                                Self::headers_mut,
+                                &self.headers,
+                                Some(self.render_default_headers_section(cx)),
+                                cx,
+                            ))
                             .into_any_element(),
                         RequestTab::Body => self.render_body_tab(cx).into_any_element(),
                     }),
@@ -1541,5 +1687,99 @@ mod tests {
                 },
             },
         );
+    }
+
+    #[gpui_kit::test]
+    async fn default_headers_render_above_editor_collapse_and_reflect_overrides(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, pane) = open_request_pane(cx);
+        cx.update_window(window, |_, window, cx| {
+            pane.update(cx, |view, cx| view.show_headers_tab(cx));
+            window.render_frame(cx);
+
+            // Default headers sit above the editable headers key-value editor with no
+            // Override buttons or Overridden status badges.
+            let toggle_bounds = window.find("default-headers-toggle").bounds();
+            let first_row_id = pane.read(cx).headers.rows[0].id as usize;
+            let row1_expanded_bounds = window.find(("header-enabled", first_row_id)).bounds();
+            assert!(
+                toggle_bounds.bottom() < row1_expanded_bounds.top(),
+                "default headers toggle ({toggle_bounds:?}) must sit above first editable row ({row1_expanded_bounds:?})"
+            );
+            assert!(
+                window
+                    .try_find(("override-default-header", 0_usize))
+                    .is_none()
+            );
+            assert!(
+                window
+                    .try_find(("default-header-overridden", 0_usize))
+                    .is_none()
+            );
+            // Defaults are not persisted into the request's user headers.
+            assert_eq!(pane.read(cx).collect_request(cx).headers.len(), 1);
+            assert!(pane.read(cx).collect_request(cx).headers[0].name.is_empty());
+
+            // Clicking the toggle collapses the default headers list and shifts row 1 upward.
+            window.click("default-headers-toggle", cx);
+            window.render_frame(cx);
+            let row1_collapsed_bounds = window.find(("header-enabled", first_row_id)).bounds();
+            assert!(
+                row1_collapsed_bounds.top() < row1_expanded_bounds.top(),
+                "collapsing default headers should move row 1 up (expanded {:?}, collapsed {:?})",
+                row1_expanded_bounds.top(),
+                row1_collapsed_bounds.top()
+            );
+
+            // Re-expanding restores row 1 to its original vertical position.
+            window.click("default-headers-toggle", cx);
+            window.render_frame(cx);
+            assert_eq!(
+                window.find(("header-enabled", first_row_id)).bounds().top(),
+                row1_expanded_bounds.top()
+            );
+
+            // Adding a header matching Accept marks Accept overridden; unchecking restores it.
+            let row1_name = pane.read(cx).headers.rows[0].name.clone();
+            row1_name.update(cx, |input, cx| {
+                input.insert("accept", window, cx);
+            });
+            window.render_frame(cx);
+            assert!(pane.read(cx).current_default_headers(cx)[1].overridden);
+
+            window.click(("header-enabled", first_row_id), cx);
+            window.render_frame(cx);
+            assert!(!pane.read(cx).current_default_headers(cx)[1].overridden);
+
+            // Adding a User-Agent row never marks the protected User-Agent default overridden.
+            window.click("add-header", cx);
+            window.render_frame(cx);
+            let row2_name = pane.read(cx).headers.rows[1].name.clone();
+            row2_name.update(cx, |input, cx| {
+                input.insert("user-agent", window, cx);
+            });
+            window.render_frame(cx);
+            assert!(!pane.read(cx).current_default_headers(cx)[0].overridden);
+
+            // Switching body modes updates the Content-Type default header row.
+            pane.update(cx, |view, cx| {
+                view.set_body_mode_for_test(BodyMode::Json, window, cx);
+            });
+            window.render_frame(cx);
+            let defaults = pane.read(cx).current_default_headers(cx);
+            assert_eq!(defaults[3].name, "Content-Type");
+            assert_eq!(defaults[3].value, "application/json");
+            assert!(!defaults[3].overridden);
+
+            pane.update(cx, |view, cx| {
+                view.set_body_mode_for_test(BodyMode::Multipart, window, cx);
+            });
+            window.render_frame(cx);
+            let defaults = pane.read(cx).current_default_headers(cx);
+            assert_eq!(defaults[3].name, "Content-Type");
+            assert_eq!(defaults[3].value, "multipart/form-data; boundary=<auto>");
+        })
+        .expect("verify default headers UI behavior");
     }
 }

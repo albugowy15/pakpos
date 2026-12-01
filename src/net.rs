@@ -21,7 +21,9 @@ use reqwest::{
 };
 use tokio::sync::oneshot;
 
-use crate::config::{REQUEST_TIMEOUT, SPEC_IMPORT_MAX_BYTES, SPEC_URL_MAX_REDIRECTS};
+use crate::config::{
+    DEFAULT_USER_AGENT, REQUEST_TIMEOUT, SPEC_IMPORT_MAX_BYTES, SPEC_URL_MAX_REDIRECTS,
+};
 use crate::models::{MultipartValue, Request, RequestBody, ValidationError};
 use crate::response::{ResponseBodyCollector, system_download_directory};
 pub use crate::response::{ResponseData, ResponseHeader};
@@ -99,6 +101,7 @@ async fn execute_inner(
     let request = request.validated().map_err(RequestError::Validation)?;
     ensure_tls_crypto_provider();
     let client = Client::builder()
+        .user_agent(DEFAULT_USER_AGENT)
         // Redirects are presented to the user as received. Following them would
         // hide an HTTP exchange and diverge from Pakpos's explicit request model.
         .redirect(Policy::none())
@@ -134,35 +137,20 @@ async fn execute_inner(
     }
 
     let mut outbound = client.request(request.method, url).headers(headers);
+    if !has_content_type && let Some(content_type) = request.body.mode().default_content_type() {
+        outbound = outbound.header(CONTENT_TYPE, content_type);
+    }
     match request.body {
         RequestBody::None => {}
-        RequestBody::Json(body) => {
-            if !has_content_type {
-                outbound = outbound.header(CONTENT_TYPE, "application/json");
-            }
-            outbound = outbound.body(body);
-        }
-        RequestBody::Xml(body) => {
-            if !has_content_type {
-                outbound = outbound.header(CONTENT_TYPE, "application/xml");
-            }
+        RequestBody::Json(body) | RequestBody::Xml(body) | RequestBody::Text(body) => {
             outbound = outbound.body(body);
         }
         RequestBody::FormUrlEncoded(fields) => {
-            if !has_content_type {
-                outbound = outbound.header(CONTENT_TYPE, "application/x-www-form-urlencoded");
-            }
             let mut serializer = url::form_urlencoded::Serializer::new(String::new());
             for field in fields {
                 serializer.append_pair(&field.name, &field.value);
             }
             outbound = outbound.body(serializer.finish());
-        }
-        RequestBody::Text(body) => {
-            if !has_content_type {
-                outbound = outbound.header(CONTENT_TYPE, "text/plain");
-            }
-            outbound = outbound.body(body);
         }
         RequestBody::Multipart(fields) => {
             let mut form = Form::new();
@@ -327,6 +315,7 @@ async fn fetch_spec_text_inner(
 
     ensure_tls_crypto_provider();
     let client = Client::builder()
+        .user_agent(DEFAULT_USER_AGENT)
         .redirect(Policy::custom(|attempt| {
             if attempt.previous().len() >= SPEC_URL_MAX_REDIRECTS {
                 attempt.error("too many redirects")
@@ -778,6 +767,7 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let body = "openapi: 3.1.0\ninfo:\n  title: Redirected\n  version: 1.0.0\npaths: {}\n";
         let body_clone = body.to_owned();
+        let (wire_tx, wire_rx) = mpsc::channel();
         let server = std::thread::spawn(move || {
             for i in 0..2 {
                 let (mut stream, _) = listener.accept().unwrap();
@@ -785,7 +775,10 @@ mod tests {
                     .set_read_timeout(Some(std::time::Duration::from_secs(2)))
                     .unwrap();
                 let mut buf = [0_u8; 1024];
-                let _ = stream.read(&mut buf);
+                let read = stream.read(&mut buf).unwrap();
+                wire_tx
+                    .send(String::from_utf8_lossy(&buf[..read]).into_owned())
+                    .unwrap();
                 if i == 0 {
                     write!(
                         stream,
@@ -810,6 +803,16 @@ mod tests {
             .unwrap();
         server.join().unwrap();
 
+        let first_wire = wire_rx.recv().unwrap().to_ascii_lowercase();
+        let second_wire = wire_rx.recv().unwrap().to_ascii_lowercase();
+        assert!(
+            first_wire.contains(&format!("user-agent: {DEFAULT_USER_AGENT}\r\n")),
+            "expected default User-Agent on initial spec fetch: {first_wire}"
+        );
+        assert!(
+            second_wire.contains(&format!("user-agent: {DEFAULT_USER_AGENT}\r\n")),
+            "expected default User-Agent on redirected spec fetch: {second_wire}"
+        );
         assert_eq!(text, body);
         assert_eq!(final_url.path(), "/v1/openapi.yaml");
     }
@@ -943,5 +946,108 @@ mod tests {
                 "failed to decompress Content-Encoding: {encoding}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn sends_default_headers_and_allows_case_insensitive_overrides() {
+        use crate::config::{DEFAULT_ACCEPT, DEFAULT_ACCEPT_ENCODING};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (wire_tx, wire_rx) = mpsc::channel();
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                    .unwrap();
+                let mut buf = [0_u8; 2048];
+                let read = stream.read(&mut buf).unwrap();
+                wire_tx
+                    .send(String::from_utf8_lossy(&buf[..read]).into_owned())
+                    .unwrap();
+                stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .unwrap();
+            }
+        });
+
+        // Request 1: no enabled default overrides (disabled User-Agent is ignored).
+        let default_request = Request {
+            method: Method::GET,
+            url: format!("http://{address}/defaults"),
+            params: Vec::new(),
+            headers: vec![KeyValue {
+                enabled: false,
+                name: "User-Agent".to_owned(),
+                value: "ignored-disabled-agent".to_owned(),
+            }],
+            body: RequestBody::None,
+        };
+        let (_tx1, rx1) = oneshot::channel();
+        let response1 = execute(default_request, rx1).await.unwrap();
+        assert_eq!(response1.status, 200);
+
+        // Request 2: custom Accept and Accept-Encoding override defaults while
+        // User-Agent remains pakpos.
+        let custom_request = Request {
+            method: Method::GET,
+            url: format!("http://{address}/custom"),
+            params: Vec::new(),
+            headers: vec![
+                KeyValue::enabled("ACCEPT", "application/json"),
+                KeyValue::enabled("Accept-Encoding", "gzip"),
+            ],
+            body: RequestBody::None,
+        };
+        let (_tx2, rx2) = oneshot::channel();
+        let response2 = execute(custom_request, rx2).await.unwrap();
+        assert_eq!(response2.status, 200);
+        server.join().unwrap();
+
+        let wire1 = wire_rx.recv().unwrap().to_ascii_lowercase();
+        assert!(
+            wire1.contains(&format!("user-agent: {DEFAULT_USER_AGENT}\r\n")),
+            "expected default User-Agent, got:\n{wire1}"
+        );
+        assert!(
+            wire1.contains(&format!("accept: {DEFAULT_ACCEPT}\r\n")),
+            "expected default Accept, got:\n{wire1}"
+        );
+        assert!(
+            wire1.contains(&format!("accept-encoding: {DEFAULT_ACCEPT_ENCODING}\r\n")),
+            "expected default Accept-Encoding, got:\n{wire1}"
+        );
+        assert!(!wire1.contains("ignored-disabled-agent"));
+
+        let wire2 = wire_rx.recv().unwrap().to_ascii_lowercase();
+        assert!(
+            wire2.contains(&format!("user-agent: {DEFAULT_USER_AGENT}\r\n")),
+            "expected default User-Agent to stay pakpos, got:\n{wire2}"
+        );
+        assert!(
+            wire2.contains("accept: application/json\r\n"),
+            "expected custom Accept, got:\n{wire2}"
+        );
+        assert!(!wire2.contains(&format!("accept: {DEFAULT_ACCEPT}\r\n")));
+        assert!(
+            wire2.contains("accept-encoding: gzip\r\n"),
+            "expected custom Accept-Encoding, got:\n{wire2}"
+        );
+        assert!(!wire2.contains(&format!("accept-encoding: {DEFAULT_ACCEPT_ENCODING}\r\n")));
+
+        // Request 3: attempting to override User-Agent is rejected at validation.
+        let blocked_request = Request {
+            method: Method::GET,
+            url: format!("http://{address}/blocked"),
+            params: Vec::new(),
+            headers: vec![KeyValue::enabled("user-agent", "custom-client/2.0")],
+            body: RequestBody::None,
+        };
+        let (_tx3, rx3) = oneshot::channel();
+        assert!(matches!(
+            execute(blocked_request, rx3).await,
+            Err(RequestError::Validation(ValidationError::ManualUserAgent))
+        ));
     }
 }
