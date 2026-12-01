@@ -86,5 +86,31 @@ pub(super) fn initialize(connection: &mut Connection) -> Result<(), StorageError
             ",
         )
         .map_err(StorageError::Database)?;
+
+    // Drop orphaned pre-v0.5.1 tables when the current 6-table `requests(id)`
+    // schema is active. Their legacy `REFERENCES requests(node_id)` foreign
+    // keys otherwise cause SQLite `foreign key mismatch` errors on writes.
+    let has_current_requests_schema: bool = transaction
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('requests') WHERE name = 'id')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(StorageError::Database)?;
+    if has_current_requests_schema {
+        transaction
+            .execute_batch(
+                "
+                DROP TABLE IF EXISTS request_headers;
+                DROP TABLE IF EXISTS form_urlencoded_fields;
+                DROP TABLE IF EXISTS multipart_fields;
+                DROP TABLE IF EXISTS response_headers;
+                DROP TABLE IF EXISTS response_notices;
+                DROP TABLE IF EXISTS collection_nodes;
+                ",
+            )
+            .map_err(StorageError::Database)?;
+    }
+
     transaction.commit().map_err(StorageError::Database)
 }

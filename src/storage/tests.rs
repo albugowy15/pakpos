@@ -736,3 +736,89 @@ fn failed_initialization_rolls_back_created_tables() {
     initialize(&mut connection).unwrap();
     initialize(&mut connection).unwrap();
 }
+
+#[test]
+fn drops_orphaned_legacy_tables_so_foreign_key_writes_succeed() {
+    let path = env::temp_dir().join(format!(
+        "pakpos-legacy-orphan-test-{}.sqlite3",
+        Uuid::new_v4()
+    ));
+    {
+        let mut connection = Connection::open(&path).unwrap();
+        connection
+            .pragma_update(None, "foreign_keys", "ON")
+            .unwrap();
+        initialize(&mut connection).unwrap();
+        // Simulate orphaned pre-v0.5.1 tables left beside the current `requests(id)` schema.
+        connection
+            .execute_batch(
+                "
+                CREATE TABLE collection_nodes (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    collection_id TEXT NOT NULL REFERENCES collections(id) ON DELETE CASCADE,
+                    name TEXT NOT NULL,
+                    position INTEGER NOT NULL
+                ) STRICT;
+                CREATE TABLE request_headers (
+                    request_id TEXT NOT NULL REFERENCES requests(node_id) ON DELETE CASCADE,
+                    position INTEGER NOT NULL,
+                    enabled INTEGER NOT NULL,
+                    name TEXT NOT NULL,
+                    value TEXT NOT NULL,
+                    PRIMARY KEY (request_id, position)
+                ) STRICT;
+                CREATE TABLE form_urlencoded_fields (
+                    request_id TEXT NOT NULL REFERENCES requests(node_id) ON DELETE CASCADE,
+                    position INTEGER NOT NULL,
+                    enabled INTEGER NOT NULL,
+                    name TEXT NOT NULL,
+                    value TEXT NOT NULL,
+                    PRIMARY KEY (request_id, position)
+                ) STRICT;
+                CREATE TABLE multipart_fields (
+                    request_id TEXT NOT NULL REFERENCES requests(node_id) ON DELETE CASCADE,
+                    position INTEGER NOT NULL,
+                    enabled INTEGER NOT NULL,
+                    name TEXT NOT NULL,
+                    value_kind TEXT NOT NULL,
+                    value BLOB NOT NULL,
+                    PRIMARY KEY (request_id, position)
+                ) STRICT;
+                CREATE TABLE response_headers (
+                    request_id TEXT NOT NULL REFERENCES responses(request_id) ON DELETE CASCADE,
+                    position INTEGER NOT NULL,
+                    name TEXT NOT NULL,
+                    value TEXT NOT NULL,
+                    PRIMARY KEY (request_id, position)
+                ) STRICT;
+                CREATE TABLE response_notices (
+                    request_id TEXT NOT NULL REFERENCES responses(request_id) ON DELETE CASCADE,
+                    position INTEGER NOT NULL,
+                    notice TEXT NOT NULL,
+                    PRIMARY KEY (request_id, position)
+                ) STRICT;
+                ",
+            )
+            .unwrap();
+    }
+
+    let mut store = CollectionStore::open(&path).unwrap();
+    let imported = collection("Imported API");
+    let req = CollectionRequest::new(
+        imported.id,
+        "List items",
+        0,
+        request("https://example.com/items"),
+    );
+    store
+        .save_collection(
+            &imported,
+            std::slice::from_ref(&req.summary),
+            std::slice::from_ref(&req),
+            &[],
+        )
+        .unwrap();
+    assert_eq!(store.list_requests(imported.id).unwrap().len(), 1);
+    drop(store);
+    fs::remove_file(path).unwrap();
+}
