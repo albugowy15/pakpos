@@ -1,2 +1,4 @@
 /target
 /workspaces
+/.agents
+skills-lock.json
