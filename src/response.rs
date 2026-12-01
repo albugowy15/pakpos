@@ -20,6 +20,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+use chrono::{DateTime, FixedOffset, Local, Offset as _};
 use percent_encoding::percent_decode_str;
 use reqwest::Url;
 use uuid::Uuid;
@@ -52,10 +53,50 @@ pub enum ResponseBody {
     },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResponseHeader {
     pub name: String,
     pub value: String,
+}
+
+/// Transport and dispatch metadata captured for an HTTP exchange.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ResponseInfo {
+    /// Unix timestamp in milliseconds when the request was dispatched.
+    pub sent_at_unix_ms: Option<i64>,
+    /// Final resolved request URL sent over the wire (including enabled query parameters).
+    pub request_url: Option<String>,
+    /// Remote socket address (`ip:port`) returned by the transport, when available.
+    pub remote_addr: Option<String>,
+    /// Negotiated HTTP protocol version (e.g. `"HTTP/1.1"`, `"HTTP/2"`).
+    pub http_version: Option<String>,
+}
+
+impl ResponseInfo {
+    pub fn is_empty(&self) -> bool {
+        self.sent_at_unix_ms.is_none()
+            && self
+                .request_url
+                .as_deref()
+                .is_none_or(|value| value.is_empty())
+            && self
+                .remote_addr
+                .as_deref()
+                .is_none_or(|value| value.is_empty())
+            && self
+                .http_version
+                .as_deref()
+                .is_none_or(|value| value.is_empty())
+    }
+
+    /// Formats `sent_at_unix_ms` in the system's local timezone (e.g.
+    /// `Dec 1, 2026, 2:33:44 PM GMT+7`).
+    pub fn formatted_sent_at(&self) -> Option<String> {
+        let unix_ms = self.sent_at_unix_ms?;
+        let utc = DateTime::from_timestamp_millis(unix_ms)?;
+        let local = utc.with_timezone(&Local);
+        format_unix_ms_with_offset(unix_ms, local.offset().fix().local_minus_utc())
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -64,6 +105,8 @@ pub struct ResponseData {
     pub reason: String,
     pub elapsed: std::time::Duration,
     pub body_size: u64,
+    pub info: ResponseInfo,
+    pub request_headers: Vec<ResponseHeader>,
     pub headers: Vec<ResponseHeader>,
     pub body: ResponseBody,
 }
@@ -158,15 +201,45 @@ impl ResponseData {
 
     pub fn display_headers(&self) -> String {
         let mut text = String::new();
-        for header in &self.headers {
-            if !text.is_empty() {
-                text.push('\n');
-            }
-            text.push_str(&header.name);
-            text.push_str(": ");
-            text.push_str(&header.value);
-        }
+        append_header_lines(&mut text, &self.headers);
         text
+    }
+
+    /// Formats the visible Headers tab sections (`Info`, `Request Headers`, and
+    /// `Response Headers`) as plain text for clipboard copy.
+    pub fn display_headers_summary(&self) -> String {
+        let mut sections = Vec::new();
+
+        let mut info_lines = Vec::new();
+        if let Some(sent) = self.info.formatted_sent_at() {
+            info_lines.push(format!("Sent: {sent}"));
+        }
+        if let Some(url) = self.info.request_url.as_deref().filter(|v| !v.is_empty()) {
+            info_lines.push(format!("Request URL: {url}"));
+        }
+        if let Some(remote_addr) = self.info.remote_addr.as_deref().filter(|v| !v.is_empty()) {
+            info_lines.push(format!("Remote Address: {remote_addr}"));
+        }
+        if let Some(version) = self.info.http_version.as_deref().filter(|v| !v.is_empty()) {
+            info_lines.push(format!("Version: {version}"));
+        }
+        if !info_lines.is_empty() {
+            sections.push(format!("Info\n{}", info_lines.join("\n")));
+        }
+
+        if !self.request_headers.is_empty() {
+            let mut section = String::from("Request Headers\n");
+            append_header_lines(&mut section, &self.request_headers);
+            sections.push(section);
+        }
+
+        if !self.headers.is_empty() {
+            let mut section = String::from("Response Headers\n");
+            append_header_lines(&mut section, &self.headers);
+            sections.push(section);
+        }
+
+        sections.join("\n\n")
     }
 
     pub fn content_type(&self) -> Option<&str> {
@@ -174,6 +247,42 @@ impl ResponseData {
             .iter()
             .find(|header| header.name.eq_ignore_ascii_case("content-type"))
             .map(|header| header.value.as_str())
+    }
+}
+
+fn append_header_lines(text: &mut String, headers: &[ResponseHeader]) {
+    let mut first = true;
+    for header in headers {
+        if !first {
+            text.push('\n');
+        }
+        first = false;
+        text.push_str(&header.name);
+        text.push_str(": ");
+        text.push_str(&header.value);
+    }
+}
+
+fn format_unix_ms_with_offset(unix_ms: i64, offset_secs: i32) -> Option<String> {
+    let utc = DateTime::from_timestamp_millis(unix_ms)?;
+    let offset = FixedOffset::east_opt(offset_secs)?;
+    let local = utc.with_timezone(&offset);
+    let tz = format_gmt_offset(offset_secs);
+    Some(format!("{} {tz}", local.format("%b %-d, %Y, %-I:%M:%S %p")))
+}
+
+fn format_gmt_offset(offset_secs: i32) -> String {
+    if offset_secs == 0 {
+        return "GMT".to_owned();
+    }
+    let sign = if offset_secs >= 0 { '+' } else { '-' };
+    let abs_secs = offset_secs.unsigned_abs();
+    let hours = abs_secs / 3600;
+    let minutes = (abs_secs % 3600) / 60;
+    if minutes == 0 {
+        format!("GMT{sign}{hours}")
+    } else {
+        format!("GMT{sign}{hours}:{minutes:02}")
     }
 }
 
@@ -1086,6 +1195,8 @@ mod tests {
             reason: "OK".into(),
             elapsed: Default::default(),
             body_size: 0,
+            info: ResponseInfo::default(),
+            request_headers: Vec::new(),
             headers: Vec::new(),
             body,
         };
@@ -1135,6 +1246,8 @@ mod tests {
             reason: "OK".into(),
             elapsed: Default::default(),
             body_size: text.len() as u64,
+            info: ResponseInfo::default(),
+            request_headers: Vec::new(),
             headers: Vec::new(),
             body,
         };
@@ -1149,6 +1262,8 @@ mod tests {
             reason: "OK".into(),
             elapsed: Default::default(),
             body_size: 0,
+            info: ResponseInfo::default(),
+            request_headers: Vec::new(),
             headers: vec![ResponseHeader {
                 name: "Content-Type".into(),
                 value: "application/json; charset=utf-8".into(),
@@ -1233,6 +1348,8 @@ mod tests {
             reason: "OK".to_owned(),
             elapsed: std::time::Duration::ZERO,
             body_size: 11,
+            info: ResponseInfo::default(),
+            request_headers: Vec::new(),
             headers: Vec::new(),
             body: collector.finish(),
         };
@@ -1252,6 +1369,8 @@ mod tests {
                 reason: "OK".to_owned(),
                 elapsed: std::time::Duration::ZERO,
                 body_size: source.len() as u64,
+                info: ResponseInfo::default(),
+                request_headers: Vec::new(),
                 headers: Vec::new(),
                 body: collector.finish(),
             };
@@ -1277,6 +1396,8 @@ mod tests {
             reason: "OK".to_owned(),
             elapsed: std::time::Duration::ZERO,
             body_size: source.len() as u64,
+            info: ResponseInfo::default(),
+            request_headers: Vec::new(),
             headers: Vec::new(),
             body: ResponseBody::Text {
                 text: source.to_owned(),
@@ -1327,6 +1448,8 @@ mod tests {
             reason: "OK".to_owned(),
             elapsed: std::time::Duration::ZERO,
             body_size: 6,
+            info: ResponseInfo::default(),
+            request_headers: Vec::new(),
             headers: Vec::new(),
             body,
         };
@@ -1476,5 +1599,82 @@ mod tests {
             parse_download_directory("XDG_DOWNLOAD_DIR=\"$HOME/Unduhan\"\n", home),
             Some(PathBuf::from("/home/tester/Unduhan"))
         );
+    }
+
+    #[test]
+    fn formats_sent_timestamp_with_timezone_offsets() {
+        // 2026-12-01T07:33:44Z = 2026-12-01 14:33:44 GMT+7
+        let unix_ms = 1_796_110_424_000_i64;
+        assert_eq!(
+            format_unix_ms_with_offset(unix_ms, 7 * 3600).as_deref(),
+            Some("Dec 1, 2026, 2:33:44 PM GMT+7")
+        );
+        assert_eq!(
+            format_unix_ms_with_offset(unix_ms, 0).as_deref(),
+            Some("Dec 1, 2026, 7:33:44 AM GMT")
+        );
+        assert_eq!(
+            format_unix_ms_with_offset(unix_ms, -5 * 3600).as_deref(),
+            Some("Dec 1, 2026, 2:33:44 AM GMT-5")
+        );
+        assert_eq!(
+            format_unix_ms_with_offset(unix_ms, 5 * 3600 + 30 * 60).as_deref(),
+            Some("Dec 1, 2026, 1:03:44 PM GMT+5:30")
+        );
+    }
+
+    #[test]
+    fn formats_headers_summary_across_info_request_and_response_sections() {
+        let response = ResponseData {
+            status: 200,
+            reason: "OK".to_owned(),
+            elapsed: std::time::Duration::ZERO,
+            body_size: 0,
+            info: ResponseInfo {
+                sent_at_unix_ms: None,
+                request_url: Some("https://httpbin.org/get?tag=one".to_owned()),
+                remote_addr: Some("54.172.45.38:443".to_owned()),
+                http_version: Some("HTTP/2".to_owned()),
+            },
+            request_headers: vec![
+                ResponseHeader {
+                    name: "accept".to_owned(),
+                    value: "*/*".to_owned(),
+                },
+                ResponseHeader {
+                    name: "x-empty-value".to_owned(),
+                    value: String::new(),
+                },
+            ],
+            headers: vec![ResponseHeader {
+                name: "content-type".to_owned(),
+                value: "application/json".to_owned(),
+            }],
+            body: ResponseBody::Empty,
+        };
+        assert_eq!(
+            response.display_headers_summary(),
+            concat!(
+                "Info\n",
+                "Request URL: https://httpbin.org/get?tag=one\n",
+                "Remote Address: 54.172.45.38:443\n",
+                "Version: HTTP/2\n\n",
+                "Request Headers\n",
+                "accept: */*\n",
+                "x-empty-value: \n\n",
+                "Response Headers\n",
+                "content-type: application/json",
+            )
+        );
+        assert!(!response.info.is_empty());
+
+        let empty = ResponseData {
+            info: ResponseInfo::default(),
+            request_headers: Vec::new(),
+            headers: Vec::new(),
+            ..response
+        };
+        assert!(empty.info.is_empty());
+        assert!(empty.display_headers_summary().is_empty());
     }
 }

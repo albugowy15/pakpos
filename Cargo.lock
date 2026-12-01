@@ -5309,6 +5309,7 @@ dependencies = [
 name = "pakpos"
 version = "0.5.1"
 dependencies = [
+ "chrono",
  "gpui-kit",
  "html5gum",
  "jsonschema",

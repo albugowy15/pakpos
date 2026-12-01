@@ -11,22 +11,30 @@
 //! represents validation, cancellation, timeout, local-file, or transport
 //! failures instead.
 
-use std::{fmt, path::PathBuf, sync::Once, time::Instant};
+use std::{
+    fmt,
+    path::PathBuf,
+    sync::Once,
+    time::{Instant, SystemTime, UNIX_EPOCH},
+};
 
 use reqwest::{
-    Client, Url,
-    header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue},
+    Client, Url, Version,
+    header::{
+        ACCEPT, ACCEPT_ENCODING, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, USER_AGENT,
+    },
     multipart::{Form, Part},
     redirect::Policy,
 };
 use tokio::sync::oneshot;
 
 use crate::config::{
-    DEFAULT_USER_AGENT, REQUEST_TIMEOUT, SPEC_IMPORT_MAX_BYTES, SPEC_URL_MAX_REDIRECTS,
+    DEFAULT_ACCEPT, DEFAULT_ACCEPT_ENCODING, DEFAULT_USER_AGENT, REQUEST_TIMEOUT,
+    SPEC_IMPORT_MAX_BYTES, SPEC_URL_MAX_REDIRECTS,
 };
 use crate::models::{MultipartValue, Request, RequestBody, ValidationError};
 use crate::response::{ResponseBodyCollector, system_download_directory};
-pub use crate::response::{ResponseData, ResponseHeader};
+pub use crate::response::{ResponseData, ResponseHeader, ResponseInfo};
 
 #[derive(Debug)]
 pub enum RequestError {
@@ -172,10 +180,23 @@ async fn execute_inner(
         }
     }
 
+    let built_request = outbound.build().map_err(RequestError::Transport)?;
+    let request_url = built_request.url().as_str().to_owned();
+    let request_headers = collect_sent_request_headers(built_request.headers());
+    let sent_at_unix_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|duration| i64::try_from(duration.as_millis()).ok());
+
     let started = Instant::now();
-    let mut response = outbound.send().await.map_err(RequestError::Transport)?;
+    let mut response = client
+        .execute(built_request)
+        .await
+        .map_err(RequestError::Transport)?;
     let status = response.status();
-    let response_headers = response
+    let remote_addr = response.remote_addr().map(|addr| addr.to_string());
+    let http_version = Some(format_http_version(response.version()));
+    let mut response_headers: Vec<ResponseHeader> = response
         .headers()
         .iter()
         .map(|(name, value)| ResponseHeader {
@@ -183,6 +204,7 @@ async fn execute_inner(
             value: String::from_utf8_lossy(value.as_bytes()).into_owned(),
         })
         .collect();
+    response_headers.sort_by(|a, b| a.name.cmp(&b.name));
     let content_type = response
         .headers()
         .get(CONTENT_TYPE)
@@ -211,9 +233,59 @@ async fn execute_inner(
         reason: status.canonical_reason().unwrap_or("Response").to_owned(),
         elapsed: started.elapsed(),
         body_size,
+        info: ResponseInfo {
+            sent_at_unix_ms,
+            request_url: Some(request_url),
+            remote_addr,
+            http_version,
+        },
+        request_headers,
         headers: response_headers,
         body: body.finish(),
     })
+}
+
+fn collect_sent_request_headers(headers: &HeaderMap) -> Vec<ResponseHeader> {
+    let mut collected: Vec<ResponseHeader> = headers
+        .iter()
+        .map(|(name, value)| ResponseHeader {
+            name: name.as_str().to_owned(),
+            value: String::from_utf8_lossy(value.as_bytes()).into_owned(),
+        })
+        .collect();
+
+    if !headers.contains_key(USER_AGENT) {
+        collected.push(ResponseHeader {
+            name: USER_AGENT.as_str().to_owned(),
+            value: DEFAULT_USER_AGENT.to_owned(),
+        });
+    }
+    if !headers.contains_key(ACCEPT) {
+        collected.push(ResponseHeader {
+            name: ACCEPT.as_str().to_owned(),
+            value: DEFAULT_ACCEPT.to_owned(),
+        });
+    }
+    if !headers.contains_key(ACCEPT_ENCODING) {
+        collected.push(ResponseHeader {
+            name: ACCEPT_ENCODING.as_str().to_owned(),
+            value: DEFAULT_ACCEPT_ENCODING.to_owned(),
+        });
+    }
+
+    collected.sort_by(|a, b| a.name.cmp(&b.name));
+    collected
+}
+
+fn format_http_version(version: Version) -> String {
+    match version {
+        Version::HTTP_09 => "HTTP/0.9".to_owned(),
+        Version::HTTP_10 => "HTTP/1.0".to_owned(),
+        Version::HTTP_11 => "HTTP/1.1".to_owned(),
+        Version::HTTP_2 => "HTTP/2".to_owned(),
+        Version::HTTP_3 => "HTTP/3".to_owned(),
+        other => format!("{other:?}"),
+    }
 }
 
 /// Errors produced when fetching an API specification or collection from a URL.
@@ -394,6 +466,8 @@ mod tests {
             reason: "OK".to_owned(),
             elapsed: std::time::Duration::ZERO,
             body_size: preview.len() as u64,
+            info: ResponseInfo::default(),
+            request_headers: Vec::new(),
             headers: Vec::new(),
             body: if preview.is_empty() {
                 ResponseBody::Empty
@@ -1049,5 +1123,104 @@ mod tests {
             execute(blocked_request, rx3).await,
             Err(RequestError::Validation(ValidationError::ManualUserAgent))
         ));
+    }
+
+    #[tokio::test]
+    async fn captures_response_info_and_sorted_sent_request_headers() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                .unwrap();
+            let mut buf = [0_u8; 2048];
+            let _ = stream.read(&mut buf).unwrap();
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nX-Zeta: last\r\nContent-Type: application/json\r\nX-Alpha: first\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                )
+                .unwrap();
+        });
+
+        let request = Request {
+            method: Method::GET,
+            url: format!("http://{address}/get"),
+            params: vec![
+                KeyValue::enabled("tag", "one"),
+                KeyValue::enabled("limit", "25"),
+            ],
+            headers: vec![
+                KeyValue::enabled("X-Tag", "first"),
+                KeyValue::enabled("X-Empty-Value", ""),
+                KeyValue::enabled("X-Tag", "second"),
+            ],
+            body: RequestBody::None,
+        };
+        let (_cancel_tx, cancel_rx) = oneshot::channel();
+        let response = execute(request, cancel_rx).await.unwrap();
+        server.join().unwrap();
+
+        assert!(response.info.sent_at_unix_ms.is_some());
+        assert_eq!(
+            response.info.request_url.as_deref(),
+            Some(format!("http://{address}/get?tag=one&limit=25").as_str())
+        );
+        assert_eq!(
+            response.info.remote_addr.as_deref(),
+            Some(address.to_string().as_str())
+        );
+        assert_eq!(response.info.http_version.as_deref(), Some("HTTP/1.1"));
+
+        assert_eq!(
+            response.request_headers,
+            vec![
+                ResponseHeader {
+                    name: "accept".to_owned(),
+                    value: DEFAULT_ACCEPT.to_owned(),
+                },
+                ResponseHeader {
+                    name: "accept-encoding".to_owned(),
+                    value: DEFAULT_ACCEPT_ENCODING.to_owned(),
+                },
+                ResponseHeader {
+                    name: "user-agent".to_owned(),
+                    value: DEFAULT_USER_AGENT.to_owned(),
+                },
+                ResponseHeader {
+                    name: "x-empty-value".to_owned(),
+                    value: String::new(),
+                },
+                ResponseHeader {
+                    name: "x-tag".to_owned(),
+                    value: "first".to_owned(),
+                },
+                ResponseHeader {
+                    name: "x-tag".to_owned(),
+                    value: "second".to_owned(),
+                },
+            ]
+        );
+
+        let response_names: Vec<&str> = response.headers.iter().map(|h| h.name.as_str()).collect();
+        assert_eq!(
+            response_names,
+            vec![
+                "connection",
+                "content-length",
+                "content-type",
+                "x-alpha",
+                "x-zeta"
+            ]
+        );
+    }
+
+    #[test]
+    fn formats_http_versions_compactly() {
+        assert_eq!(format_http_version(Version::HTTP_09), "HTTP/0.9");
+        assert_eq!(format_http_version(Version::HTTP_10), "HTTP/1.0");
+        assert_eq!(format_http_version(Version::HTTP_11), "HTTP/1.1");
+        assert_eq!(format_http_version(Version::HTTP_2), "HTTP/2");
+        assert_eq!(format_http_version(Version::HTTP_3), "HTTP/3");
     }
 }

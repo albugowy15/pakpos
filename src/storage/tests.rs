@@ -84,6 +84,30 @@ fn stores_only_the_latest_text_response_and_cascades_on_request_delete() {
         reason: "OK".into(),
         elapsed: Duration::from_millis(125),
         body_size: 11,
+        info: ResponseInfo {
+            sent_at_unix_ms: Some(1_796_110_424_000),
+            request_url: Some("https://example.com/items?tag=one".into()),
+            remote_addr: Some("54.172.45.38:443".into()),
+            http_version: Some("HTTP/2".into()),
+        },
+        request_headers: vec![
+            ResponseHeader {
+                name: "accept".into(),
+                value: "*/*".into(),
+            },
+            ResponseHeader {
+                name: "x-empty-value".into(),
+                value: String::new(),
+            },
+            ResponseHeader {
+                name: "x-tag".into(),
+                value: "first".into(),
+            },
+            ResponseHeader {
+                name: "x-tag".into(),
+                value: "second".into(),
+            },
+        ],
         headers: vec![
             ResponseHeader {
                 name: "content-type".into(),
@@ -117,6 +141,8 @@ fn stores_only_the_latest_text_response_and_cascades_on_request_delete() {
     assert_eq!(loaded.reason, "OK");
     assert_eq!(loaded.elapsed, Duration::from_millis(125));
     assert_eq!(loaded.body_size, 11);
+    assert_eq!(loaded.info, response.info);
+    assert_eq!(loaded.request_headers, response.request_headers);
     assert_eq!(loaded.headers.len(), 3);
     assert_eq!(loaded.headers[1].name, "x-repeat");
     assert_eq!(loaded.headers[1].value, "one");
@@ -593,6 +619,16 @@ fn persists_across_reopen() {
         reason: "No Content".into(),
         elapsed: Duration::from_millis(8),
         body_size: 0,
+        info: ResponseInfo {
+            sent_at_unix_ms: Some(1_796_110_424_500),
+            request_url: Some("https://example.com/status".into()),
+            remote_addr: Some("93.184.216.34:443".into()),
+            http_version: Some("HTTP/2".into()),
+        },
+        request_headers: vec![ResponseHeader {
+            name: "user-agent".into(),
+            value: "pakpos".into(),
+        }],
         headers: Vec::new(),
         body: ResponseBody::Empty,
     };
@@ -617,6 +653,8 @@ fn persists_across_reopen() {
         let loaded_response = store.load_response(request.summary.id).unwrap().unwrap();
         assert_eq!(loaded_response.status, 204);
         assert_eq!(loaded_response.reason, "No Content");
+        assert_eq!(loaded_response.info, response.info);
+        assert_eq!(loaded_response.request_headers, response.request_headers);
         assert!(matches!(loaded_response.body, ResponseBody::Empty));
     }
     fs::remove_file(path).unwrap();
@@ -990,6 +1028,144 @@ fn migrates_request_fields_check_constraint_to_allow_params_without_losing_rows(
     let reloaded = store.load_request(request_id).unwrap();
     assert_eq!(reloaded.request.params, loaded.request.params);
     assert_eq!(reloaded.request.headers, loaded.request.headers);
+
+    drop(store);
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn upgrades_legacy_responses_table_without_losing_saved_responses() {
+    let path = env::temp_dir().join(format!(
+        "pakpos-responses-migration-{}.sqlite3",
+        Uuid::new_v4()
+    ));
+    let collection_id = Uuid::new_v4();
+    let request_id = Uuid::new_v4();
+    {
+        let connection = Connection::open(&path).unwrap();
+        connection
+            .execute_batch(
+                "
+                PRAGMA foreign_keys = ON;
+                CREATE TABLE collections (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    name TEXT NOT NULL
+                ) STRICT;
+                CREATE TABLE requests (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    collection_id TEXT NOT NULL REFERENCES collections(id) ON DELETE CASCADE,
+                    name TEXT NOT NULL,
+                    position INTEGER NOT NULL CHECK (position >= 0),
+                    method TEXT NOT NULL,
+                    url TEXT NOT NULL,
+                    body_mode TEXT NOT NULL CHECK (
+                        body_mode IN ('none', 'json', 'xml', 'form_urlencoded', 'text', 'multipart')
+                    )
+                ) STRICT;
+                CREATE TABLE request_bodies (
+                    request_id TEXT NOT NULL REFERENCES requests(id) ON DELETE CASCADE,
+                    mode TEXT NOT NULL CHECK (mode IN ('json', 'xml', 'text')),
+                    content TEXT NOT NULL,
+                    PRIMARY KEY (request_id, mode)
+                ) STRICT;
+                CREATE TABLE request_fields (
+                    request_id TEXT NOT NULL REFERENCES requests(id) ON DELETE CASCADE,
+                    section TEXT NOT NULL CHECK (
+                        section IN ('param', 'header', 'form_urlencoded', 'multipart')
+                    ),
+                    position INTEGER NOT NULL CHECK (position >= 0),
+                    enabled INTEGER NOT NULL CHECK (enabled IN (0, 1)),
+                    name TEXT NOT NULL,
+                    value_kind TEXT NOT NULL DEFAULT 'text' CHECK (value_kind IN ('text', 'file')),
+                    value ANY NOT NULL,
+                    PRIMARY KEY (request_id, section, position),
+                    CHECK (
+                        (value_kind = 'text' AND typeof(value) = 'text')
+                        OR (section = 'multipart' AND value_kind = 'file' AND typeof(value) = 'blob')
+                    )
+                ) STRICT;
+                CREATE TABLE responses (
+                    request_id TEXT PRIMARY KEY NOT NULL
+                        REFERENCES requests(id) ON DELETE CASCADE,
+                    status INTEGER NOT NULL CHECK (status BETWEEN 100 AND 999),
+                    reason TEXT NOT NULL,
+                    elapsed_micros INTEGER NOT NULL CHECK (elapsed_micros >= 0),
+                    body_size INTEGER NOT NULL CHECK (body_size >= 0),
+                    body_kind TEXT NOT NULL CHECK (
+                        body_kind IN ('empty', 'json', 'plain', 'html')
+                    ),
+                    body_text TEXT,
+                    truncated INTEGER NOT NULL CHECK (truncated IN (0, 1)),
+                    headers_json TEXT NOT NULL DEFAULT '[]',
+                    notices_json TEXT NOT NULL DEFAULT '[]',
+                    CHECK (
+                        (body_kind = 'empty' AND body_text IS NULL AND truncated = 0)
+                        OR (body_kind != 'empty' AND body_text IS NOT NULL)
+                    )
+                ) STRICT;
+                CREATE TABLE application_settings (
+                    key TEXT PRIMARY KEY NOT NULL,
+                    value TEXT NOT NULL
+                ) STRICT;
+                ",
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO collections (id, name) VALUES (?1, 'Legacy')",
+                [SqlId::new(collection_id)],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO requests (id, collection_id, name, position, method, url, body_mode)
+                 VALUES (?1, ?2, 'Status', 0, 'GET', 'https://example.com/status', 'none')",
+                params![SqlId::new(request_id), SqlId::new(collection_id)],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO responses (
+                    request_id, status, reason, elapsed_micros, body_size,
+                    body_kind, body_text, truncated, headers_json, notices_json
+                 )
+                 VALUES (?1, 200, 'OK', 42000, 11, 'json', '{\"ok\":true}', 0,
+                         '[[\"content-type\",\"application/json\"]]', '[]')",
+                [SqlId::new(request_id)],
+            )
+            .unwrap();
+    }
+
+    let mut store = CollectionStore::open(&path).unwrap();
+    let legacy = store.load_response(request_id).unwrap().unwrap();
+    assert_eq!(legacy.status, 200);
+    assert!(legacy.info.is_empty());
+    assert!(legacy.request_headers.is_empty());
+    assert_eq!(
+        legacy.headers,
+        vec![ResponseHeader {
+            name: "content-type".into(),
+            value: "application/json".into(),
+        }]
+    );
+
+    let updated = ResponseData {
+        info: ResponseInfo {
+            sent_at_unix_ms: Some(1_796_110_424_000),
+            request_url: Some("https://example.com/status".into()),
+            remote_addr: Some("127.0.0.1:443".into()),
+            http_version: Some("HTTP/2".into()),
+        },
+        request_headers: vec![ResponseHeader {
+            name: "accept".into(),
+            value: "*/*".into(),
+        }],
+        ..legacy
+    };
+    assert!(store.replace_response(request_id, Some(&updated)).unwrap());
+    let reloaded = store.load_response(request_id).unwrap().unwrap();
+    assert_eq!(reloaded.info, updated.info);
+    assert_eq!(reloaded.request_headers, updated.request_headers);
 
     drop(store);
     fs::remove_file(path).unwrap();

@@ -29,6 +29,10 @@ rustls = { version = "0.23.45", default-features = false, features = [
 rusqlite = { version = "0.40.2", default-features = false, features = [
   "bundled",
 ] }
+chrono = { version = "0.4.45", default-features = false, features = [
+  "clock",
+  "std",
+] }
 mime_guess = "2.0.5"
 html5gum = { version = "0.8.4", default-features = false }
 roxmltree = "0.21.1"

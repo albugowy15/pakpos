@@ -38,7 +38,7 @@ use crate::{
         BodyMode, KeyValue, Method, MultipartField, MultipartValue, Request, RequestBody,
         parse_supported_method,
     },
-    response::{ResponseBody, ResponseData, ResponseHeader, ResponseTextKind},
+    response::{ResponseBody, ResponseData, ResponseHeader, ResponseInfo, ResponseTextKind},
 };
 
 #[cfg(feature = "storage-profiling")]
@@ -353,7 +353,8 @@ impl CollectionStore {
             .connection
             .query_row(
                 "SELECT status, reason, elapsed_micros, body_size,
-                        body_kind, body_text, truncated, headers_json, notices_json
+                        body_kind, body_text, truncated, headers_json, notices_json,
+                        sent_at_ms, request_url, remote_addr, http_version, request_headers_json
                  FROM responses WHERE request_id = ?1",
                 [SqlId::new(request_id)],
                 |row| {
@@ -367,6 +368,11 @@ impl CollectionStore {
                         row.get::<_, bool>(6)?,
                         row.get::<_, String>(7)?,
                         row.get::<_, String>(8)?,
+                        row.get::<_, Option<i64>>(9)?,
+                        row.get::<_, Option<String>>(10)?,
+                        row.get::<_, Option<String>>(11)?,
+                        row.get::<_, Option<String>>(12)?,
+                        row.get::<_, String>(13)?,
                     ))
                 },
             )
@@ -382,6 +388,11 @@ impl CollectionStore {
             truncated,
             headers_json,
             notices_json,
+            sent_at_unix_ms,
+            request_url,
+            remote_addr,
+            http_version,
+            request_headers_json,
         )) = stored
         else {
             return Ok(None);
@@ -390,6 +401,15 @@ impl CollectionStore {
         let headers = serde_json::from_str::<Vec<(String, String)>>(&headers_json)
             .map_err(|error| StorageError::InvalidData {
                 message: format!("response for request {request_id} has invalid headers: {error}"),
+            })?
+            .into_iter()
+            .map(|(name, value)| ResponseHeader { name, value })
+            .collect();
+        let request_headers = serde_json::from_str::<Vec<(String, String)>>(&request_headers_json)
+            .map_err(|error| StorageError::InvalidData {
+                message: format!(
+                    "response for request {request_id} has invalid request headers: {error}"
+                ),
             })?
             .into_iter()
             .map(|(name, value)| ResponseHeader { name, value })
@@ -433,6 +453,13 @@ impl CollectionStore {
             reason,
             elapsed: Duration::from_micros(elapsed_micros as u64),
             body_size: body_size as u64,
+            info: ResponseInfo {
+                sent_at_unix_ms,
+                request_url,
+                remote_addr,
+                http_version,
+            },
+            request_headers,
             headers,
             body,
         }))
@@ -491,6 +518,17 @@ impl CollectionStore {
             serde_json::to_string(&header_pairs).map_err(|error| StorageError::InvalidData {
                 message: format!("could not encode response headers: {error}"),
             })?;
+        let request_header_pairs: Vec<(&str, &str)> = response
+            .request_headers
+            .iter()
+            .map(|h| (h.name.as_str(), h.value.as_str()))
+            .collect();
+        let request_headers_json =
+            serde_json::to_string(&request_header_pairs).map_err(|error| {
+                StorageError::InvalidData {
+                    message: format!("could not encode request headers: {error}"),
+                }
+            })?;
         let notices_json =
             serde_json::to_string(notices).map_err(|error| StorageError::InvalidData {
                 message: format!("could not encode response notices: {error}"),
@@ -501,9 +539,10 @@ impl CollectionStore {
             .execute(
                 "INSERT INTO responses (
                     request_id, status, reason, elapsed_micros, body_size,
-                    body_kind, body_text, truncated, headers_json, notices_json
+                    body_kind, body_text, truncated, headers_json, notices_json,
+                    sent_at_ms, request_url, remote_addr, http_version, request_headers_json
                  )
-                 SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10
+                 SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15
                  FROM requests WHERE id = ?1
                  ON CONFLICT(request_id) DO UPDATE SET
                     status = excluded.status,
@@ -514,7 +553,12 @@ impl CollectionStore {
                     body_text = excluded.body_text,
                     truncated = excluded.truncated,
                     headers_json = excluded.headers_json,
-                    notices_json = excluded.notices_json",
+                    notices_json = excluded.notices_json,
+                    sent_at_ms = excluded.sent_at_ms,
+                    request_url = excluded.request_url,
+                    remote_addr = excluded.remote_addr,
+                    http_version = excluded.http_version,
+                    request_headers_json = excluded.request_headers_json",
                 params![
                     SqlId::new(request_id),
                     response.status,
@@ -526,6 +570,11 @@ impl CollectionStore {
                     truncated,
                     headers_json,
                     notices_json,
+                    response.info.sent_at_unix_ms,
+                    response.info.request_url,
+                    response.info.remote_addr,
+                    response.info.http_version,
+                    request_headers_json,
                 ],
             )
             .map_err(StorageError::Database)?;

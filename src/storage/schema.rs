@@ -5,6 +5,8 @@
 //! partial changes. Foreign-key cascades keep per-mode request bodies, fields,
 //! and latest responses aligned with their owning requests.
 
+use std::collections::HashSet;
+
 use rusqlite::{Connection, OptionalExtension};
 
 use super::StorageError;
@@ -73,6 +75,11 @@ pub(super) fn initialize(connection: &mut Connection) -> Result<(), StorageError
                 truncated INTEGER NOT NULL CHECK (truncated IN (0, 1)),
                 headers_json TEXT NOT NULL DEFAULT '[]',
                 notices_json TEXT NOT NULL DEFAULT '[]',
+                sent_at_ms INTEGER,
+                request_url TEXT,
+                remote_addr TEXT,
+                http_version TEXT,
+                request_headers_json TEXT NOT NULL DEFAULT '[]',
                 CHECK (
                     (body_kind = 'empty' AND body_text IS NULL AND truncated = 0)
                     OR (body_kind != 'empty' AND body_text IS NOT NULL)
@@ -157,6 +164,47 @@ pub(super) fn initialize(connection: &mut Connection) -> Result<(), StorageError
                 ",
             )
             .map_err(StorageError::Database)?;
+    }
+
+    // Upgrade existing `responses` tables with exchange metadata and sent
+    // request headers columns while preserving previously stored responses.
+    let existing_response_columns: HashSet<String> = {
+        let mut statement = transaction
+            .prepare("SELECT name FROM pragma_table_info('responses')")
+            .map_err(StorageError::Database)?;
+        let rows = statement
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(StorageError::Database)?;
+        rows.collect::<Result<_, _>>()
+            .map_err(StorageError::Database)?
+    };
+    for (column, alter_sql) in [
+        (
+            "sent_at_ms",
+            "ALTER TABLE responses ADD COLUMN sent_at_ms INTEGER",
+        ),
+        (
+            "request_url",
+            "ALTER TABLE responses ADD COLUMN request_url TEXT",
+        ),
+        (
+            "remote_addr",
+            "ALTER TABLE responses ADD COLUMN remote_addr TEXT",
+        ),
+        (
+            "http_version",
+            "ALTER TABLE responses ADD COLUMN http_version TEXT",
+        ),
+        (
+            "request_headers_json",
+            "ALTER TABLE responses ADD COLUMN request_headers_json TEXT NOT NULL DEFAULT '[]'",
+        ),
+    ] {
+        if !existing_response_columns.contains(column) {
+            transaction
+                .execute(alter_sql, [])
+                .map_err(StorageError::Database)?;
+        }
     }
 
     transaction.commit().map_err(StorageError::Database)

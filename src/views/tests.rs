@@ -622,10 +622,20 @@ async fn workspace_executes_http_request_displays_and_persists_response(cx: &mut
         let summary = pane.metadata().expect("response summary rendered");
         assert!(summary.contains("200 OK"), "unexpected summary: {summary}");
         assert!(
-            pane.headers_text(cx).contains("x-pakpos: gpui")
-                || pane.headers_text(cx).contains("X-Pakpos: gpui"),
+            pane.headers_text().contains("x-pakpos: gpui")
+                || pane.headers_text().contains("X-Pakpos: gpui"),
             "missing response header: {}",
-            pane.headers_text(cx)
+            pane.headers_text()
+        );
+        assert!(
+            pane.info_rows()
+                .iter()
+                .any(|(label, value)| *label == "Request URL" && value.ends_with("/status"))
+        );
+        assert!(
+            pane.request_header_rows()
+                .iter()
+                .any(|(name, value)| *name == "user-agent" && *value == "pakpos")
         );
         let body = pane.body_text(cx);
         assert!(body.contains("\"ok\": true"), "unexpected body: {body}");
@@ -642,6 +652,13 @@ async fn workspace_executes_http_request_displays_and_persists_response(cx: &mut
         .expect("load persisted response")
         .expect("response persisted to sqlite");
     assert_eq!(persisted.status, 200);
+    assert_eq!(persisted.info.http_version.as_deref(), Some("HTTP/1.1"));
+    assert!(
+        persisted
+            .request_headers
+            .iter()
+            .any(|h| h.name == "user-agent" && h.value == "pakpos")
+    );
 }
 
 #[gpui_kit::test]
@@ -1081,16 +1098,28 @@ async fn response_viewer_supports_folding_and_ctrl_f_search_with_auto_unfold_and
         });
         assert_eq!(body_editor.read(cx).search_session().matcher.label(), "1/2");
 
-        // Response headers tab is also searchable.
-        let headers_editor = response_pane.read(cx).headers_editor().clone();
-        headers_editor.update(cx, |editor, cx| {
-            editor.open_search(false, cx);
-            editor.set_search_query("trace-42", true, cx);
+        // Find is disabled on the Headers tab (body tab only).
+        body_editor.update(cx, |editor, cx| editor.close_search(cx));
+        response_pane.update(cx, |pane, cx| {
+            pane.show_headers_tab(cx);
+            pane.open_active_search(cx);
         });
-        assert!(headers_editor.read(cx).search_session().open);
-        assert_eq!(headers_editor.read(cx).search_session().matcher.len(), 1);
+        window.render_frame(cx);
+        assert!(!body_editor.read(cx).search_session().open);
+        assert!(
+            response_pane
+                .read(cx)
+                .response_header_rows()
+                .iter()
+                .any(|(name, value)| *name == "x-trace" && *value == "trace-42")
+        );
+        response_pane.update(cx, |pane, cx| {
+            pane.show_response_tab(cx);
+            pane.open_active_search(cx);
+        });
+        assert!(body_editor.read(cx).search_session().open);
     })
-    .expect("verify second match auto-unfold and headers search");
+    .expect("verify second match auto-unfold and headers find disabled");
 
     // Switching to a new request clears and closes active response searches.
     cx.update(|cx| {
@@ -1108,10 +1137,8 @@ async fn response_viewer_supports_folding_and_ctrl_f_search_with_auto_unfold_and
     cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
         let body_editor = response_pane.read(cx).body_editor().clone();
-        let headers_editor = response_pane.read(cx).headers_editor().clone();
         assert!(!body_editor.read(cx).search_session().open);
         assert!(!body_editor.read(cx).search_session().is_active());
-        assert!(!headers_editor.read(cx).search_session().open);
     })
     .expect("verify search closes on response reset");
 }
@@ -3499,4 +3526,337 @@ async fn params_tab_is_first_does_not_sync_url_validates_names_and_appends_on_se
         .expect("load persisted request");
     assert_eq!(persisted.request.url, base_url);
     assert_eq!(persisted.request.params, valid_req.params);
+}
+
+#[gpui_kit::test]
+async fn response_headers_tab_renders_collapsible_info_request_and_response_cards(
+    cx: &mut TestAppContext,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+    let addr = listener.local_addr().expect("listener addr");
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept client");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("set read timeout");
+        let mut buf = [0_u8; 2048];
+        let _ = stream.read(&mut buf);
+        let body = r#"{"ok":true}"#;
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Reply: alpha\r\nX-Reply: beta\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        stream.write_all(reply.as_bytes()).expect("write response");
+    });
+
+    let (_dir, _db_path, window, workspace) = open_test_workspace(cx);
+    let store = workspace.read_with(cx, |view, _| view.store().clone());
+    let response_pane = workspace.read_with(cx, |view, _| view.response_pane().clone());
+
+    cx.wait_for(window, Duration::from_secs(5), {
+        let store = store.clone();
+        move |_, cx| {
+            let s = store.read(cx);
+            s.active_collection_name() == Some("Personal") && !s.is_collection_busy()
+        }
+    })
+    .await;
+
+    // 1. Before any response, Headers tab renders empty state.
+    cx.update_window(window, |_, window, cx| {
+        response_pane.update(cx, |pane, cx| pane.show_headers_tab(cx));
+        window.render_frame(cx);
+        assert!(window.try_find("response-headers-empty").is_some());
+        assert!(window.try_find("response-info-section").is_none());
+    })
+    .expect("verify headers tab empty state");
+
+    // 2. Send a request with query params, duplicate headers, and an empty-value header.
+    let request = Request {
+        method: Method::GET,
+        url: format!("http://{addr}/get"),
+        params: vec![
+            KeyValue::enabled("tag", "one"),
+            KeyValue::enabled("limit", "25"),
+        ],
+        headers: vec![
+            KeyValue::enabled("X-Empty-Value", ""),
+            KeyValue::enabled("X-Tag", "first"),
+            KeyValue::enabled("X-Tag", "second"),
+        ],
+        body: RequestBody::None,
+    };
+    cx.update(|cx| {
+        store.update(cx, |store, cx| store.send_request(request, cx));
+    });
+    wait_for_real(cx, window, Duration::from_secs(5), {
+        let store = store.clone();
+        move |_, cx| {
+            let s = store.read(cx);
+            !s.is_request_running() && s.active_response().is_some()
+        }
+    });
+    server.join().expect("server exited cleanly");
+
+    // 3. Verify Info, Request Headers, and Response Headers cards render and collapse/expand cleanly.
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("response-headers-empty").is_none());
+        assert!(window.try_find("response-info-section").is_some());
+        assert!(
+            window
+                .try_find("response-request-headers-section")
+                .is_some()
+        );
+        assert!(
+            window
+                .try_find("response-response-headers-section")
+                .is_some()
+        );
+        assert!(window.try_find("open-response-request-url").is_some());
+
+        let pane = response_pane.read(cx);
+        let info = pane.info_rows();
+        assert_eq!(
+            info.iter().map(|(label, _)| *label).collect::<Vec<_>>(),
+            vec!["Sent", "Request URL", "Remote Address", "Version"]
+        );
+        assert_eq!(info[1].1, format!("http://{addr}/get?tag=one&limit=25"));
+        assert_eq!(info[2].1, addr.to_string());
+        assert_eq!(info[3].1, "HTTP/1.1");
+
+        let req_headers = pane.request_header_rows();
+        assert!(req_headers.contains(&("user-agent", "pakpos")));
+        assert!(req_headers.contains(&("accept", "*/*")));
+        assert!(req_headers.contains(&("x-empty-value", "")));
+        assert_eq!(
+            req_headers
+                .iter()
+                .filter(|(name, _)| *name == "x-tag")
+                .map(|(_, value)| *value)
+                .collect::<Vec<_>>(),
+            vec!["first", "second"]
+        );
+
+        let res_headers = pane.response_header_rows();
+        assert_eq!(
+            res_headers
+                .iter()
+                .filter(|(name, _)| *name == "x-reply")
+                .map(|(_, value)| *value)
+                .collect::<Vec<_>>(),
+            vec!["alpha", "beta"]
+        );
+
+        // Collapse and expand each section independently.
+        assert!(window.try_find(("response-info-row", 0usize)).is_some());
+        window.click("response-info-toggle", cx);
+        window.render_frame(cx);
+        assert!(window.try_find(("response-info-row", 0usize)).is_none());
+        window.click("response-info-toggle", cx);
+        window.render_frame(cx);
+        assert!(window.try_find(("response-info-row", 0usize)).is_some());
+
+        assert!(
+            window
+                .try_find(("response-request-header-row", 0usize))
+                .is_some()
+        );
+        window.click("response-request-headers-toggle", cx);
+        window.render_frame(cx);
+        assert!(
+            window
+                .try_find(("response-request-header-row", 0usize))
+                .is_none()
+        );
+        window.click("response-request-headers-toggle", cx);
+        window.render_frame(cx);
+        assert!(
+            window
+                .try_find(("response-request-header-row", 0usize))
+                .is_some()
+        );
+
+        // Scroll down inside the Headers tab so Response Headers enters the viewport,
+        // then collapse and expand it.
+        window.scroll(
+            "response-request-headers-toggle",
+            gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(-400.))),
+            cx,
+        );
+        window.render_frame(cx);
+        assert!(
+            window
+                .try_find(("response-response-header-row", 0usize))
+                .is_some()
+        );
+        window.click("response-response-headers-toggle", cx);
+        window.render_frame(cx);
+        assert!(
+            window
+                .try_find(("response-response-header-row", 0usize))
+                .is_none()
+        );
+        window.click("response-response-headers-toggle", cx);
+        window.render_frame(cx);
+        assert!(
+            window
+                .try_find(("response-response-header-row", 0usize))
+                .is_some()
+        );
+
+        // Copy button copies Info, Request Headers, and Response Headers summary.
+        window.click("copy-response-button", cx);
+        let clip = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .expect("headers summary copied");
+        assert!(clip.contains("Request URL: "));
+        assert!(clip.contains("Request Headers\n"));
+        assert!(clip.contains("x-tag: first"));
+        assert!(clip.contains("Response Headers\n"));
+        assert!(clip.contains("x-reply: alpha"));
+
+        // Find stays disabled on Headers tab.
+        window.click("find-response-button", cx);
+        window.render_frame(cx);
+        assert!(
+            !response_pane
+                .read(cx)
+                .body_editor()
+                .read(cx)
+                .search_session()
+                .open
+        );
+    })
+    .expect("verify headers tab cards, toggles, copy, and disabled find");
+
+    // 4. Switch to a new request and back; SQLite reloads full Info and Request Headers.
+    let first_id = store
+        .read_with(cx, |store, _| store.active_request_id())
+        .expect("first request id");
+    cx.update(|cx| {
+        store.update(cx, |store, cx| store.add_request(None, cx));
+    });
+    cx.wait_for(window, Duration::from_secs(5), {
+        let store = store.clone();
+        move |_, cx| {
+            let s = store.read(cx);
+            !s.is_collection_busy() && s.active_request_id() != Some(first_id)
+        }
+    })
+    .await;
+
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("response-headers-empty").is_some());
+    })
+    .expect("verify empty headers tab on new request");
+
+    cx.update(|cx| {
+        store.update(cx, |store, cx| store.select_request(first_id, None, cx));
+    });
+    cx.wait_for(window, Duration::from_secs(5), {
+        let store = store.clone();
+        move |_, cx| {
+            let s = store.read(cx);
+            !s.is_collection_busy()
+                && s.active_request_id() == Some(first_id)
+                && s.active_response().is_some()
+        }
+    })
+    .await;
+
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("response-info-section").is_some());
+        let pane = response_pane.read(cx);
+        assert_eq!(pane.info_rows().len(), 4);
+        assert!(pane.request_header_rows().contains(&("x-tag", "first")));
+        assert!(pane.response_header_rows().contains(&("x-reply", "beta")));
+    })
+    .expect("verify persisted info and request headers reload after request switch");
+}
+
+#[gpui_kit::test]
+async fn response_headers_tab_hides_empty_info_card_for_legacy_saved_responses(
+    cx: &mut TestAppContext,
+) {
+    let (_dir, _db_path, window, workspace) = open_test_workspace_with_seed(cx, |disk| {
+        let collection = CollectionSummary::new("Legacy");
+        let req = CollectionRequest::new(
+            collection.id,
+            "Old Response",
+            0,
+            Request {
+                method: Method::GET,
+                url: "https://example.com/legacy".to_owned(),
+                ..Request::default()
+            },
+        );
+        disk.save_collection(
+            &collection,
+            std::slice::from_ref(&req.summary),
+            std::slice::from_ref(&req),
+            &[],
+        )
+        .expect("save collection");
+        disk.mark_collection_opened(collection.id)
+            .expect("mark collection opened");
+        let legacy_response = pakpos::response::ResponseData {
+            status: 200,
+            reason: "OK".to_owned(),
+            elapsed: Duration::from_millis(15),
+            body_size: 2,
+            info: pakpos::response::ResponseInfo::default(),
+            request_headers: Vec::new(),
+            headers: vec![pakpos::response::ResponseHeader {
+                name: "content-type".to_owned(),
+                value: "application/json".to_owned(),
+            }],
+            body: pakpos::response::ResponseBody::Text {
+                text: "{}".to_owned(),
+                kind: pakpos::response::ResponseTextKind::Json,
+                truncated: false,
+                saved_path: None,
+                notices: Vec::new(),
+            },
+        };
+        disk.replace_response(req.summary.id, Some(&legacy_response))
+            .expect("save legacy response");
+    });
+    let store = workspace.read_with(cx, |view, _| view.store().clone());
+    let response_pane = workspace.read_with(cx, |view, _| view.response_pane().clone());
+
+    cx.wait_for(window, Duration::from_secs(5), {
+        let store = store.clone();
+        move |_, cx| {
+            let s = store.read(cx);
+            !s.is_collection_busy() && s.active_response().is_some()
+        }
+    })
+    .await;
+
+    cx.update_window(window, |_, window, cx| {
+        response_pane.update(cx, |pane, cx| pane.show_headers_tab(cx));
+        window.render_frame(cx);
+        assert!(window.try_find("response-info-section").is_none());
+        assert!(
+            window
+                .try_find("response-request-headers-section")
+                .is_some()
+        );
+        assert!(
+            window
+                .try_find("response-response-headers-section")
+                .is_some()
+        );
+        assert!(
+            window
+                .try_find(("response-response-header-row", 0usize))
+                .is_some()
+        );
+    })
+    .expect("verify legacy response hides empty Info card");
 }

@@ -9,7 +9,7 @@ use pakpos::{
     collections::CollectionSummary,
     curl::to_command,
     models::{Request, RequestBody},
-    response::{ResponseBody, ResponseData, ResponseTextKind},
+    response::{ResponseBody, ResponseData, ResponseInfo, ResponseTextKind},
     session::CollectionSession,
 };
 
@@ -100,6 +100,8 @@ fn large_payloads_do_not_get_copied_by_bookkeeping_or_display() {
         reason: "OK".into(),
         elapsed: Default::default(),
         body_size: BODY_BYTES as u64,
+        info: ResponseInfo::default(),
+        request_headers: Vec::new(),
         headers: Vec::new(),
         body: ResponseBody::Text {
             text: "x".repeat(BODY_BYTES),
