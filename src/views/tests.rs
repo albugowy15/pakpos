@@ -14,8 +14,8 @@ use std::{
 };
 
 use gpui_kit::{
-    AnyWindowHandle, AppContext as _, Bounds, Entity, Focusable as _, TestAppContext, WindowBounds,
-    WindowOptions,
+    AnyWindowHandle, AppContext as _, Bounds, Entity, Focusable as _, Role, TestAppContext,
+    WindowBounds, WindowOptions,
     component::{
         WindowExt as _,
         input::{FoldRange, Position, Redo, RopeExt as _, Search, Undo},
@@ -278,6 +278,14 @@ async fn workspace_creates_renames_duplicates_and_persists_requests(cx: &mut Tes
     let edited = Request {
         method: Method::POST,
         url: "https://api.example.test/users".to_owned(),
+        params: vec![
+            KeyValue::enabled("notify", "true"),
+            KeyValue {
+                enabled: false,
+                name: "dryRun".to_owned(),
+                value: "1".to_owned(),
+            },
+        ],
         headers: vec![KeyValue {
             enabled: true,
             name: "Authorization".to_owned(),
@@ -368,6 +376,14 @@ async fn request_pane_round_trips_all_request_fields_and_body_modes(cx: &mut Tes
         Request {
             method: Method::GET,
             url: "https://example.test/empty".to_owned(),
+            params: vec![
+                KeyValue::enabled("filter", "active"),
+                KeyValue {
+                    enabled: false,
+                    name: "filter".to_owned(),
+                    value: "archived".to_owned(),
+                },
+            ],
             headers: vec![
                 KeyValue {
                     enabled: true,
@@ -385,18 +401,21 @@ async fn request_pane_round_trips_all_request_fields_and_body_modes(cx: &mut Tes
         Request {
             method: Method::POST,
             url: "https://example.test/json".to_owned(),
+            params: vec![KeyValue::default()],
             headers: vec![KeyValue::default()],
             body: RequestBody::Json("{\"a\":1}".to_owned()),
         },
         Request {
             method: Method::PUT,
             url: "https://example.test/xml".to_owned(),
+            params: vec![KeyValue::default()],
             headers: vec![KeyValue::default()],
             body: RequestBody::Xml("<root><item/></root>".to_owned()),
         },
         Request {
             method: Method::PATCH,
             url: "https://example.test/form".to_owned(),
+            params: vec![KeyValue::default()],
             headers: vec![KeyValue::default()],
             body: RequestBody::FormUrlEncoded(vec![
                 KeyValue {
@@ -414,6 +433,7 @@ async fn request_pane_round_trips_all_request_fields_and_body_modes(cx: &mut Tes
         Request {
             method: Method::POST,
             url: "https://example.test/upload".to_owned(),
+            params: vec![KeyValue::default()],
             headers: vec![KeyValue::default()],
             body: RequestBody::Multipart(vec![
                 MultipartField::text("note", "hello"),
@@ -423,6 +443,7 @@ async fn request_pane_round_trips_all_request_fields_and_body_modes(cx: &mut Tes
         Request {
             method: Method::DELETE,
             url: "https://example.test/text".to_owned(),
+            params: vec![KeyValue::default()],
             headers: vec![KeyValue::default()],
             body: RequestBody::Text("plain body".to_owned()),
         },
@@ -577,6 +598,7 @@ async fn workspace_executes_http_request_displays_and_persists_response(cx: &mut
     let request = Request {
         method: Method::GET,
         url: format!("http://{addr}/status"),
+        params: Vec::new(),
         headers: Vec::new(),
         body: RequestBody::None,
     };
@@ -657,11 +679,11 @@ async fn workspace_curl_import_export_and_rejection_preserves_state(cx: &mut Tes
         .detach();
     });
 
-    // Import valid cURL command.
+    // Import valid cURL command with query parameters.
     cx.update(|cx| {
         store.update(cx, |store, cx| {
             store.import_curl(
-                "curl -X POST -H 'X-Test: 1' -d '{\"hello\":\"world\"}' https://api.example.test/items",
+                "curl -X POST -H 'X-Test: 1' -d '{\"hello\":\"world\"}' 'https://api.example.test/items?page=2&tag=rust'",
                 None,
                 cx,
             );
@@ -680,8 +702,15 @@ async fn workspace_curl_import_export_and_rejection_preserves_state(cx: &mut Tes
         .expect("read imported request");
     assert_eq!(imported.method, Method::POST);
     assert_eq!(imported.url, "https://api.example.test/items");
+    assert_eq!(
+        imported.params,
+        vec![
+            KeyValue::enabled("page", "2"),
+            KeyValue::enabled("tag", "rust")
+        ]
+    );
 
-    // Export as cURL emits CopyToClipboard.
+    // Export as cURL emits CopyToClipboard with resolved query parameters.
     cx.update(|cx| {
         store.update(cx, |store, cx| {
             store.export_current_as_curl(imported.clone(), cx);
@@ -691,8 +720,8 @@ async fn workspace_curl_import_export_and_rejection_preserves_state(cx: &mut Tes
         clipboard_events
             .borrow()
             .iter()
-            .any(|cmd| cmd.contains("https://api.example.test/items")),
-        "expected exported cURL command"
+            .any(|cmd| cmd.contains("https://api.example.test/items?page=2&tag=rust")),
+        "expected exported cURL command with resolved params"
     );
 
     // Malformed cURL leaves active request unchanged and emits error toast.
@@ -943,6 +972,7 @@ async fn response_viewer_supports_folding_and_ctrl_f_search_with_auto_unfold_and
     let request = Request {
         method: Method::GET,
         url: format!("http://{addr}/search"),
+        params: Vec::new(),
         headers: Vec::new(),
         body: RequestBody::None,
     };
@@ -1452,6 +1482,7 @@ async fn workspace_cancels_in_flight_request_and_isolates_late_responses_across_
     let slow_req = Request {
         method: Method::GET,
         url: format!("http://{cancel_addr}/slow"),
+        params: Vec::new(),
         headers: Vec::new(),
         body: RequestBody::None,
     };
@@ -1546,6 +1577,7 @@ async fn workspace_cancels_in_flight_request_and_isolates_late_responses_across_
     let req_a = Request {
         method: Method::GET,
         url: format!("http://{late_addr}/late"),
+        params: Vec::new(),
         headers: Vec::new(),
         body: RequestBody::None,
     };
@@ -1627,6 +1659,7 @@ async fn workspace_flushes_dirty_edits_before_collection_switch_and_window_close
         Request {
             method: Method::GET,
             url: "https://initial.test/health".to_owned(),
+            params: Vec::new(),
             headers: Vec::new(),
             body: RequestBody::None,
         },
@@ -1670,6 +1703,7 @@ async fn workspace_flushes_dirty_edits_before_collection_switch_and_window_close
     let edited_before_switch = Request {
         method: Method::PUT,
         url: "https://updated.test/v2/health".to_owned(),
+        params: vec![KeyValue::enabled("scope", "switch")],
         headers: vec![KeyValue {
             enabled: true,
             name: "X-Flush".to_owned(),
@@ -1736,6 +1770,7 @@ async fn workspace_flushes_dirty_edits_before_collection_switch_and_window_close
     let edited_before_close = Request {
         method: Method::PATCH,
         url: "https://updated.test/v3/close-flush".to_owned(),
+        params: vec![KeyValue::default()],
         headers: vec![KeyValue::default()],
         body: RequestBody::Text("persisted on close".to_owned()),
     };
@@ -1873,6 +1908,7 @@ async fn header_layout_toggle_collection_focus_and_html_xml_head_response_render
                 Request {
                     method: Method::GET,
                     url: format!("http://{addr}/page"),
+                    params: Vec::new(),
                     headers: Vec::new(),
                     body: RequestBody::None,
                 },
@@ -1925,6 +1961,7 @@ async fn header_layout_toggle_collection_focus_and_html_xml_head_response_render
                 Request {
                     method: Method::GET,
                     url: format!("http://{addr}/feed.xml"),
+                    params: Vec::new(),
                     headers: Vec::new(),
                     body: RequestBody::None,
                 },
@@ -1979,6 +2016,7 @@ async fn header_layout_toggle_collection_focus_and_html_xml_head_response_render
                 Request {
                     method: Method::HEAD,
                     url: format!("http://{addr}/head"),
+                    params: Vec::new(),
                     headers: Vec::new(),
                     body: RequestBody::None,
                 },
@@ -2111,8 +2149,58 @@ async fn request_pane_interactive_rows_and_in_session_body_mode_preservation(
         .clone();
     assert_eq!(saved_url, "https://blur-autosave.test/items");
 
-    // 1. Add a header row via button click, toggle its checkbox, and remove it.
+    // 1. Params is the default first tab: add, edit, toggle, and remove param rows without syncing URL input.
     cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("add-param").is_some(),
+            "Params tab should be active by default"
+        );
+        assert_eq!(request_pane.read(cx).collect_request(cx).params.len(), 1);
+        let first_param_id = request_pane
+            .read(cx)
+            .first_param_row_id()
+            .expect("initial param row") as usize;
+        let (param_name_input, param_value_input) = request_pane
+            .read(cx)
+            .first_param_inputs()
+            .expect("initial param inputs");
+        param_name_input.focus_handle(cx).focus(window, cx);
+        window.render_frame(cx);
+        window.input("page", cx);
+        param_value_input.focus_handle(cx).focus(window, cx);
+        window.render_frame(cx);
+        window.input("2", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            request_pane.read(cx).url_input().read(cx).value().as_str(),
+            "https://blur-autosave.test/items",
+            "editing param inputs must not sync with URL input editor"
+        );
+
+        window.click("add-param", cx);
+        window.render_frame(cx);
+        assert_eq!(request_pane.read(cx).collect_request(cx).params.len(), 2);
+
+        window.click(("param-enabled", first_param_id), cx);
+        window.render_frame(cx);
+        assert!(!request_pane.read(cx).collect_request(cx).params[0].enabled);
+
+        window.click(("param-remove", first_param_id), cx);
+        window.render_frame(cx);
+        assert_eq!(request_pane.read(cx).collect_request(cx).params.len(), 1);
+        assert_eq!(
+            request_pane.read(cx).url_input().read(cx).value().as_str(),
+            "https://blur-autosave.test/items",
+            "toggling or removing param rows must not modify URL input editor"
+        );
+    })
+    .expect("interact with param rows");
+    cx.run_until_parked();
+
+    // 1b. Switch to Headers tab, add a header row via button click, toggle its checkbox, and remove it.
+    cx.update_window(window, |_, window, cx| {
+        request_pane.update(cx, |pane, cx| pane.show_headers_tab(cx));
         window.render_frame(cx);
         assert_eq!(request_pane.read(cx).collect_request(cx).headers.len(), 1);
         let first_id = request_pane
@@ -2301,7 +2389,15 @@ async fn workspace_imports_and_exports_postman_collections_through_store(cx: &mu
 
     let req = Request {
         method: Method::POST,
-        url: "https://api.example.test/widgets?limit=10".to_owned(),
+        url: "https://api.example.test/widgets".to_owned(),
+        params: vec![
+            KeyValue::enabled("limit", "10"),
+            KeyValue {
+                enabled: false,
+                name: "draft".to_owned(),
+                value: "1".to_owned(),
+            },
+        ],
         headers: vec![
             KeyValue {
                 enabled: true,
@@ -2426,6 +2522,7 @@ async fn workspace_reports_validation_errors_and_handles_lazy_sidebar_actions(
         Request {
             method: Method::GET,
             url: "https://example.test/first".to_owned(),
+            params: Vec::new(),
             headers: Vec::new(),
             body: RequestBody::None,
         },
@@ -2433,6 +2530,7 @@ async fn workspace_reports_validation_errors_and_handles_lazy_sidebar_actions(
     let second_request = Request {
         method: Method::POST,
         url: "https://example.test/second".to_owned(),
+        params: vec![KeyValue::enabled("lazy", "1")],
         headers: vec![KeyValue {
             enabled: true,
             name: "X-Lazy".to_owned(),
@@ -2502,6 +2600,7 @@ async fn workspace_reports_validation_errors_and_handles_lazy_sidebar_actions(
     let bad_request = Request {
         method: Method::POST,
         url: "ftp://unsupported.example.test/file".to_owned(),
+        params: Vec::new(),
         headers: Vec::new(),
         body: RequestBody::Json("{\"broken\":".to_owned()),
     };
@@ -2539,10 +2638,9 @@ async fn workspace_reports_validation_errors_and_handles_lazy_sidebar_actions(
     })
     .await;
     assert!(
-        clipboard_events
-            .borrow()
-            .iter()
-            .any(|cmd| cmd.contains("https://example.test/second") && cmd.contains("X-Lazy: yes")),
+        clipboard_events.borrow().iter().any(|cmd| {
+            cmd.contains("https://example.test/second?lazy=1") && cmd.contains("X-Lazy: yes")
+        }),
         "expected cURL for lazy second request, got {:?}",
         clipboard_events.borrow()
     );
@@ -3008,7 +3106,15 @@ async fn workspace_exports_and_reimports_openapi_yaml_and_json_with_private_perm
 
     let req = Request {
         method: Method::PUT,
-        url: "https://api.example.test/v1/items/{id}?dryRun=true".to_owned(),
+        url: "https://api.example.test/v1/items/{id}".to_owned(),
+        params: vec![
+            KeyValue::enabled("dryRun", "true"),
+            KeyValue {
+                enabled: false,
+                name: "verbose".to_owned(),
+                value: "1".to_owned(),
+            },
+        ],
         headers: vec![
             KeyValue::enabled("X-Token", "abc"),
             KeyValue {
@@ -3221,4 +3327,176 @@ async fn workspace_import_dialog_loads_local_openapi_file_with_multiple_servers(
 
     let disk = CollectionStore::open(&db_path).expect("reopen sqlite");
     assert_eq!(disk.list_collections().expect("list collections").len(), 2);
+}
+
+#[gpui_kit::test]
+async fn params_tab_is_first_does_not_sync_url_validates_names_and_appends_on_send(
+    cx: &mut TestAppContext,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+    let addr = listener.local_addr().expect("listener address");
+    let (captured_tx, captured_rx) = mpsc::channel();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept connection");
+        let mut buf = [0u8; 4096];
+        let read = stream.read(&mut buf).expect("read request");
+        captured_tx
+            .send(String::from_utf8_lossy(&buf[..read]).into_owned())
+            .expect("send captured wire request");
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+            .expect("write response");
+    });
+
+    let (_dir, db_path, window, workspace) = open_test_workspace(cx);
+    let store = workspace.read_with(cx, |view, _| view.store().clone());
+    let request_pane = workspace.read_with(cx, |view, _| view.request_pane().clone());
+    let error_toasts: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+
+    cx.update(|cx| {
+        let error_toasts = Rc::clone(&error_toasts);
+        cx.subscribe(&store, move |_, event: &WorkspaceEvent, _| {
+            if let WorkspaceEvent::Toast {
+                message,
+                is_error: true,
+            } = event
+            {
+                error_toasts.borrow_mut().push(message.to_string());
+            }
+        })
+        .detach();
+    });
+
+    cx.wait_for(window, Duration::from_secs(5), {
+        let store = store.clone();
+        move |_, cx| {
+            let s = store.read(cx);
+            s.active_collection_name() == Some("Personal") && !s.is_collection_busy()
+        }
+    })
+    .await;
+
+    // 1. Verify Params tab renders first (left of Headers) and is active by default,
+    // and clicking between Params and Headers tabs switches the rendered panel.
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        let tabs = window.within("request-tabs").find_all_by_role(Role::Tab);
+        assert_eq!(tabs.len(), 3, "expected Params, Headers, and Body tabs");
+        let labels: Vec<Option<&str>> = tabs.iter().map(|tab| tab.label()).collect();
+        assert_eq!(labels, vec![Some("Params"), Some("Headers"), Some("Body")]);
+        assert!(
+            tabs[0].bounds().right() <= tabs[1].bounds().left(),
+            "Params tab ({:?}) should be to the left of Headers tab ({:?})",
+            tabs[0].bounds(),
+            tabs[1].bounds()
+        );
+        assert!(window.try_find("add-param").is_some());
+        assert!(window.try_find("add-header").is_none());
+
+        // Click Headers tab, then click back to Params tab.
+        window.within("request-tabs").click(1usize, cx);
+        window.render_frame(cx);
+        assert!(window.try_find("add-header").is_some());
+        assert!(window.try_find("add-param").is_none());
+
+        window.within("request-tabs").click(0usize, cx);
+        window.render_frame(cx);
+        assert!(window.try_find("add-param").is_some());
+        assert!(window.try_find("add-header").is_none());
+    })
+    .expect("verify Params tab placement, default selection, and tab switching");
+
+    // 2. Missing param name triggers header-style validation error toast.
+    let invalid_param_req = Request {
+        method: Method::GET,
+        url: format!("http://{addr}/items"),
+        params: vec![KeyValue::enabled("", "orphan-value")],
+        headers: Vec::new(),
+        body: RequestBody::None,
+    };
+    cx.update_window(window, |_, window, cx| {
+        request_pane.update(cx, |pane, cx| {
+            pane.apply_request(&invalid_param_req, window, cx)
+        });
+        let collected = request_pane.read(cx).collect_request(cx);
+        store.update(cx, |store, cx| store.send_request(collected, cx));
+    })
+    .expect("send request with missing param name");
+
+    wait_for_real(cx, window, Duration::from_secs(5), {
+        let store = store.clone();
+        let error_toasts = Rc::clone(&error_toasts);
+        move |_, cx| !store.read(cx).is_request_running() && !error_toasts.borrow().is_empty()
+    });
+    assert!(
+        error_toasts
+            .borrow()
+            .iter()
+            .any(|msg| msg.contains("Param row 1 needs a name.")),
+        "expected missing param name toast, got {:?}",
+        error_toasts.borrow()
+    );
+
+    // 3. Valid params append to original URL on send without mutating URL input, and persist to SQLite.
+    let base_url = format!("http://{addr}/items?existing=1");
+    let valid_req = Request {
+        method: Method::GET,
+        url: base_url.clone(),
+        params: vec![
+            KeyValue::enabled("tag", "one"),
+            KeyValue {
+                enabled: false,
+                name: "skip".to_owned(),
+                value: "ignored".to_owned(),
+            },
+            KeyValue::enabled("tag", "two words"),
+        ],
+        headers: vec![KeyValue::default()],
+        body: RequestBody::None,
+    };
+    cx.update_window(window, |_, window, cx| {
+        request_pane.update(cx, |pane, cx| pane.apply_request(&valid_req, window, cx));
+        assert_eq!(
+            request_pane.read(cx).url_input().read(cx).value().as_str(),
+            base_url
+        );
+        let collected = request_pane.read(cx).collect_request(cx);
+        store.update(cx, |store, cx| store.send_request(collected, cx));
+    })
+    .expect("send request with valid params");
+
+    wait_for_real(cx, window, Duration::from_secs(5), {
+        let store = store.clone();
+        move |_, cx| {
+            let s = store.read(cx);
+            !s.is_request_running() && s.active_response().is_some()
+        }
+    });
+    let wire = captured_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("captured wire request");
+    server.join().expect("server thread joined");
+
+    assert!(
+        wire.starts_with("GET /items?existing=1&tag=one&tag=two+words HTTP/1.1\r\n"),
+        "unexpected wire request line: {wire}"
+    );
+    cx.update_window(window, |_, _, cx| {
+        assert_eq!(
+            request_pane.read(cx).url_input().read(cx).value().as_str(),
+            base_url,
+            "sending with params must keep URL input unsynced"
+        );
+    })
+    .expect("verify URL input remained unchanged after send");
+
+    let active_id = store
+        .read_with(cx, |store, _| store.active_request_id())
+        .expect("active request id");
+    let persisted = CollectionStore::open(&db_path)
+        .expect("reopen sqlite")
+        .load_request(active_id)
+        .expect("load persisted request");
+    assert_eq!(persisted.request.url, base_url);
+    assert_eq!(persisted.request.params, valid_req.params);
 }

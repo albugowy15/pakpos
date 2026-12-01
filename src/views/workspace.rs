@@ -948,6 +948,7 @@ mod tests {
         let sample = Request {
             method: Method::GET,
             url: "https://api.example.test/health".to_owned(),
+            params: Vec::new(),
             headers: Vec::new(),
             body: RequestBody::None,
         };

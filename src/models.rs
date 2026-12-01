@@ -5,12 +5,12 @@
 //! user edits; [`Request::validated`] is the boundary that rejects incomplete or
 //! unsafe values, removes disabled placeholder rows, and produces sendable data.
 //!
-//! Header, URL-form, and multipart vectors preserve order, duplicates, and enabled state.
-//! Textual request bodies are stored as source text rather than parsed values so
-//! formatting survives round trips and JSON validation does not require a second
-//! payload-sized copy.
+//! Query param, header, URL-form, and multipart vectors preserve order, duplicates,
+//! and enabled state. Textual request bodies are stored as source text rather than
+//! parsed values so formatting survives round trips and JSON validation does not
+//! require a second payload-sized copy.
 
-use std::{fmt, path::PathBuf};
+use std::{borrow::Cow, fmt, path::PathBuf};
 
 pub use reqwest::Method;
 use reqwest::{
@@ -29,7 +29,7 @@ pub fn parse_supported_method(value: &str) -> Result<Method, ValidationError> {
         .ok_or_else(|| ValidationError::UnsupportedMethod(value.to_owned()))
 }
 
-/// An enabled/disabled key-value row shared by HTTP headers and URL-encoded form fields.
+/// An enabled/disabled key-value row shared by query params, HTTP headers, and URL-encoded form fields.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct KeyValue {
     pub enabled: bool,
@@ -44,6 +44,10 @@ impl KeyValue {
             name: name.into(),
             value: value.into(),
         }
+    }
+
+    pub(crate) fn is_blank_param(&self) -> bool {
+        self.name.trim().is_empty() && self.value.is_empty()
     }
 
     pub(crate) fn is_blank_header(&self) -> bool {
@@ -183,6 +187,7 @@ impl MultipartField {
 pub struct Request {
     pub method: Method,
     pub url: String,
+    pub params: Vec<KeyValue>,
     pub headers: Vec<KeyValue>,
     pub body: RequestBody,
 }
@@ -196,6 +201,8 @@ impl Request {
         let end = self.url.trim_end().len();
         self.url.truncate(end);
         self.url.drain(..start);
+        self.params
+            .retain(|param| param.enabled && !param.is_blank_param());
         self.headers
             .retain(|header| header.enabled && !header.is_blank_header());
         if let RequestBody::Multipart(fields) = &mut self.body {
@@ -207,25 +214,52 @@ impl Request {
         Ok(self)
     }
 
+    /// Returns the trimmed request URL with enabled, non-blank query parameters
+    /// appended as URL search params.
+    ///
+    /// When no query parameters are active, returns the trimmed URL verbatim
+    /// without rewriting existing query encoding or allocating.
+    pub fn resolved_url(&self) -> Result<Cow<'_, str>, ValidationError> {
+        let entered_url = self.url.trim();
+        let mut parsed = parse_validated_url(entered_url)?;
+        let mut has_active_params = false;
+        for (index, param) in self.params.iter().enumerate() {
+            if param.is_blank_param() || !param.enabled {
+                continue;
+            }
+            if param.name.trim().is_empty() {
+                return Err(ValidationError::MissingParamName { row: index + 1 });
+            }
+            has_active_params = true;
+        }
+        if !has_active_params {
+            return Ok(Cow::Borrowed(entered_url));
+        }
+        {
+            let mut query_pairs = parsed.query_pairs_mut();
+            for param in &self.params {
+                if param.enabled && !param.is_blank_param() {
+                    query_pairs.append_pair(&param.name, &param.value);
+                }
+            }
+        }
+        Ok(Cow::Owned(parsed.into()))
+    }
+
     pub(crate) fn check(&self, validate_files: bool) -> Result<(), ValidationError> {
         if !SUPPORTED_METHODS.contains(&self.method) {
             return Err(ValidationError::UnsupportedMethod(self.method.to_string()));
         }
-        let entered_url = self.url.trim();
-        if entered_url.is_empty() {
-            return Err(ValidationError::MissingUrl);
-        }
+        parse_validated_url(self.url.trim())?;
 
-        let url = Url::parse(entered_url).map_err(|error| ValidationError::InvalidUrl {
-            reason: error.to_string(),
-        })?;
-        if !matches!(url.scheme(), "http" | "https") {
-            return Err(ValidationError::UnsupportedScheme(url.scheme().to_owned()));
-        }
-        if url.host().is_none() {
-            return Err(ValidationError::InvalidUrl {
-                reason: "the URL must include a host".to_owned(),
-            });
+        for (index, param) in self.params.iter().enumerate() {
+            if param.is_blank_param() || !param.enabled {
+                continue;
+            }
+            let row = index + 1;
+            if param.name.trim().is_empty() {
+                return Err(ValidationError::MissingParamName { row });
+            }
         }
 
         for (index, header) in self.headers.iter().enumerate() {
@@ -311,6 +345,45 @@ impl Request {
         }
         Ok(())
     }
+}
+
+fn parse_validated_url(entered_url: &str) -> Result<Url, ValidationError> {
+    if entered_url.is_empty() {
+        return Err(ValidationError::MissingUrl);
+    }
+    let url = Url::parse(entered_url).map_err(|error| ValidationError::InvalidUrl {
+        reason: error.to_string(),
+    })?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(ValidationError::UnsupportedScheme(url.scheme().to_owned()));
+    }
+    if url.host().is_none() {
+        return Err(ValidationError::InvalidUrl {
+            reason: "the URL must include a host".to_owned(),
+        });
+    }
+    Ok(url)
+}
+
+/// Splits a URL string into its base URL (without `?query`, preserving any
+/// `#fragment`) and its decoded query parameters as enabled [`KeyValue`] rows.
+pub(crate) fn split_url_and_query_params(raw_url: &str) -> (String, Vec<KeyValue>) {
+    let (before_hash, fragment) = match raw_url.split_once('#') {
+        Some((before, hash)) => (before, Some(hash)),
+        None => (raw_url, None),
+    };
+    let Some((base, query)) = before_hash.split_once('?') else {
+        return (raw_url.to_owned(), Vec::new());
+    };
+    let params = url::form_urlencoded::parse(query.as_bytes())
+        .filter(|(name, value)| !(name.is_empty() && value.is_empty()))
+        .map(|(name, value)| KeyValue::enabled(name.into_owned(), value.into_owned()))
+        .collect();
+    let cleaned_url = match fragment {
+        Some(hash) => format!("{base}#{hash}"),
+        None => base.to_owned(),
+    };
+    (cleaned_url, params)
 }
 
 // Validate with serde_json's normal scalar and recursion checks, but discard
@@ -443,6 +516,9 @@ pub enum ValidationError {
     },
     UnsupportedScheme(String),
     UnsupportedMethod(String),
+    MissingParamName {
+        row: usize,
+    },
     MissingHeaderName {
         row: usize,
     },
@@ -490,6 +566,7 @@ impl fmt::Display for ValidationError {
             Self::UnsupportedMethod(method) => {
                 write!(formatter, "The request method ‘{method}’ is not supported.")
             }
+            Self::MissingParamName { row } => write!(formatter, "Param row {row} needs a name."),
             Self::MissingHeaderName { row } => write!(formatter, "Header row {row} needs a name."),
             Self::InvalidHeaderName { row } => {
                 write!(formatter, "Header row {row} has an invalid name.")
@@ -649,9 +726,10 @@ mod tests {
     }
 
     #[test]
-    fn validation_reuses_url_headers_and_multipart_buffers() {
+    fn validation_reuses_url_params_headers_and_multipart_buffers() {
         let request = Request {
             url: "  https://example.com/path?a=1&b=2  ".into(),
+            params: vec![KeyValue::default(), KeyValue::enabled("page", "2")],
             headers: vec![KeyValue::default(), KeyValue::enabled("X-Test", "yes")],
             body: RequestBody::Multipart(vec![
                 MultipartField::text("", ""),
@@ -660,6 +738,7 @@ mod tests {
             ..Request::default()
         };
         let url_ptr = request.url.as_ptr();
+        let params_ptr = request.params.as_ptr();
         let headers_ptr = request.headers.as_ptr();
         let RequestBody::Multipart(fields) = &request.body else {
             unreachable!()
@@ -667,8 +746,10 @@ mod tests {
         let fields_ptr = fields.as_ptr();
         let request = request.validated().unwrap();
         assert_eq!(url_ptr, request.url.as_ptr());
+        assert_eq!(params_ptr, request.params.as_ptr());
         assert_eq!(headers_ptr, request.headers.as_ptr());
         assert_eq!(request.url, "https://example.com/path?a=1&b=2");
+        assert_eq!(request.params, vec![KeyValue::enabled("page", "2")]);
         let RequestBody::Multipart(fields) = request.body else {
             unreachable!()
         };
@@ -827,5 +908,109 @@ mod tests {
             unreadable.validated().unwrap_err(),
             ValidationError::UnreadableMultipartFile { row: 1, .. }
         ));
+    }
+
+    #[test]
+    fn keeps_enabled_duplicate_params_in_order_and_rejects_missing_param_name() {
+        let mut value = request("http://localhost:3000/search");
+        value.params = vec![
+            KeyValue::enabled("tag", "first"),
+            KeyValue {
+                enabled: false,
+                name: "".to_owned(),
+                value: "ignored-disabled-without-name".to_owned(),
+            },
+            KeyValue::enabled("   ", ""),
+            KeyValue::enabled("flag", ""),
+            KeyValue::enabled("tag", "two words"),
+        ];
+        let validated = value.validated().unwrap();
+        assert_eq!(
+            validated.params,
+            vec![
+                KeyValue::enabled("tag", "first"),
+                KeyValue::enabled("flag", ""),
+                KeyValue::enabled("tag", "two words"),
+            ]
+        );
+        assert_eq!(
+            validated.resolved_url().unwrap().as_ref(),
+            "http://localhost:3000/search?tag=first&flag=&tag=two+words"
+        );
+
+        let mut missing_name = request("https://example.com/search");
+        missing_name.params = vec![
+            KeyValue::enabled("ok", "1"),
+            KeyValue::enabled("   ", "value-without-name"),
+        ];
+        assert_eq!(
+            missing_name.clone().validated().unwrap_err(),
+            ValidationError::MissingParamName { row: 2 }
+        );
+        assert_eq!(
+            missing_name.resolved_url().unwrap_err(),
+            ValidationError::MissingParamName { row: 2 }
+        );
+    }
+
+    #[test]
+    fn resolves_url_preserving_existing_query_fragments_and_zero_copy_when_inactive() {
+        let mut inactive = request("https://example.com/x?b=2&tag=two%20words");
+        inactive.params = vec![
+            KeyValue::default(),
+            KeyValue {
+                enabled: false,
+                name: "skip".to_owned(),
+                value: "1".to_owned(),
+            },
+        ];
+        let resolved = inactive.resolved_url().unwrap();
+        assert!(matches!(resolved, Cow::Borrowed(_)));
+        assert_eq!(
+            resolved.as_ref(),
+            "https://example.com/x?b=2&tag=two%20words"
+        );
+
+        let mut with_existing = request("https://example.com/items?existing=0#top");
+        with_existing.params = vec![
+            KeyValue::enabled("q", "a&b=c"),
+            KeyValue::enabled("lang", "café"),
+        ];
+        assert_eq!(
+            with_existing.resolved_url().unwrap().as_ref(),
+            "https://example.com/items?existing=0&q=a%26b%3Dc&lang=caf%C3%A9#top"
+        );
+    }
+
+    #[test]
+    fn splits_url_and_query_params_without_rewriting_fragments_or_templates() {
+        assert_eq!(
+            split_url_and_query_params("https://example.com/items"),
+            ("https://example.com/items".to_owned(), Vec::new())
+        );
+        assert_eq!(
+            split_url_and_query_params("https://example.com/items?"),
+            ("https://example.com/items".to_owned(), Vec::new())
+        );
+        assert_eq!(
+            split_url_and_query_params("https://example.com/items#section?notquery=1"),
+            (
+                "https://example.com/items#section?notquery=1".to_owned(),
+                Vec::new()
+            )
+        );
+        assert_eq!(
+            split_url_and_query_params(
+                "https://example.com/items/{id}?tag=one&&tag=two%20words&flag=#top"
+            ),
+            (
+                "https://example.com/items/{id}#top".to_owned(),
+                vec![
+                    KeyValue::enabled("tag", "one"),
+                    KeyValue::enabled("tag", "two words"),
+                    KeyValue::enabled("flag", ""),
+                ]
+            )
+        );
     }
 }

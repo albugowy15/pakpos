@@ -103,9 +103,17 @@ fn imports_swagger_20_yaml_fixture_accurately() {
     let fetch = &imported.collection.requests[0];
     assert_eq!(fetch.summary.name, "Fetch Pet");
     assert_eq!(fetch.request.method, Method::GET);
+    assert_eq!(fetch.request.url, "http://127.0.0.1:1/v2/pets/7");
     assert_eq!(
-        fetch.request.url,
-        "http://127.0.0.1:1/v2/pets/7?format=compact"
+        fetch.request.params,
+        vec![
+            KeyValue::enabled("format", "compact"),
+            KeyValue {
+                enabled: false,
+                name: "includeOwner".to_owned(),
+                value: String::new(),
+            },
+        ]
     );
     assert_eq!(
         fetch.request.headers,
@@ -242,6 +250,10 @@ fn exported_openapi_30_and_31_validate_against_official_schemas_in_json_and_yaml
             imported.collection.requests[0].request.url
         );
         assert_eq!(
+            round_tripped.collection.requests[0].request.params,
+            imported.collection.requests[0].request.params
+        );
+        assert_eq!(
             round_tripped.collection.requests[0].request.headers,
             imported.collection.requests[0].request.headers
         );
@@ -274,6 +286,11 @@ fn duplicate_operations_warn_and_still_satisfy_official_openapi_schemas() {
             Arc::new(Request {
                 method: Method::GET,
                 url: "https://api.example.test/users/{userId}?status=active&tag=a&tag=b".to_owned(),
+                params: vec![KeyValue {
+                    enabled: false,
+                    name: "includeDeleted".to_owned(),
+                    value: "true".to_owned(),
+                }],
                 headers: vec![
                     KeyValue::enabled("X-Key", "first"),
                     KeyValue::enabled("X-Key", "second"),
@@ -288,6 +305,7 @@ fn duplicate_operations_warn_and_still_satisfy_official_openapi_schemas() {
             Arc::new(Request {
                 method: Method::GET,
                 url: "https://api.example.test/users/{userId}?status=archived".to_owned(),
+                params: Vec::new(),
                 headers: Vec::new(),
                 body: RequestBody::None,
             }),
@@ -299,6 +317,7 @@ fn duplicate_operations_warn_and_still_satisfy_official_openapi_schemas() {
             Arc::new(Request {
                 method: Method::POST,
                 url: "https://uploads.example.test/avatars".to_owned(),
+                params: Vec::new(),
                 headers: Vec::new(),
                 body: RequestBody::Multipart(vec![
                     MultipartField::text("caption", "pic"),

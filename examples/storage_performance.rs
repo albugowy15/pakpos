@@ -219,6 +219,7 @@ impl Fixture {
                     Request {
                         method: Method::POST,
                         url: format!("https://example.invalid/items/{index}"),
+                        params: Vec::new(),
                         headers: vec![
                             KeyValue::enabled("Accept", "application/json"),
                             KeyValue::enabled("X-Profile-Fixture", "storage"),

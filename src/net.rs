@@ -104,6 +104,14 @@ async fn execute_inner(
         .redirect(Policy::none())
         .build()
         .map_err(RequestError::Transport)?;
+    let url = if request.params.is_empty() {
+        request.url
+    } else {
+        request
+            .resolved_url()
+            .map_err(RequestError::Validation)?
+            .into_owned()
+    };
     let mut headers = HeaderMap::with_capacity(request.headers.len());
     let has_content_type = request
         .headers
@@ -125,7 +133,7 @@ async fn execute_inner(
         headers.append(name, value);
     }
 
-    let mut outbound = client.request(request.method, request.url).headers(headers);
+    let mut outbound = client.request(request.method, url).headers(headers);
     match request.body {
         RequestBody::None => {}
         RequestBody::Json(body) => {
@@ -476,6 +484,7 @@ mod tests {
         let request = Request {
             method: Method::POST,
             url: format!("http://{address}/items?b=2&a=1"),
+            params: Vec::new(),
             headers: vec![
                 KeyValue::enabled("X-Tag", "first"),
                 KeyValue::enabled("X-Tag", "second"),
@@ -502,6 +511,53 @@ mod tests {
             2
         );
         assert_eq!(response.display_body(), "{\n  \"ok\": true\n}");
+    }
+
+    #[tokio::test]
+    async fn appends_enabled_query_params_to_request_url_without_disabled_or_blank_rows() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (request_sender, request_receiver) = mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                .unwrap();
+            let mut buffer = [0_u8; 1024];
+            let read = stream.read(&mut buffer).unwrap();
+            request_sender.send(buffer[..read].to_vec()).unwrap();
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .unwrap();
+        });
+
+        let request = Request {
+            method: Method::GET,
+            url: format!("http://{address}/search?existing=0"),
+            params: vec![
+                KeyValue::enabled("tag", "one"),
+                KeyValue {
+                    enabled: false,
+                    name: "hidden".to_owned(),
+                    value: "ignored".to_owned(),
+                },
+                KeyValue::enabled("", ""),
+                KeyValue::enabled("tag", "two words"),
+                KeyValue::enabled("empty", ""),
+            ],
+            headers: Vec::new(),
+            body: RequestBody::None,
+        };
+        let (_cancel_sender, cancel_receiver) = oneshot::channel();
+        let response = execute(request, cancel_receiver).await.unwrap();
+        let wire = String::from_utf8(request_receiver.recv().unwrap()).unwrap();
+        server.join().unwrap();
+
+        assert!(
+            wire.starts_with("GET /search?existing=0&tag=one&tag=two+words&empty= HTTP/1.1\r\n"),
+            "unexpected wire request line: {wire}"
+        );
+        assert_eq!(response.status, 200);
     }
 
     #[tokio::test]
@@ -626,6 +682,7 @@ mod tests {
         let request = Request {
             method: Method::POST,
             url: format!("http://{address}/upload"),
+            params: Vec::new(),
             headers: Vec::new(),
             body: RequestBody::Multipart(vec![
                 crate::models::MultipartField::text("tag", "one"),

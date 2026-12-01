@@ -299,6 +299,7 @@ impl CollectionStore {
             BodyMode::parse(&body_mode_str).ok_or_else(|| StorageError::InvalidData {
                 message: format!("request {request_id} has unknown body mode {body_mode_str:?}"),
             })?;
+        let params = load_key_values(&self.connection, request_id, "param")?;
         let headers = load_key_values(&self.connection, request_id, "header")?;
         let body = load_body(&self.connection, request_id, body_mode)?;
         let method = parse_http_method(&method)?;
@@ -314,6 +315,7 @@ impl CollectionStore {
             request: Request {
                 method,
                 url,
+                params,
                 headers,
                 body,
             }
@@ -877,6 +879,7 @@ fn save_request(
         )
         .map_err(StorageError::Database)?;
 
+    replace_key_values(transaction, &request_id, "param", &request.request.params)?;
     replace_key_values(transaction, &request_id, "header", &request.request.headers)?;
 
     // Persist only the active body mode so inactive modes' saved drafts stay intact.

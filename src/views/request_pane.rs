@@ -1,6 +1,6 @@
 //! Request composer view: HTTP method selector, URL input, Send/Cancel split
-//! button, Headers tab, and Body tab (None, JSON, XML, Form URL Encoded,
-//! Multipart, Plain Text).
+//! button, Params tab, Headers tab, and Body tab (None, JSON, XML, Form URL
+//! Encoded, Multipart, Plain Text).
 
 use std::path::PathBuf;
 
@@ -109,6 +109,7 @@ impl SelectItem for MultipartKindChoice {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum RequestTab {
     #[default]
+    Params,
     Headers,
     Body,
 }
@@ -174,6 +175,20 @@ struct KeyValueListSpec {
     enabled_label: &'static str,
     remove_label: &'static str,
 }
+
+const PARAMS_SPEC: KeyValueListSpec = KeyValueListSpec {
+    scroll_id: "params-rows-scroll",
+    row_prefix: "param-row",
+    enabled_prefix: "param-enabled",
+    remove_prefix: "param-remove",
+    add_button_id: "add-param",
+    add_label: "Add param",
+    name_placeholder: "Param name",
+    name_aria: "Query parameter name",
+    value_aria: "Query parameter value",
+    enabled_label: "Send this query parameter",
+    remove_label: "Remove query parameter",
+};
 
 const HEADERS_SPEC: KeyValueListSpec = KeyValueListSpec {
     scroll_id: "headers-rows-scroll",
@@ -278,6 +293,7 @@ pub(crate) struct RequestPaneView {
     url_input: Entity<InputState>,
     active_tab: RequestTab,
     next_row_id: u64,
+    params: KeyValueList,
     headers: KeyValueList,
     body_mode_select: Entity<SelectState<SearchableVec<BodyModeChoice>>>,
     body_mode: BodyMode,
@@ -414,8 +430,9 @@ impl RequestPaneView {
             store,
             method_select,
             url_input,
-            active_tab: RequestTab::Headers,
+            active_tab: RequestTab::Params,
             next_row_id: 1,
+            params: KeyValueList::new(PARAMS_SPEC),
             headers: KeyValueList::new(HEADERS_SPEC),
             body_mode_select,
             body_mode: BodyMode::None,
@@ -425,6 +442,7 @@ impl RequestPaneView {
             multipart_rows: Vec::new(),
             _subscriptions: subscriptions,
         };
+        view.push_kv_row(Self::params_mut, true, "", "", window, cx);
         view.push_kv_row(Self::headers_mut, true, "", "", window, cx);
         view
     }
@@ -437,6 +455,10 @@ impl RequestPaneView {
         let id = self.next_row_id;
         self.next_row_id = self.next_row_id.wrapping_add(1);
         id
+    }
+
+    fn params_mut(&mut self) -> &mut KeyValueList {
+        &mut self.params
     }
 
     fn headers_mut(&mut self) -> &mut KeyValueList {
@@ -602,6 +624,7 @@ impl RequestPaneView {
             .cloned()
             .unwrap_or(Method::GET);
         let url = self.url_input.read(cx).value().to_string();
+        let params = self.params.collect(cx);
         let headers = self.headers.collect(cx);
         let body = match self.body_mode {
             BodyMode::None => RequestBody::None,
@@ -631,6 +654,7 @@ impl RequestPaneView {
         Request {
             method,
             url,
+            params,
             headers,
             body,
         }
@@ -649,6 +673,7 @@ impl RequestPaneView {
             input.set_value(request.url.clone(), window, cx);
         });
 
+        self.apply_kv_list(Self::params_mut, &request.params, window, cx);
         self.apply_kv_list(Self::headers_mut, &request.headers, window, cx);
 
         let mode = request.body.mode();
@@ -732,6 +757,12 @@ impl RequestPaneView {
     }
 
     #[cfg(test)]
+    pub(crate) fn show_headers_tab(&mut self, cx: &mut Context<Self>) {
+        self.active_tab = RequestTab::Headers;
+        cx.notify();
+    }
+
+    #[cfg(test)]
     pub(crate) fn show_body_tab(&mut self, cx: &mut Context<Self>) {
         self.active_tab = RequestTab::Body;
         cx.notify();
@@ -740,6 +771,19 @@ impl RequestPaneView {
     #[cfg(test)]
     pub(crate) fn url_input(&self) -> &Entity<InputState> {
         &self.url_input
+    }
+
+    #[cfg(test)]
+    pub(crate) fn first_param_row_id(&self) -> Option<u64> {
+        self.params.rows.first().map(|row| row.id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn first_param_inputs(&self) -> Option<(Entity<InputState>, Entity<InputState>)> {
+        self.params
+            .rows
+            .first()
+            .map(|row| (row.name.clone(), row.value.clone()))
     }
 
     #[cfg(test)]
@@ -1066,8 +1110,9 @@ impl Render for RequestPaneView {
         let border = cx.theme().border;
         let mono_font = cx.theme().mono_font_family.clone();
         let selected_tab = match self.active_tab {
-            RequestTab::Headers => 0,
-            RequestTab::Body => 1,
+            RequestTab::Params => 0,
+            RequestTab::Headers => 1,
+            RequestTab::Body => 2,
         };
 
         v_flex()
@@ -1153,13 +1198,15 @@ impl Render for RequestPaneView {
                             .underline()
                             .selected_index(selected_tab)
                             .on_click(cx.listener(|this, index, _, cx| {
-                                this.active_tab = if *index == 1 {
-                                    RequestTab::Body
-                                } else {
-                                    RequestTab::Headers
+                                this.active_tab = match *index {
+                                    0 => RequestTab::Params,
+                                    1 => RequestTab::Headers,
+                                    2 => RequestTab::Body,
+                                    _ => RequestTab::Params,
                                 };
                                 cx.notify();
                             }))
+                            .child(Tab::new().label("Params"))
                             .child(Tab::new().label("Headers"))
                             .child(Tab::new().label("Body")),
                     ),
@@ -1170,6 +1217,11 @@ impl Render for RequestPaneView {
                     .min_h_0()
                     .w_full()
                     .child(match self.active_tab {
+                        RequestTab::Params => v_flex()
+                            .size_full()
+                            .p_3()
+                            .child(self.render_key_value_tab(Self::params_mut, &self.params, cx))
+                            .into_any_element(),
                         RequestTab::Headers => v_flex()
                             .size_full()
                             .p_3()
@@ -1394,8 +1446,32 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    async fn params_add_button_renders_below_last_row(cx: &mut TestAppContext) {
+        let (window, pane) = open_request_pane(cx);
+        verify_add_button_tracks_last_row(
+            cx,
+            window,
+            &pane,
+            &KeyValueEditorSpec {
+                scroll_id: "params-rows-scroll",
+                add_button_id: "add-param",
+                enabled_prefix: "param-enabled",
+                remove_prefix: "param-remove",
+                row_ids: |view| view.params.rows.iter().map(|row| row.id).collect(),
+                push_row: |view, window, cx| {
+                    view.push_kv_row(RequestPaneView::params_mut, true, "", "", window, cx)
+                },
+            },
+        );
+    }
+
+    #[gpui_kit::test]
     async fn headers_add_button_renders_below_last_row(cx: &mut TestAppContext) {
         let (window, pane) = open_request_pane(cx);
+        cx.update_window(window, |_, _, cx| {
+            pane.update(cx, |view, cx| view.show_headers_tab(cx));
+        })
+        .expect("switch to headers tab");
         verify_add_button_tracks_last_row(
             cx,
             window,

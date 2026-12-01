@@ -61,9 +61,18 @@ fn representative_fixture_imports_the_supported_subset() {
     );
 
     let json = &imported.requests[0].request;
+    assert_eq!(json.url, "http://127.0.0.1:1/echo/json");
     assert_eq!(
-        json.url,
-        "http://127.0.0.1:1/echo/json?tag=one&tag=two%20words"
+        json.params,
+        [
+            KeyValue::enabled("tag", "one"),
+            KeyValue::enabled("tag", "two words"),
+            KeyValue {
+                enabled: false,
+                name: "hidden".to_owned(),
+                value: "ignored".to_owned(),
+            },
+        ]
     );
     assert_eq!(
         json.headers,
@@ -221,7 +230,7 @@ fn text_request(request: &[u8]) -> String {
 
 fn assert_json_request(request: &[u8]) {
     let request = text_request(request);
-    assert!(request.starts_with("POST /echo/json?tag=one&tag=two%20words HTTP/1.1\r\n"));
+    assert!(request.starts_with("POST /echo/json?tag=one&tag=two+words HTTP/1.1\r\n"));
     assert_eq!(request.matches("x-trace:").count(), 2);
     assert!(request.contains("x-trace: first\r\n"));
     assert!(request.contains("x-trace: second\r\n"));

@@ -14,6 +14,14 @@ fn request(url: &str) -> Request {
     Request {
         method: Method::POST,
         url: url.to_owned(),
+        params: vec![
+            KeyValue::enabled("filter", "active"),
+            KeyValue {
+                enabled: false,
+                name: "filter".to_owned(),
+                value: "archived".to_owned(),
+            },
+        ],
         headers: vec![
             KeyValue::enabled("X-Tag", "first"),
             KeyValue {
@@ -305,6 +313,7 @@ fn switching_body_modes_preserves_every_mode_in_sqlite_and_cascades_on_delete() 
         Request {
             method: Method::POST,
             url: "https://example.com/multi".to_owned(),
+            params: vec![KeyValue::enabled("version", "2")],
             headers: vec![KeyValue::enabled("X-Keep", "yes")],
             body: RequestBody::Json("{\"a\": 1}".to_owned()),
         },
@@ -819,6 +828,169 @@ fn drops_orphaned_legacy_tables_so_foreign_key_writes_succeed() {
         )
         .unwrap();
     assert_eq!(store.list_requests(imported.id).unwrap().len(), 1);
+    drop(store);
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn migrates_request_fields_check_constraint_to_allow_params_without_losing_rows() {
+    use std::os::unix::ffi::OsStringExt;
+
+    let path = env::temp_dir().join(format!(
+        "pakpos-params-migration-test-{}.sqlite3",
+        Uuid::new_v4()
+    ));
+    let collection_id = Uuid::new_v4();
+    let request_id = Uuid::new_v4();
+    let binary_path = PathBuf::from(std::ffi::OsString::from_vec(vec![
+        b'/', b't', b'm', b'p', b'/', 0xff, b'.', b'b', b'i', b'n',
+    ]));
+
+    {
+        let connection = Connection::open(&path).unwrap();
+        connection
+            .pragma_update(None, "foreign_keys", "ON")
+            .unwrap();
+        // Seed a v0.5.1 database whose `request_fields.section` omits `'param'`.
+        connection
+            .execute_batch(
+                "
+                CREATE TABLE collections (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    name TEXT NOT NULL
+                ) STRICT;
+                CREATE TABLE requests (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    collection_id TEXT NOT NULL REFERENCES collections(id) ON DELETE CASCADE,
+                    name TEXT NOT NULL,
+                    position INTEGER NOT NULL CHECK (position >= 0),
+                    method TEXT NOT NULL,
+                    url TEXT NOT NULL,
+                    body_mode TEXT NOT NULL CHECK (
+                        body_mode IN ('none', 'json', 'xml', 'form_urlencoded', 'text', 'multipart')
+                    )
+                ) STRICT;
+                CREATE INDEX requests_order ON requests(collection_id, position, id);
+                CREATE TABLE request_bodies (
+                    request_id TEXT NOT NULL REFERENCES requests(id) ON DELETE CASCADE,
+                    mode TEXT NOT NULL CHECK (mode IN ('json', 'xml', 'text')),
+                    content TEXT NOT NULL,
+                    PRIMARY KEY (request_id, mode)
+                ) STRICT;
+                CREATE TABLE request_fields (
+                    request_id TEXT NOT NULL REFERENCES requests(id) ON DELETE CASCADE,
+                    section TEXT NOT NULL CHECK (
+                        section IN ('header', 'form_urlencoded', 'multipart')
+                    ),
+                    position INTEGER NOT NULL CHECK (position >= 0),
+                    enabled INTEGER NOT NULL CHECK (enabled IN (0, 1)),
+                    name TEXT NOT NULL,
+                    value_kind TEXT NOT NULL DEFAULT 'text' CHECK (value_kind IN ('text', 'file')),
+                    value ANY NOT NULL,
+                    PRIMARY KEY (request_id, section, position),
+                    CHECK (
+                        (value_kind = 'text' AND typeof(value) = 'text')
+                        OR (section = 'multipart' AND value_kind = 'file' AND typeof(value) = 'blob')
+                    )
+                ) STRICT;
+                CREATE TABLE responses (
+                    request_id TEXT PRIMARY KEY NOT NULL
+                        REFERENCES requests(id) ON DELETE CASCADE,
+                    status INTEGER NOT NULL CHECK (status BETWEEN 100 AND 999),
+                    reason TEXT NOT NULL,
+                    elapsed_micros INTEGER NOT NULL CHECK (elapsed_micros >= 0),
+                    body_size INTEGER NOT NULL CHECK (body_size >= 0),
+                    body_kind TEXT NOT NULL CHECK (
+                        body_kind IN ('empty', 'json', 'plain', 'html')
+                    ),
+                    body_text TEXT,
+                    truncated INTEGER NOT NULL CHECK (truncated IN (0, 1)),
+                    headers_json TEXT NOT NULL DEFAULT '[]',
+                    notices_json TEXT NOT NULL DEFAULT '[]'
+                ) STRICT;
+                CREATE TABLE application_settings (
+                    key TEXT PRIMARY KEY NOT NULL,
+                    value TEXT NOT NULL
+                ) STRICT;
+                ",
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO collections (id, name) VALUES (?1, 'Legacy')",
+                [SqlId::new(collection_id)],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO requests (id, collection_id, name, position, method, url, body_mode)
+                 VALUES (?1, ?2, 'Upload', 0, 'POST', 'https://example.com/upload', 'multipart')",
+                params![SqlId::new(request_id), SqlId::new(collection_id)],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO request_fields (request_id, section, position, enabled, name, value_kind, value)
+                 VALUES (?1, 'header', 0, 1, 'X-Legacy', 'text', 'preserved')",
+                [SqlId::new(request_id)],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO request_fields (request_id, section, position, enabled, name, value_kind, value)
+                 VALUES (?1, 'form_urlencoded', 0, 1, 'saved', 'text', 'form-value')",
+                [SqlId::new(request_id)],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO request_fields (request_id, section, position, enabled, name, value_kind, value)
+                 VALUES (?1, 'multipart', 0, 1, 'asset', 'file', ?2)",
+                params![SqlId::new(request_id), path_to_bytes(&binary_path)],
+            )
+            .unwrap();
+    }
+
+    let mut store = CollectionStore::open(&path).unwrap();
+    let mut loaded = store.load_request(request_id).unwrap();
+    assert!(loaded.request.params.is_empty());
+    assert_eq!(
+        loaded.request.headers,
+        vec![KeyValue::enabled("X-Legacy", "preserved")]
+    );
+    assert_eq!(
+        loaded.request.body,
+        RequestBody::Multipart(vec![MultipartField::file("asset", &binary_path)])
+    );
+
+    // Inactive form_urlencoded rows also survived the table rebuild.
+    assert_eq!(
+        store
+            .switch_request_body_mode(request_id, BodyMode::FormUrlEncoded)
+            .unwrap(),
+        RequestBody::FormUrlEncoded(vec![KeyValue::enabled("saved", "form-value")])
+    );
+
+    // Saving params on the migrated database succeeds cleanly.
+    std::sync::Arc::make_mut(&mut loaded.request).params = vec![
+        KeyValue::enabled("page", "1"),
+        KeyValue {
+            enabled: false,
+            name: "debug".to_owned(),
+            value: "true".to_owned(),
+        },
+    ];
+    let collection = CollectionSummary {
+        id: collection_id,
+        name: "Legacy".to_owned(),
+    };
+    store
+        .save_collection(&collection, &[], std::slice::from_ref(&loaded), &[])
+        .unwrap();
+    let reloaded = store.load_request(request_id).unwrap();
+    assert_eq!(reloaded.request.params, loaded.request.params);
+    assert_eq!(reloaded.request.headers, loaded.request.headers);
+
     drop(store);
     fs::remove_file(path).unwrap();
 }

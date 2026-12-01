@@ -5,7 +5,7 @@
 //! partial changes. Foreign-key cascades keep per-mode request bodies, fields,
 //! and latest responses aligned with their owning requests.
 
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 
 use super::StorageError;
 
@@ -45,7 +45,7 @@ pub(super) fn initialize(connection: &mut Connection) -> Result<(), StorageError
             CREATE TABLE IF NOT EXISTS request_fields (
                 request_id TEXT NOT NULL REFERENCES requests(id) ON DELETE CASCADE,
                 section TEXT NOT NULL CHECK (
-                    section IN ('header', 'form_urlencoded', 'multipart')
+                    section IN ('param', 'header', 'form_urlencoded', 'multipart')
                 ),
                 position INTEGER NOT NULL CHECK (position >= 0),
                 enabled INTEGER NOT NULL CHECK (enabled IN (0, 1)),
@@ -107,6 +107,53 @@ pub(super) fn initialize(connection: &mut Connection) -> Result<(), StorageError
                 DROP TABLE IF EXISTS response_headers;
                 DROP TABLE IF EXISTS response_notices;
                 DROP TABLE IF EXISTS collection_nodes;
+                ",
+            )
+            .map_err(StorageError::Database)?;
+    }
+
+    // Upgrade pre-params databases whose `request_fields.section` CHECK constraint
+    // predates `'param'`. No other table references `request_fields`, so rebuilding
+    // it inside the transaction preserves every row (including binary file paths).
+    let request_fields_sql: Option<String> = transaction
+        .query_row(
+            "SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = 'request_fields'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(StorageError::Database)?;
+    if request_fields_sql
+        .as_deref()
+        .is_some_and(|sql| !sql.contains("'param'"))
+    {
+        transaction
+            .execute_batch(
+                "
+                CREATE TABLE request_fields_migrated (
+                    request_id TEXT NOT NULL REFERENCES requests(id) ON DELETE CASCADE,
+                    section TEXT NOT NULL CHECK (
+                        section IN ('param', 'header', 'form_urlencoded', 'multipart')
+                    ),
+                    position INTEGER NOT NULL CHECK (position >= 0),
+                    enabled INTEGER NOT NULL CHECK (enabled IN (0, 1)),
+                    name TEXT NOT NULL,
+                    value_kind TEXT NOT NULL DEFAULT 'text' CHECK (value_kind IN ('text', 'file')),
+                    value ANY NOT NULL,
+                    PRIMARY KEY (request_id, section, position),
+                    CHECK (
+                        (value_kind = 'text' AND typeof(value) = 'text')
+                        OR (section = 'multipart' AND value_kind = 'file' AND typeof(value) = 'blob')
+                    )
+                ) STRICT;
+
+                INSERT INTO request_fields_migrated
+                    (request_id, section, position, enabled, name, value_kind, value)
+                SELECT request_id, section, position, enabled, name, value_kind, value
+                FROM request_fields;
+
+                DROP TABLE request_fields;
+                ALTER TABLE request_fields_migrated RENAME TO request_fields;
                 ",
             )
             .map_err(StorageError::Database)?;

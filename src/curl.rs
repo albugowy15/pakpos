@@ -17,6 +17,7 @@ use std::{
 
 use crate::models::{
     KeyValue, Method, MultipartField, MultipartValue, Request, RequestBody, parse_supported_method,
+    split_url_and_query_params,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,8 +48,11 @@ pub fn to_command(request: impl Borrow<Request>) -> Result<String, CurlError> {
     request
         .check(true)
         .map_err(|error| CurlError::new(error.to_string()))?;
+    let resolved_url = request
+        .resolved_url()
+        .map_err(|error| CurlError::new(error.to_string()))?;
     let mut command = format!("curl --request {} --url ", request.method);
-    shell_quote_into(&mut command, request.url.trim());
+    shell_quote_into(&mut command, resolved_url.as_ref());
 
     for header in request
         .headers
@@ -254,7 +258,8 @@ pub fn from_command(command: &str) -> Result<CurlImport, CurlError> {
         index += 1;
     }
 
-    let url = url.ok_or_else(|| CurlError::new("The cURL command does not contain a URL."))?;
+    let raw_url = url.ok_or_else(|| CurlError::new("The cURL command does not contain a URL."))?;
+    let (url, params) = split_url_and_query_params(&raw_url);
     if !data_parts.is_empty() && !multipart_fields.is_empty() {
         return Err(CurlError::new(
             "Pakpos cannot import a cURL command that mixes data and multipart form options.",
@@ -321,6 +326,7 @@ pub fn from_command(command: &str) -> Result<CurlImport, CurlError> {
     let request = Request {
         method: method.unwrap_or(inferred_method),
         url,
+        params,
         headers,
         body,
     };
@@ -573,7 +579,11 @@ mod tests {
         .unwrap();
 
         assert_eq!(imported.request.method, Method::POST);
-        assert_eq!(imported.request.url, "https://example.com/items?b=2&a=1");
+        assert_eq!(imported.request.url, "https://example.com/items");
+        assert_eq!(
+            imported.request.params,
+            vec![KeyValue::enabled("b", "2"), KeyValue::enabled("a", "1")]
+        );
         assert_eq!(imported.request.headers.len(), 3);
         assert_eq!(
             imported.request.body,
@@ -608,10 +618,19 @@ mod tests {
     }
 
     #[test]
-    fn round_trips_quotes_newlines_and_duplicate_headers() {
+    fn round_trips_quotes_newlines_params_and_duplicate_headers() {
         let request = Request {
             method: Method::PUT,
-            url: "https://example.com/people?name=O'Reilly".to_owned(),
+            url: "https://example.com/people".to_owned(),
+            params: vec![
+                KeyValue::enabled("name", "O'Reilly"),
+                KeyValue {
+                    enabled: false,
+                    name: "hidden".to_owned(),
+                    value: "skip".to_owned(),
+                },
+                KeyValue::enabled("tag", "two words"),
+            ],
             headers: vec![
                 KeyValue::enabled("X-Tag", "one"),
                 KeyValue::enabled("X-Tag", "two"),
@@ -624,16 +643,41 @@ mod tests {
             body: RequestBody::Json("{\n  \"name\": \"O'Reilly\"\n}".to_owned()),
         };
         let command = to_command(request.clone()).unwrap();
+        assert!(command.contains("name=O%27Reilly&tag=two+words"));
+        assert!(!command.contains("hidden=skip"));
         let imported = from_command(&command).unwrap();
 
         assert_eq!(imported.request.method, request.method);
         assert_eq!(imported.request.url, request.url);
+        assert_eq!(
+            imported.request.params,
+            vec![
+                KeyValue::enabled("name", "O'Reilly"),
+                KeyValue::enabled("tag", "two words"),
+            ]
+        );
         assert_eq!(&imported.request.headers[..2], &request.headers[..2]);
         assert_eq!(
             imported.request.headers[2],
             KeyValue::enabled("Content-Type", "application/json")
         );
         assert_eq!(imported.request.body, request.body);
+    }
+
+    #[test]
+    fn imports_curl_query_params_and_preserves_fragment_in_url() {
+        let imported =
+            from_command("curl 'https://example.com/docs?tag=one&tag=two%20words&flag=#intro'")
+                .unwrap();
+        assert_eq!(imported.request.url, "https://example.com/docs#intro");
+        assert_eq!(
+            imported.request.params,
+            vec![
+                KeyValue::enabled("tag", "one"),
+                KeyValue::enabled("tag", "two words"),
+                KeyValue::enabled("flag", ""),
+            ]
+        );
     }
 
     #[test]
@@ -709,6 +753,7 @@ mod tests {
         let request = Request {
             method: Method::GET,
             url: "https://example.com".to_owned(),
+            params: Vec::new(),
             headers: vec![KeyValue::enabled("X-Empty", "")],
             body: RequestBody::None,
         };
@@ -724,6 +769,7 @@ mod tests {
         let request = Request {
             method: Method::PATCH,
             url: "https://example.com/upload".to_owned(),
+            params: Vec::new(),
             headers: Vec::new(),
             body: RequestBody::Multipart(vec![
                 MultipartField::text("tag", "one"),
@@ -764,6 +810,7 @@ mod tests {
         let request = Request {
             method: Method::POST,
             url: "https://example.com/upload".to_owned(),
+            params: Vec::new(),
             headers: Vec::new(),
             body: RequestBody::Multipart(vec![MultipartField::file("asset", &file_path)]),
         };

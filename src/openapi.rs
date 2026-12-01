@@ -23,7 +23,7 @@ use crate::{
     config::{OPENAPI_3_0_VERSION, OPENAPI_3_1_VERSION, SPEC_SCHEMA_MAX_DEPTH},
     models::{
         KeyValue, Method, MultipartField, MultipartValue, Request, RequestBody,
-        parse_supported_method,
+        parse_supported_method, split_url_and_query_params,
     },
     postman::ImportedCollection,
 };
@@ -340,8 +340,8 @@ pub fn import_document(
                 };
 
                 let is_multipart = matches!(body, RequestBody::Multipart(_));
+                let mut params = Vec::new();
                 let mut headers = Vec::new();
-                let mut query_pairs: Vec<(String, String)> = Vec::new();
                 let mut rendered_path = path_template.clone();
 
                 for param in &merged_params {
@@ -367,18 +367,26 @@ pub fn import_document(
                                     rendered_path.replace(&format!("{{{name}}}"), &encoded);
                             }
                         }
-                        "query" if required => {
+                        "query" => {
                             let sample =
                                 extract_explicit_param_sample(root, param, &mut external_ref_count)
                                     .or_else(|| {
-                                        synthesize_param_sample(
-                                            root,
-                                            param,
-                                            &mut external_ref_count,
-                                        )
+                                        required
+                                            .then(|| {
+                                                synthesize_param_sample(
+                                                    root,
+                                                    param,
+                                                    &mut external_ref_count,
+                                                )
+                                            })
+                                            .flatten()
                                     })
                                     .unwrap_or_default();
-                            query_pairs.push((name.to_owned(), sample));
+                            params.push(KeyValue {
+                                enabled: required,
+                                name: name.to_owned(),
+                                value: sample,
+                            });
                         }
                         "header" => {
                             if is_multipart && name.eq_ignore_ascii_case("content-type") {
@@ -412,11 +420,13 @@ pub fn import_document(
                     operation.get("security").and_then(Value::as_array),
                     root_security,
                     &mut headers,
-                    &mut query_pairs,
+                    &mut params,
                     &mut external_ref_count,
                 );
 
-                let url = build_request_url(base_url, &rendered_path, &query_pairs);
+                let raw_url = build_request_url(base_url, &rendered_path);
+                let (url, mut url_params) = split_url_and_query_params(&raw_url);
+                url_params.extend(params);
                 let name = operation_display_name(operation, &method, path_template);
                 let position = u32::try_from(requests.len()).map_err(|_| {
                     OpenApiError::new("The specification contains too many operations.")
@@ -429,6 +439,7 @@ pub fn import_document(
                     Request {
                         method,
                         url,
+                        params: url_params,
                         headers,
                         body,
                     },
@@ -526,6 +537,7 @@ pub fn export_document(
         let parameters = build_export_parameters(
             &parsed_url.path,
             &parsed_url.query_pairs,
+            &request.request.params,
             &request.request.headers,
             &request.request.body,
         );
@@ -1035,9 +1047,9 @@ fn value_as_param_string(value: &Value) -> Option<String> {
     }
 }
 
-fn build_request_url(base_url: &str, path: &str, query_pairs: &[(String, String)]) -> String {
+fn build_request_url(base_url: &str, path: &str) -> String {
     let trimmed_base = base_url.trim().trim_end_matches('/');
-    let mut url = if trimmed_base.is_empty() {
+    if trimmed_base.is_empty() {
         path.to_owned()
     } else if path.is_empty() {
         trimmed_base.to_owned()
@@ -1045,21 +1057,7 @@ fn build_request_url(base_url: &str, path: &str, query_pairs: &[(String, String)
         format!("{trimmed_base}{path}")
     } else {
         format!("{trimmed_base}/{path}")
-    };
-
-    if !query_pairs.is_empty() {
-        let mut serializer = url::form_urlencoded::Serializer::new(String::new());
-        for (name, value) in query_pairs {
-            serializer.append_pair(name, value);
-        }
-        let encoded = serializer.finish();
-        if !encoded.is_empty() {
-            url.push(if url.contains('?') { '&' } else { '?' });
-            url.push_str(&encoded);
-        }
     }
-
-    url
 }
 
 fn apply_security_requirements(
@@ -1068,7 +1066,7 @@ fn apply_security_requirements(
     op_security: Option<&Vec<Value>>,
     root_security: Option<&Vec<Value>>,
     headers: &mut Vec<KeyValue>,
-    query_pairs: &mut Vec<(String, String)>,
+    params: &mut Vec<KeyValue>,
     external_ref_count: &mut usize,
 ) {
     let effective = op_security.or(root_security);
@@ -1141,8 +1139,8 @@ fn apply_security_requirements(
                     "header" => {
                         push_header_if_absent(headers, key_name, "<api-key>".to_owned());
                     }
-                    "query" if !query_pairs.iter().any(|(name, _)| name == key_name) => {
-                        query_pairs.push((key_name.to_owned(), "<api-key>".to_owned()));
+                    "query" if !params.iter().any(|param| param.name == key_name) => {
+                        params.push(KeyValue::enabled(key_name, "<api-key>"));
                     }
                     _ => {}
                 }
@@ -2130,6 +2128,7 @@ fn extract_path_template_params(path: &str) -> Vec<String> {
 fn build_export_parameters(
     path: &str,
     query_pairs: &[(String, String)],
+    params: &[KeyValue],
     headers: &[KeyValue],
     body: &RequestBody,
 ) -> Vec<Value> {
@@ -2145,43 +2144,64 @@ fn build_export_parameters(
         }));
     }
 
-    // 2. Query parameters (deduplicated by name; repeated names use array schema).
-    let mut query_order: Vec<String> = Vec::new();
-    let mut query_values: HashMap<String, Vec<String>> = HashMap::new();
+    // 2. Query parameters (merge URL query pairs + Request.params, preserve enabled -> required,
+    // deduplicate by exact name; repeated names use array schema).
+    let mut seen_queries: HashMap<String, usize> = HashMap::new();
+    let mut query_entries: Vec<(String, bool, Vec<String>)> = Vec::new();
     for (name, value) in query_pairs {
+        let name = name.trim();
         if name.is_empty() {
             continue;
         }
-        if !query_values.contains_key(name) {
-            query_order.push(name.clone());
-        }
-        query_values
-            .entry(name.clone())
-            .or_default()
-            .push(value.clone());
-    }
-    for name in query_order {
-        let values = &query_values[&name];
-        if values.len() == 1 {
-            parameters.push(json!({
-                "name": name,
-                "in": "query",
-                "required": true,
-                "schema": { "type": "string" },
-                "example": values[0],
-            }));
+        if let Some(&idx) = seen_queries.get(name) {
+            let entry = &mut query_entries[idx];
+            entry.1 = true;
+            entry.2.push(value.clone());
         } else {
-            parameters.push(json!({
-                "name": name,
-                "in": "query",
-                "required": true,
-                "schema": {
+            seen_queries.insert(name.to_owned(), query_entries.len());
+            query_entries.push((name.to_owned(), true, vec![value.clone()]));
+        }
+    }
+    for param in params {
+        let name = param.name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        if let Some(&idx) = seen_queries.get(name) {
+            let entry = &mut query_entries[idx];
+            entry.1 = entry.1 || param.enabled;
+            entry.2.push(param.value.clone());
+        } else {
+            seen_queries.insert(name.to_owned(), query_entries.len());
+            query_entries.push((name.to_owned(), param.enabled, vec![param.value.clone()]));
+        }
+    }
+    for (name, required, values) in query_entries {
+        let mut param = Map::new();
+        param.insert("name".to_owned(), Value::String(name));
+        param.insert("in".to_owned(), Value::String("query".to_owned()));
+        if required {
+            param.insert("required".to_owned(), Value::Bool(true));
+        }
+        if values.len() == 1 {
+            param.insert("schema".to_owned(), json!({ "type": "string" }));
+            if !values[0].is_empty() {
+                param.insert("example".to_owned(), Value::String(values[0].clone()));
+            }
+        } else {
+            param.insert(
+                "schema".to_owned(),
+                json!({
                     "type": "array",
                     "items": { "type": "string" },
-                },
-                "example": values,
-            }));
+                }),
+            );
+            param.insert(
+                "example".to_owned(),
+                Value::Array(values.into_iter().map(Value::String).collect()),
+            );
         }
+        parameters.push(Value::Object(param));
     }
 
     // 3. Header parameters (preserve enabled -> required, deduplicate case-insensitively).
@@ -2509,9 +2529,17 @@ mod tests {
 
         let get_pet = &imported.collection.requests[0];
         assert_eq!(get_pet.summary.name, "Get pet");
+        assert_eq!(get_pet.request.url, "https://pets.example.com/v2/pets/42");
         assert_eq!(
-            get_pet.request.url,
-            "https://pets.example.com/v2/pets/42?expand=owner"
+            get_pet.request.params,
+            vec![
+                KeyValue::enabled("expand", "owner"),
+                KeyValue {
+                    enabled: false,
+                    name: "debug".to_owned(),
+                    value: String::new(),
+                },
+            ]
         );
         assert_eq!(
             get_pet.request.headers,
@@ -2606,6 +2634,11 @@ mod tests {
                 Arc::new(Request {
                     method: Method::GET,
                     url: "https://api.orders.test/orders/{orderId}?expand=items".to_owned(),
+                    params: vec![KeyValue {
+                        enabled: false,
+                        name: "verbose".to_owned(),
+                        value: "true".to_owned(),
+                    }],
                     headers: vec![
                         KeyValue::enabled("Authorization", "Bearer secret"),
                         KeyValue {
@@ -2624,6 +2657,7 @@ mod tests {
                 Arc::new(Request {
                     method: Method::GET,
                     url: "https://api.orders.test/orders/{orderId}?expand=customer".to_owned(),
+                    params: Vec::new(),
                     headers: Vec::new(),
                     body: RequestBody::None,
                 }),
@@ -2635,6 +2669,7 @@ mod tests {
                 Arc::new(Request {
                     method: Method::POST,
                     url: "https://uploads.orders.test/receipts".to_owned(),
+                    params: Vec::new(),
                     headers: Vec::new(),
                     body: RequestBody::Multipart(vec![
                         MultipartField::text("note", "lunch"),
@@ -2658,7 +2693,18 @@ mod tests {
         assert_eq!(reimported.collection.requests.len(), 2);
         assert_eq!(
             reimported.collection.requests[0].request.url,
-            "https://api.orders.test/orders/{orderId}?expand=items"
+            "https://api.orders.test/orders/{orderId}"
+        );
+        assert_eq!(
+            reimported.collection.requests[0].request.params,
+            vec![
+                KeyValue::enabled("expand", "items"),
+                KeyValue {
+                    enabled: false,
+                    name: "verbose".to_owned(),
+                    value: "true".to_owned(),
+                },
+            ]
         );
         assert_eq!(
             reimported.collection.requests[0].request.headers,

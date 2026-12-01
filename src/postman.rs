@@ -13,14 +13,16 @@
 
 use std::{fmt, path::Path};
 
+use percent_encoding::percent_decode_str;
 use serde_json::{Map, Value, json};
+use url::Url;
 
 use crate::{
     collections::{CollectionRequest, CollectionSummary},
     config::POSTMAN_COLLECTION_SCHEMA,
     models::{
         KeyValue, MultipartField, MultipartValue, Request, RequestBody, parse_supported_method,
-        validate_json,
+        split_url_and_query_params, validate_json,
     },
 };
 
@@ -216,9 +218,9 @@ fn import_request(
     else {
         return Ok(None);
     };
-    let url = request
+    let (url, params) = request
         .get("url")
-        .map(import_url)
+        .map(import_url_and_params)
         .transpose()?
         .unwrap_or_default();
     let headers = request
@@ -243,23 +245,32 @@ fn import_request(
         Request {
             method,
             url,
+            params,
             headers,
             body,
         },
     )))
 }
 
-fn import_url(value: &Value) -> Result<String, PostmanError> {
+fn import_url_and_params(value: &Value) -> Result<(String, Vec<KeyValue>), PostmanError> {
     if let Some(url) = value.as_str() {
-        return Ok(url.to_owned());
+        return Ok(split_url_and_query_params(url));
     }
     let Some(url) = value.as_object() else {
         return Err(PostmanError::new(
             "A request URL must be a string or structured URL object.",
         ));
     };
+    let structured_query = url
+        .get("query")
+        .and_then(Value::as_array)
+        .filter(|query| !query.is_empty())
+        .map(|query| import_query_params(query));
+
     if let Some(raw) = url.get("raw").and_then(Value::as_str) {
-        return Ok(raw.to_owned());
+        let (base_url, raw_params) = split_url_and_query_params(raw);
+        let params = structured_query.unwrap_or(raw_params);
+        return Ok((base_url, params));
     }
 
     let protocol = url
@@ -274,29 +285,54 @@ fn import_url(value: &Value) -> Result<String, PostmanError> {
         ));
     }
     let mut rendered = format!("{protocol}://{host}");
+    if let Some(port) = url
+        .get("port")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|port| !port.is_empty())
+        && !host.contains(':')
+    {
+        rendered.push(':');
+        rendered.push_str(port);
+    }
     if !path.is_empty() {
         rendered.push('/');
         rendered.push_str(path.trim_start_matches('/'));
     }
-    if let Some(query) = url.get("query").and_then(Value::as_array) {
-        let mut separator = '?';
-        for parameter in query.iter().filter_map(Value::as_object) {
-            if parameter.get("disabled").and_then(Value::as_bool) == Some(true) {
-                continue;
-            }
-            let Some(key) = parameter.get("key").and_then(Value::as_str) else {
-                continue;
-            };
-            rendered.push(separator);
-            separator = '&';
-            rendered.push_str(key);
-            if let Some(value) = parameter.get("value").and_then(Value::as_str) {
-                rendered.push('=');
-                rendered.push_str(value);
-            }
-        }
+    if let Some(hash) = url
+        .get("hash")
+        .and_then(Value::as_str)
+        .filter(|hash| !hash.is_empty())
+    {
+        rendered.push('#');
+        rendered.push_str(hash.trim_start_matches('#'));
     }
-    Ok(rendered)
+    let (base_url, mut inline_params) = split_url_and_query_params(&rendered);
+    if let Some(query_params) = structured_query {
+        inline_params.extend(query_params);
+    }
+    Ok((base_url, inline_params))
+}
+
+fn import_query_params(items: &[Value]) -> Vec<KeyValue> {
+    items
+        .iter()
+        .filter_map(Value::as_object)
+        .filter_map(|item| {
+            let key = item.get("key")?.as_str()?;
+            let raw_value = item
+                .get("value")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            Some(KeyValue {
+                enabled: item.get("disabled").and_then(Value::as_bool) != Some(true),
+                name: percent_decode_str(key).decode_utf8_lossy().into_owned(),
+                value: percent_decode_str(raw_value)
+                    .decode_utf8_lossy()
+                    .into_owned(),
+            })
+        })
+        .collect()
 }
 
 fn string_or_joined(value: Option<&Value>, separator: &str) -> String {
@@ -441,7 +477,7 @@ fn export_request(request: &CollectionRequest, destination_directory: &Path) -> 
         "request": {
             "method": request.request.method.as_str(),
             "header": headers,
-            "url": request.request.url,
+            "url": export_url(&request.request),
         }
     });
     let body = match &request.request.body {
@@ -502,6 +538,93 @@ fn export_formdata(field: &MultipartField, destination_directory: &Path) -> Valu
         }
     };
     if !field.enabled {
+        exported["disabled"] = Value::Bool(true);
+    }
+    exported
+}
+
+fn export_url(request: &Request) -> Value {
+    let (base_url, mut query_params) = split_url_and_query_params(&request.url);
+    query_params.extend(
+        request
+            .params
+            .iter()
+            .filter(|param| !param.is_blank_param())
+            .cloned(),
+    );
+    if query_params.is_empty() {
+        return Value::String(request.url.clone());
+    }
+
+    let raw = build_postman_raw_url(&base_url, &query_params);
+    let query = query_params
+        .iter()
+        .map(export_query_param)
+        .collect::<Vec<_>>();
+
+    let mut object = Map::new();
+    object.insert("raw".to_owned(), Value::String(raw));
+    if let Ok(parsed) = Url::parse(base_url.trim())
+        && matches!(parsed.scheme(), "http" | "https")
+        && let Some(host_str) = parsed.host_str()
+    {
+        object.insert(
+            "protocol".to_owned(),
+            Value::String(parsed.scheme().to_owned()),
+        );
+        let host = if host_str.starts_with('[') {
+            vec![Value::String(host_str.to_owned())]
+        } else {
+            host_str
+                .split('.')
+                .map(|segment| Value::String(segment.to_owned()))
+                .collect()
+        };
+        object.insert("host".to_owned(), Value::Array(host));
+        if let Some(port) = parsed.port() {
+            object.insert("port".to_owned(), Value::String(port.to_string()));
+        }
+        if let Some(segments) = parsed.path_segments() {
+            let path: Vec<Value> = segments
+                .filter(|segment| !segment.is_empty())
+                .map(|segment| Value::String(segment.to_owned()))
+                .collect();
+            if !path.is_empty() {
+                object.insert("path".to_owned(), Value::Array(path));
+            }
+        }
+        if let Some(fragment) = parsed.fragment() {
+            object.insert("hash".to_owned(), Value::String(fragment.to_owned()));
+        }
+    }
+    object.insert("query".to_owned(), Value::Array(query));
+    Value::Object(object)
+}
+
+fn build_postman_raw_url(base_url: &str, query_params: &[KeyValue]) -> String {
+    let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+    for param in query_params
+        .iter()
+        .filter(|param| param.enabled && !param.is_blank_param())
+    {
+        serializer.append_pair(&param.name, &param.value);
+    }
+    let encoded_query = serializer.finish();
+    if encoded_query.is_empty() {
+        return base_url.to_owned();
+    }
+    match base_url.split_once('#') {
+        Some((before_hash, fragment)) => format!("{before_hash}?{encoded_query}#{fragment}"),
+        None => format!("{base_url}?{encoded_query}"),
+    }
+}
+
+fn export_query_param(item: &KeyValue) -> Value {
+    let mut exported = json!({
+        "key": item.name,
+        "value": item.value,
+    });
+    if !item.enabled {
         exported["disabled"] = Value::Bool(true);
     }
     exported
@@ -600,9 +723,18 @@ mod tests {
 
         assert_eq!(imported.requests.len(), 1);
         let request = &imported.requests[0].request;
+        assert_eq!(request.url, "https://api.example.com/v1/things");
         assert_eq!(
-            request.url,
-            "https://api.example.com/v1/things?tag=one&tag=two"
+            request.params,
+            vec![
+                KeyValue::enabled("tag", "one"),
+                KeyValue::enabled("tag", "two"),
+                KeyValue {
+                    enabled: false,
+                    name: "hidden".to_owned(),
+                    value: "yes".to_owned(),
+                },
+            ]
         );
         assert_eq!(request.headers.len(), 2);
         assert!(!request.headers[1].enabled);
@@ -716,7 +848,16 @@ mod tests {
             0,
             Arc::new(Request {
                 method: Method::POST,
-                url: "https://example.com/upload?tag=one&tag=two".to_owned(),
+                url: "https://example.com/upload".to_owned(),
+                params: vec![
+                    KeyValue::enabled("tag", "one"),
+                    KeyValue::enabled("tag", "two words"),
+                    KeyValue {
+                        enabled: false,
+                        name: "hidden".to_owned(),
+                        value: "skip".to_owned(),
+                    },
+                ],
                 headers: vec![KeyValue {
                     enabled: false,
                     name: "X-Test".to_owned(),
@@ -733,12 +874,46 @@ mod tests {
         let value: Value = serde_json::from_str(&exported).unwrap();
         assert!(value["item"][0].get("item").is_none());
         assert_eq!(
+            value["item"][0]["request"]["url"]["raw"],
+            "https://example.com/upload?tag=one&tag=two+words"
+        );
+        assert_eq!(
+            value["item"][0]["request"]["url"]["query"][2]["disabled"],
+            Value::Bool(true)
+        );
+        assert_eq!(
             value["item"][0]["request"]["body"]["formdata"][0]["src"],
             "files/avatar.png"
         );
 
         let imported = import_collection(&exported, Path::new("/exports")).unwrap();
         assert_eq!(imported.requests[0].request, requests[0].request);
+    }
+
+    #[test]
+    fn imports_string_url_query_params_into_params_and_strips_url() {
+        let source = format!(
+            r#"{{
+                "info": {{"name": "String URL", "schema": "{POSTMAN_COLLECTION_SCHEMA}"}},
+                "item": [
+                    {{"name": "Search", "request": {{
+                        "method": "GET",
+                        "url": "https://example.com/search?q=hello%20world&tag=rust#results"
+                    }}}}
+                ]
+            }}"#
+        );
+
+        let imported = import_collection(&source, Path::new("/tmp")).unwrap();
+        let request = &imported.requests[0].request;
+        assert_eq!(request.url, "https://example.com/search#results");
+        assert_eq!(
+            request.params,
+            vec![
+                KeyValue::enabled("q", "hello world"),
+                KeyValue::enabled("tag", "rust"),
+            ]
+        );
     }
 
     #[test]

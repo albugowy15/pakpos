@@ -765,6 +765,7 @@ paths:
             Arc::new(Request {
                 method: Method::POST,
                 url: "https://items.example.test/v1/items".to_owned(),
+                params: Vec::new(),
                 headers: Vec::new(),
                 body: RequestBody::Json(r#"{"title":"Book","count":3}"#.to_owned()),
             }),
