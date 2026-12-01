@@ -866,4 +866,82 @@ mod tests {
 
         server.join().unwrap();
     }
+
+    #[tokio::test]
+    async fn decompresses_gzip_deflate_brotli_and_zstd_json_responses() {
+        // Each payload compresses `{"count":42}` with the corresponding HTTP Content-Encoding.
+        const CASES: [(&str, &[u8]); 4] = [
+            (
+                "gzip",
+                &[
+                    31, 139, 8, 0, 0, 0, 0, 0, 2, 255, 171, 86, 74, 206, 47, 205, 43, 81, 178, 50,
+                    49, 170, 5, 0, 3, 179, 76, 34, 12, 0, 0, 0,
+                ],
+            ),
+            (
+                "deflate",
+                &[
+                    120, 156, 171, 86, 74, 206, 47, 205, 43, 81, 178, 50, 49, 170, 5, 0, 27, 124,
+                    4, 6,
+                ],
+            ),
+            (
+                "br",
+                &[
+                    143, 5, 128, 123, 34, 99, 111, 117, 110, 116, 34, 58, 52, 50, 125, 3,
+                ],
+            ),
+            (
+                "zstd",
+                &[
+                    40, 181, 47, 253, 4, 88, 97, 0, 0, 123, 34, 99, 111, 117, 110, 116, 34, 58, 52,
+                    50, 125, 134, 27, 112, 157,
+                ],
+            ),
+        ];
+
+        for (encoding, compressed_body) in CASES {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                    .unwrap();
+                let mut buf = [0_u8; 2048];
+                let _ = stream.read(&mut buf).unwrap();
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: {encoding}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    compressed_body.len()
+                )
+                .unwrap();
+                stream.write_all(compressed_body).unwrap();
+            });
+
+            let request = Request {
+                method: Method::GET,
+                url: format!("http://{address}/api/notification/queries/count"),
+                params: vec![
+                    KeyValue::enabled("status", "OPEN"),
+                    KeyValue::enabled("type", "APPROVAL"),
+                ],
+                headers: vec![
+                    KeyValue::enabled("Accept", "application/json, text/plain, */*"),
+                    KeyValue::enabled("Accept-Encoding", "gzip, deflate, br, zstd"),
+                ],
+                body: RequestBody::None,
+            };
+            let (_cancel_sender, cancel_receiver) = oneshot::channel();
+            let response = execute(request, cancel_receiver).await.unwrap();
+            server.join().unwrap();
+
+            assert_eq!(response.status, 200);
+            assert_eq!(
+                response.display_body(),
+                "{\n  \"count\": 42\n}",
+                "failed to decompress Content-Encoding: {encoding}"
+            );
+        }
+    }
 }
