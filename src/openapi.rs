@@ -24,7 +24,7 @@ use crate::{
     config::{OPENAPI_3_0_VERSION, OPENAPI_3_1_VERSION, SPEC_SCHEMA_MAX_DEPTH},
     models::{
         KeyValue, Method, MultipartField, MultipartValue, Request, RequestBody,
-        parse_supported_method, split_url_and_query_params,
+        split_url_and_query_params,
     },
     postman::ImportedCollection,
 };
@@ -139,7 +139,7 @@ pub struct OpenApiImportResult {
 }
 
 /// Result of exporting a Pakpos collection to OpenAPI 3.0 / 3.1 JSON value form.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenApiExportDocument {
     /// Order-preserving JSON value representing the exported OpenAPI document.
     pub value: Value,
@@ -326,9 +326,13 @@ pub fn import_document(
     let mut external_ref_count = 0usize;
 
     let root_consumes = string_array(object.get("consumes"));
-    let root_security = object.get("security").and_then(Value::as_array);
+    let root_security = object
+        .get("security")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice);
     let import_ctx = ImportContext {
         root,
+        collection_id: summary.id,
         version,
         origin_url,
         user_base_url,
@@ -345,7 +349,6 @@ pub fn import_document(
             };
             import_path_item(
                 &import_ctx,
-                summary.id,
                 path_template,
                 path_item,
                 &mut requests,
@@ -376,28 +379,37 @@ pub fn import_document(
 
 struct ImportContext<'a> {
     root: &'a Value,
+    collection_id: uuid::Uuid,
     version: OpenApiVersion,
     origin_url: Option<&'a Url>,
     user_base_url: Option<&'a str>,
     default_base_url: &'a str,
     root_consumes: &'a [String],
-    root_security: Option<&'a Vec<Value>>,
+    root_security: Option<&'a [Value]>,
 }
 
-fn import_path_item(
-    ctx: &ImportContext<'_>,
-    collection_id: uuid::Uuid,
-    path_template: &str,
-    path_item: &Map<String, Value>,
+struct PathItemContext<'a> {
+    template: &'a str,
+    params: Vec<&'a Map<String, Value>>,
+    servers: Vec<ServerChoice>,
+}
+
+fn import_path_item<'a>(
+    ctx: &ImportContext<'a>,
+    path_template: &'a str,
+    path_item: &'a Map<String, Value>,
     requests: &mut Vec<CollectionRequest>,
     skipped_methods: &mut Vec<String>,
     external_ref_count: &mut usize,
 ) -> Result<(), OpenApiError> {
-    let path_params = collect_parameters(ctx.root, path_item.get("parameters"), external_ref_count);
-    let path_servers = if ctx.version == OpenApiVersion::Swagger20 {
-        Vec::new()
-    } else {
-        extract_oas3_servers(path_item.get("servers"), ctx.origin_url)
+    let path_ctx = PathItemContext {
+        template: path_template,
+        params: collect_parameters(ctx.root, path_item.get("parameters"), external_ref_count),
+        servers: if ctx.version == OpenApiVersion::Swagger20 {
+            Vec::new()
+        } else {
+            extract_oas3_servers(path_item.get("servers"), ctx.origin_url)
+        },
     };
 
     for (key, value) in path_item {
@@ -417,13 +429,10 @@ fn import_path_item(
             .map_err(|_| OpenApiError::new("The specification contains too many operations."))?;
         let built = import_operation(
             ctx,
-            collection_id,
+            &path_ctx,
             position,
-            path_template,
             method,
             operation,
-            &path_params,
-            &path_servers,
             external_ref_count,
         );
         requests.push(built);
@@ -431,23 +440,16 @@ fn import_path_item(
     Ok(())
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal helper borrowing import state for a single OpenAPI operation"
-)]
-fn import_operation(
-    ctx: &ImportContext<'_>,
-    collection_id: uuid::Uuid,
+fn import_operation<'a>(
+    ctx: &ImportContext<'a>,
+    path: &PathItemContext<'a>,
     position: u32,
-    path_template: &str,
     method: Method,
-    operation: &Map<String, Value>,
-    path_params: &[Map<String, Value>],
-    path_servers: &[ServerChoice],
+    operation: &'a Map<String, Value>,
     external_ref_count: &mut usize,
 ) -> CollectionRequest {
     let op_params = collect_parameters(ctx.root, operation.get("parameters"), external_ref_count);
-    let merged_params = merge_parameters(path_params.to_vec(), op_params);
+    let merged_params = merge_parameters(&path.params, op_params);
 
     let op_servers = if ctx.version == OpenApiVersion::Swagger20 {
         Vec::new()
@@ -457,7 +459,7 @@ fn import_operation(
     let base_url = ctx
         .user_base_url
         .or_else(|| op_servers.first().map(|server| server.url.as_str()))
-        .or_else(|| path_servers.first().map(|server| server.url.as_str()))
+        .or_else(|| path.servers.first().map(|server| server.url.as_str()))
         .unwrap_or(ctx.default_base_url);
 
     let (body, custom_content_type) = match ctx.version {
@@ -476,7 +478,7 @@ fn import_operation(
     let is_multipart = matches!(body, RequestBody::Multipart(_));
     let (rendered_path, mut params, mut headers) = apply_operation_parameters(
         ctx.root,
-        path_template,
+        path.template,
         &merged_params,
         is_multipart,
         external_ref_count,
@@ -494,7 +496,10 @@ fn import_operation(
     apply_security_requirements(
         ctx.root,
         ctx.version,
-        operation.get("security").and_then(Value::as_array),
+        operation
+            .get("security")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice),
         ctx.root_security,
         &mut headers,
         &mut params,
@@ -504,10 +509,10 @@ fn import_operation(
     let raw_url = build_request_url(base_url, &rendered_path);
     let (url, mut url_params) = split_url_and_query_params(&raw_url);
     url_params.extend(params);
-    let name = operation_display_name(operation, &method, path_template);
+    let name = operation_display_name(operation, &method, path.template);
 
     CollectionRequest::new(
-        collection_id,
+        ctx.collection_id,
         name,
         position,
         Request {
@@ -520,10 +525,10 @@ fn import_operation(
     )
 }
 
-fn apply_operation_parameters(
-    root: &Value,
+fn apply_operation_parameters<'a>(
+    root: &'a Value,
     path_template: &str,
-    merged_params: &[Map<String, Value>],
+    merged_params: &[&'a Map<String, Value>],
     is_multipart: bool,
     external_ref_count: &mut usize,
 ) -> (String, Vec<KeyValue>, Vec<KeyValue>) {
@@ -731,18 +736,38 @@ enum PathMethodKind {
 }
 
 fn classify_path_method(key: &str) -> PathMethodKind {
-    let lower = key.to_ascii_lowercase();
-    match lower.as_str() {
-        "get" | "post" | "put" | "patch" | "delete" | "head" => {
-            let upper = key.to_ascii_uppercase();
-            match parse_supported_method(&upper) {
-                Ok(method) => PathMethodKind::Supported(method),
-                Err(_) => PathMethodKind::Unsupported(upper),
-            }
-        }
-        "options" | "trace" | "query" => PathMethodKind::Unsupported(key.to_ascii_uppercase()),
-        _ => PathMethodKind::NotAMethod,
+    if key.eq_ignore_ascii_case("get") {
+        PathMethodKind::Supported(Method::GET)
+    } else if key.eq_ignore_ascii_case("post") {
+        PathMethodKind::Supported(Method::POST)
+    } else if key.eq_ignore_ascii_case("put") {
+        PathMethodKind::Supported(Method::PUT)
+    } else if key.eq_ignore_ascii_case("patch") {
+        PathMethodKind::Supported(Method::PATCH)
+    } else if key.eq_ignore_ascii_case("delete") {
+        PathMethodKind::Supported(Method::DELETE)
+    } else if key.eq_ignore_ascii_case("head") {
+        PathMethodKind::Supported(Method::HEAD)
+    } else if key.eq_ignore_ascii_case("options")
+        || key.eq_ignore_ascii_case("trace")
+        || key.eq_ignore_ascii_case("query")
+    {
+        PathMethodKind::Unsupported(key.to_ascii_uppercase())
+    } else {
+        PathMethodKind::NotAMethod
     }
+}
+
+fn starts_with_ignore_ascii_case(text: &str, prefix: &str) -> bool {
+    text.get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+}
+
+fn ends_with_ignore_ascii_case(text: &str, suffix: &str) -> bool {
+    text.len()
+        .checked_sub(suffix.len())
+        .and_then(|start| text.get(start..))
+        .is_some_and(|tail| tail.eq_ignore_ascii_case(suffix))
 }
 
 fn extract_title(root: &Map<String, Value>) -> Result<String, OpenApiError> {
@@ -793,7 +818,8 @@ fn extract_servers(
                 });
             }
             if let Some(first) = servers.first() {
-                (servers.clone(), first.url.clone(), false)
+                let first_url = first.url.clone();
+                (servers, first_url, false)
             } else {
                 (Vec::new(), DEFAULT_FALLBACK_BASE_URL.to_owned(), true)
             }
@@ -916,8 +942,9 @@ fn substitute_server_variables(template: &str, variables: Option<&Value>) -> Str
 }
 
 fn resolve_relative_server(server_url: &str, origin_url: Option<&Url>) -> String {
-    let lower = server_url.to_ascii_lowercase();
-    if lower.starts_with("http://") || lower.starts_with("https://") {
+    if starts_with_ignore_ascii_case(server_url, "http://")
+        || starts_with_ignore_ascii_case(server_url, "https://")
+    {
         return server_url.trim_end_matches('/').to_owned();
     }
     if let Some(origin) = origin_url
@@ -941,8 +968,7 @@ fn url_origin(url: &Url) -> Option<String> {
     let host = url.host_str()?;
     let mut origin = format!("{}://{host}", url.scheme());
     if let Some(port) = url.port() {
-        origin.push(':');
-        origin.push_str(&port.to_string());
+        let _ = write!(origin, ":{port}");
     }
     Some(origin)
 }
@@ -1067,33 +1093,33 @@ fn resolve_object_ref<'a>(
 // Internal helpers: parameters, security, and URL building
 // ---------------------------------------------------------------------------
 
-fn collect_parameters(
-    root: &Value,
-    params_value: Option<&Value>,
+fn collect_parameters<'a>(
+    root: &'a Value,
+    params_value: Option<&'a Value>,
     external_ref_count: &mut usize,
-) -> Vec<Map<String, Value>> {
+) -> Vec<&'a Map<String, Value>> {
     let Some(params) = params_value.and_then(Value::as_array) else {
         return Vec::new();
     };
     params
         .iter()
-        .filter_map(|param| resolve_object_ref(root, param, external_ref_count).cloned())
+        .filter_map(|param| resolve_object_ref(root, param, external_ref_count))
         .collect()
 }
 
-fn merge_parameters(
-    path_params: Vec<Map<String, Value>>,
-    op_params: Vec<Map<String, Value>>,
-) -> Vec<Map<String, Value>> {
-    let mut merged = path_params;
+fn merge_parameters<'a>(
+    path_params: &[&'a Map<String, Value>],
+    op_params: Vec<&'a Map<String, Value>>,
+) -> Vec<&'a Map<String, Value>> {
+    let mut merged = path_params.to_vec();
     for op_param in op_params {
-        let Some(key) = parameter_identity(&op_param) else {
+        let Some(key) = parameter_location_and_name(op_param) else {
             continue;
         };
-        if let Some(existing) = merged
-            .iter_mut()
-            .find(|candidate| parameter_identity(candidate).as_ref() == Some(&key))
-        {
+        if let Some(existing) = merged.iter_mut().find(|candidate| {
+            parameter_location_and_name(candidate)
+                .is_some_and(|candidate_key| same_parameter_identity(candidate_key, key))
+        }) {
             *existing = op_param;
         } else {
             merged.push(op_param);
@@ -1102,27 +1128,33 @@ fn merge_parameters(
     merged
 }
 
-fn parameter_identity(param: &Map<String, Value>) -> Option<(String, String)> {
-    let location = param.get("in")?.as_str()?.to_ascii_lowercase();
+fn parameter_location_and_name(param: &Map<String, Value>) -> Option<(&str, &str)> {
+    let location = param.get("in")?.as_str()?;
     let name = param.get("name")?.as_str()?;
-    let normalized_name = if location == "header" {
-        name.to_ascii_lowercase()
-    } else {
-        name.to_owned()
-    };
-    Some((location, normalized_name))
+    Some((location, name))
 }
 
-fn extract_explicit_param_sample(
-    root: &Value,
-    param: &Map<String, Value>,
+fn same_parameter_identity(lhs: (&str, &str), rhs: (&str, &str)) -> bool {
+    if !lhs.0.eq_ignore_ascii_case(rhs.0) {
+        return false;
+    }
+    if lhs.0.eq_ignore_ascii_case("header") {
+        lhs.1.eq_ignore_ascii_case(rhs.1)
+    } else {
+        lhs.1 == rhs.1
+    }
+}
+
+fn extract_explicit_param_sample<'a>(
+    root: &'a Value,
+    param: &'a Map<String, Value>,
     external_ref_count: &mut usize,
 ) -> Option<String> {
     if let Some(value) = param.get("example") {
         return value_as_param_string(value);
     }
     if let Some(value) = first_examples_map_value(root, param.get("examples"), external_ref_count) {
-        return value_as_param_string(&value);
+        return value_as_param_string(value);
     }
     if let Some(value) = param.get("default") {
         return value_as_param_string(value);
@@ -1139,26 +1171,18 @@ fn extract_explicit_param_sample(
     None
 }
 
-fn synthesize_param_sample(
-    root: &Value,
-    param: &Map<String, Value>,
+fn synthesize_param_sample<'a>(
+    root: &'a Value,
+    param: &'a Map<String, Value>,
     external_ref_count: &mut usize,
 ) -> Option<String> {
     if let Some(schema) = param.get("schema") {
-        return synthesize_schema_value(root, schema, 0, &mut Vec::new(), true, external_ref_count)
+        return synthesize_schema_value(root, schema, 0, &mut Vec::new(), external_ref_count)
             .and_then(|value| value_as_param_string(&value));
     }
     // Swagger 2.0 non-body parameter carries type/enum/default directly on the parameter object.
-    let as_value = Value::Object(param.clone());
-    synthesize_schema_value(
-        root,
-        &as_value,
-        0,
-        &mut Vec::new(),
-        true,
-        external_ref_count,
-    )
-    .and_then(|value| value_as_param_string(&value))
+    synthesize_schema_object(root, param, 0, &mut Vec::new(), external_ref_count)
+        .and_then(|value| value_as_param_string(&value))
 }
 
 fn value_as_param_string(value: &Value) -> Option<String> {
@@ -1191,8 +1215,8 @@ fn build_request_url(base_url: &str, path: &str) -> String {
 fn apply_security_requirements(
     root: &Value,
     version: OpenApiVersion,
-    op_security: Option<&Vec<Value>>,
-    root_security: Option<&Vec<Value>>,
+    op_security: Option<&[Value]>,
+    root_security: Option<&[Value]>,
     headers: &mut Vec<KeyValue>,
     params: &mut Vec<KeyValue>,
     external_ref_count: &mut usize,
@@ -1227,53 +1251,43 @@ fn apply_security_requirements(
         let scheme_type = scheme
             .get("type")
             .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_ascii_lowercase();
+            .unwrap_or_default();
 
-        match scheme_type.as_str() {
-            "http" => {
-                let http_scheme = scheme
-                    .get("scheme")
-                    .and_then(Value::as_str)
-                    .unwrap_or("bearer")
-                    .to_ascii_lowercase();
-                let value = match http_scheme.as_str() {
-                    "bearer" => "Bearer <token>".to_owned(),
-                    "basic" => "Basic <credentials>".to_owned(),
-                    other => format!("{other} <credentials>"),
-                };
-                push_header_if_absent(headers, "Authorization", value);
+        if scheme_type.eq_ignore_ascii_case("http") {
+            let http_scheme = scheme
+                .get("scheme")
+                .and_then(Value::as_str)
+                .unwrap_or("bearer");
+            let value = if http_scheme.eq_ignore_ascii_case("bearer") {
+                "Bearer <token>".to_owned()
+            } else if http_scheme.eq_ignore_ascii_case("basic") {
+                "Basic <credentials>".to_owned()
+            } else {
+                format!("{} <credentials>", http_scheme.to_ascii_lowercase())
+            };
+            push_header_if_absent(headers, "Authorization", value);
+        } else if scheme_type.eq_ignore_ascii_case("basic") {
+            push_header_if_absent(headers, "Authorization", "Basic <credentials>".to_owned());
+        } else if scheme_type.eq_ignore_ascii_case("oauth2")
+            || scheme_type.eq_ignore_ascii_case("openidconnect")
+        {
+            push_header_if_absent(headers, "Authorization", "Bearer <token>".to_owned());
+        } else if scheme_type.eq_ignore_ascii_case("apikey") {
+            let Some(key_name) = scheme
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|name| !name.is_empty())
+            else {
+                continue;
+            };
+            let location = scheme.get("in").and_then(Value::as_str).unwrap_or_default();
+            if location.eq_ignore_ascii_case("header") {
+                push_header_if_absent(headers, key_name, "<api-key>".to_owned());
+            } else if location.eq_ignore_ascii_case("query")
+                && !params.iter().any(|param| param.name == key_name)
+            {
+                params.push(KeyValue::enabled(key_name, "<api-key>"));
             }
-            "basic" => {
-                push_header_if_absent(headers, "Authorization", "Basic <credentials>".to_owned());
-            }
-            "oauth2" | "openidconnect" => {
-                push_header_if_absent(headers, "Authorization", "Bearer <token>".to_owned());
-            }
-            "apikey" => {
-                let Some(key_name) = scheme
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .filter(|name| !name.is_empty())
-                else {
-                    continue;
-                };
-                let location = scheme
-                    .get("in")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_ascii_lowercase();
-                match location.as_str() {
-                    "header" => {
-                        push_header_if_absent(headers, key_name, "<api-key>".to_owned());
-                    }
-                    "query" if !params.iter().any(|param| param.name == key_name) => {
-                        params.push(KeyValue::enabled(key_name, "<api-key>"));
-                    }
-                    _ => {}
-                }
-            }
-            _ => {}
         }
     }
 }
@@ -1291,9 +1305,9 @@ fn push_header_if_absent(headers: &mut Vec<KeyValue>, name: &str, value: String)
 // Internal helpers: request body synthesis
 // ---------------------------------------------------------------------------
 
-fn build_oas3_body(
-    root: &Value,
-    operation: &Map<String, Value>,
+fn build_oas3_body<'a>(
+    root: &'a Value,
+    operation: &'a Map<String, Value>,
     external_ref_count: &mut usize,
 ) -> (RequestBody, Option<String>) {
     let Some(raw_body) = operation.get("requestBody") else {
@@ -1320,7 +1334,7 @@ fn build_oas3_body(
         let value = extract_media_type_value(root, media_obj, external_ref_count)
             .unwrap_or_else(|| json!({}));
         let formatted = serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".to_owned());
-        let custom_ct = (lower != "application/json").then(|| lower.clone());
+        let custom_ct = (lower != "application/json").then_some(lower);
         return (RequestBody::Json(formatted), custom_ct);
     }
 
@@ -1336,13 +1350,13 @@ fn build_oas3_body(
 
     if is_xml_media_type(&lower) {
         let xml = extract_xml_body(root, media_obj, external_ref_count);
-        let custom_ct = (lower != "application/xml").then(|| lower.clone());
+        let custom_ct = (lower != "application/xml").then_some(lower);
         return (RequestBody::Xml(xml), custom_ct);
     }
 
     if lower.starts_with("text/") {
         let text = extract_text_body(root, media_obj, external_ref_count);
-        let custom_ct = (lower != "text/plain").then(|| lower.clone());
+        let custom_ct = (lower != "text/plain").then_some(lower);
         return (RequestBody::Text(text), custom_ct);
     }
 
@@ -1355,10 +1369,10 @@ fn build_oas3_body(
     (RequestBody::None, None)
 }
 
-fn build_swagger2_body(
-    root: &Value,
-    operation: &Map<String, Value>,
-    merged_params: &[Map<String, Value>],
+fn build_swagger2_body<'a>(
+    root: &'a Value,
+    operation: &'a Map<String, Value>,
+    merged_params: &[&'a Map<String, Value>],
     root_consumes: &[String],
     external_ref_count: &mut usize,
 ) -> (RequestBody, Option<String>) {
@@ -1371,13 +1385,15 @@ fn build_swagger2_body(
 
     if let Some(body_param) = merged_params
         .iter()
+        .copied()
         .find(|param| param.get("in").and_then(Value::as_str) == Some("body"))
     {
         return build_swagger2_body_param(root, body_param, consumes, external_ref_count);
     }
 
-    let form_params: Vec<&Map<String, Value>> = merged_params
+    let form_params: Vec<&'a Map<String, Value>> = merged_params
         .iter()
+        .copied()
         .filter(|param| param.get("in").and_then(Value::as_str) == Some("formData"))
         .collect();
     if form_params.is_empty() {
@@ -1387,20 +1403,16 @@ fn build_swagger2_body(
     build_swagger2_form_body(root, &form_params, consumes, external_ref_count)
 }
 
-fn build_swagger2_body_param(
-    root: &Value,
-    body_param: &Map<String, Value>,
+fn build_swagger2_body_param<'a>(
+    root: &'a Value,
+    body_param: &'a Map<String, Value>,
     consumes: &[String],
     external_ref_count: &mut usize,
 ) -> (RequestBody, Option<String>) {
     let preferred_media = consumes
         .iter()
-        .find(|ct| is_json_media_type(&ct.to_ascii_lowercase()))
-        .or_else(|| {
-            consumes
-                .iter()
-                .find(|ct| is_xml_media_type(&ct.to_ascii_lowercase()))
-        })
+        .find(|ct| is_json_media_type(ct))
+        .or_else(|| consumes.iter().find(|ct| is_xml_media_type(ct)))
         .or_else(|| consumes.first())
         .map_or_else(
             || "application/json".to_owned(),
@@ -1415,9 +1427,7 @@ fn build_swagger2_body_param(
     }
     if preferred_media.starts_with("text/") {
         let text = schema
-            .and_then(|s| {
-                synthesize_schema_value(root, s, 0, &mut Vec::new(), true, external_ref_count)
-            })
+            .and_then(|s| synthesize_schema_value(root, s, 0, &mut Vec::new(), external_ref_count))
             .and_then(|val| value_as_param_string(&val))
             .unwrap_or_default();
         let custom_ct = (preferred_media != "text/plain").then_some(preferred_media);
@@ -1430,7 +1440,7 @@ fn build_swagger2_body_param(
         .and_then(|examples| examples.values().next().cloned())
         .or_else(|| {
             schema.and_then(|s| {
-                synthesize_schema_value(root, s, 0, &mut Vec::new(), true, external_ref_count)
+                synthesize_schema_value(root, s, 0, &mut Vec::new(), external_ref_count)
             })
         })
         .unwrap_or_else(|| json!({}));
@@ -1439,9 +1449,9 @@ fn build_swagger2_body_param(
     (RequestBody::Json(formatted), custom_ct)
 }
 
-fn build_swagger2_form_body(
-    root: &Value,
-    form_params: &[&Map<String, Value>],
+fn build_swagger2_form_body<'a>(
+    root: &'a Value,
+    form_params: &[&'a Map<String, Value>],
     consumes: &[String],
     external_ref_count: &mut usize,
 ) -> (RequestBody, Option<String>) {
@@ -1506,65 +1516,77 @@ fn build_swagger2_form_body(
     }
 }
 
+fn media_type_priority(media_type: &str) -> u8 {
+    let bare = media_type.split(';').next().unwrap_or_default().trim();
+    if bare.eq_ignore_ascii_case("application/json") {
+        0
+    } else if is_json_media_type(bare) {
+        1
+    } else if bare.eq_ignore_ascii_case("application/x-www-form-urlencoded") {
+        2
+    } else if bare.eq_ignore_ascii_case("multipart/form-data") {
+        3
+    } else if is_xml_media_type(bare) {
+        4
+    } else if bare.eq_ignore_ascii_case("text/plain") {
+        5
+    } else if starts_with_ignore_ascii_case(bare, "text/") {
+        6
+    } else {
+        7
+    }
+}
+
 fn select_preferred_media_type<'a>(
     content: &'a Map<String, Value>,
 ) -> Option<(&'a str, &'a Map<String, Value>)> {
-    let entries: Vec<(&str, &Map<String, Value>)> = content
-        .iter()
-        .filter_map(|(k, v)| Some((k.as_str(), v.as_object()?)))
-        .collect();
-
-    let priority_match =
-        |predicate: fn(&str) -> bool| -> Option<(&'a str, &'a Map<String, Value>)> {
-            entries.iter().copied().find(|(mt, _)| {
-                let bare = mt
-                    .split(';')
-                    .next()
-                    .unwrap_or_default()
-                    .trim()
-                    .to_ascii_lowercase();
-                predicate(&bare)
-            })
+    let mut best: Option<(u8, &'a str, &'a Map<String, Value>)> = None;
+    for (media_type, value) in content {
+        let Some(media_obj) = value.as_object() else {
+            continue;
         };
-
-    priority_match(|mt| mt == "application/json")
-        .or_else(|| priority_match(is_json_media_type))
-        .or_else(|| priority_match(|mt| mt == "application/x-www-form-urlencoded"))
-        .or_else(|| priority_match(|mt| mt == "multipart/form-data"))
-        .or_else(|| priority_match(is_xml_media_type))
-        .or_else(|| priority_match(|mt| mt == "text/plain"))
-        .or_else(|| priority_match(|mt| mt.starts_with("text/")))
-        .or_else(|| entries.first().copied())
+        let rank = media_type_priority(media_type);
+        if best.is_none_or(|(best_rank, _, _)| rank < best_rank) {
+            best = Some((rank, media_type.as_str(), media_obj));
+            if rank == 0 {
+                break;
+            }
+        }
+    }
+    best.map(|(_, media_type, media_obj)| (media_type, media_obj))
 }
 
 fn is_json_media_type(media_type: &str) -> bool {
-    media_type == "application/json" || media_type.ends_with("+json")
+    media_type.eq_ignore_ascii_case("application/json")
+        || ends_with_ignore_ascii_case(media_type, "+json")
 }
 
 fn is_xml_media_type(media_type: &str) -> bool {
-    media_type == "application/xml" || media_type == "text/xml" || media_type.ends_with("+xml")
+    media_type.eq_ignore_ascii_case("application/xml")
+        || media_type.eq_ignore_ascii_case("text/xml")
+        || ends_with_ignore_ascii_case(media_type, "+xml")
 }
 
-fn first_examples_map_value(
-    root: &Value,
-    examples_value: Option<&Value>,
+fn first_examples_map_value<'a>(
+    root: &'a Value,
+    examples_value: Option<&'a Value>,
     external_ref_count: &mut usize,
-) -> Option<Value> {
+) -> Option<&'a Value> {
     let examples = examples_value?.as_object()?;
     for example_entry in examples.values() {
         let Some(resolved) = resolve_object_ref(root, example_entry, external_ref_count) else {
             continue;
         };
         if let Some(value) = resolved.get("value") {
-            return Some(value.clone());
+            return Some(value);
         }
     }
     None
 }
 
-fn extract_media_type_value(
-    root: &Value,
-    media_obj: &Map<String, Value>,
+fn extract_media_type_value<'a>(
+    root: &'a Value,
+    media_obj: &'a Map<String, Value>,
     external_ref_count: &mut usize,
 ) -> Option<Value> {
     if let Some(example) = media_obj.get("example") {
@@ -1573,31 +1595,30 @@ fn extract_media_type_value(
     if let Some(value) =
         first_examples_map_value(root, media_obj.get("examples"), external_ref_count)
     {
-        return Some(value);
+        return Some(value.clone());
     }
     media_obj.get("schema").and_then(|schema| {
-        synthesize_schema_value(root, schema, 0, &mut Vec::new(), true, external_ref_count)
+        synthesize_schema_value(root, schema, 0, &mut Vec::new(), external_ref_count)
     })
 }
 
-fn extract_form_urlencoded_fields(
-    root: &Value,
-    media_obj: &Map<String, Value>,
+fn extract_form_urlencoded_fields<'a>(
+    root: &'a Value,
+    media_obj: &'a Map<String, Value>,
     external_ref_count: &mut usize,
 ) -> Vec<KeyValue> {
-    if let Some(example_obj) = media_obj
+    let example_obj = media_obj
         .get("example")
         .and_then(Value::as_object)
-        .cloned()
         .or_else(|| {
             first_examples_map_value(root, media_obj.get("examples"), external_ref_count)
-                .and_then(|v| v.as_object().cloned())
-        })
-    {
+                .and_then(Value::as_object)
+        });
+    if let Some(example_obj) = example_obj {
         return example_obj
-            .into_iter()
+            .iter()
             .map(|(key, val)| {
-                KeyValue::enabled(key, value_as_param_string(&val).unwrap_or_default())
+                KeyValue::enabled(key.clone(), value_as_param_string(val).unwrap_or_default())
             })
             .collect();
     }
@@ -1612,32 +1633,26 @@ fn extract_form_urlencoded_fields(
         .into_iter()
         .map(|(name, prop_schema)| {
             let enabled = if has_required {
-                required.contains(&name)
+                required.contains(name)
             } else {
                 true
             };
-            let value = synthesize_schema_value(
-                root,
-                &prop_schema,
-                1,
-                &mut Vec::new(),
-                true,
-                external_ref_count,
-            )
-            .and_then(|val| value_as_param_string(&val))
-            .unwrap_or_default();
+            let value =
+                synthesize_schema_value(root, prop_schema, 1, &mut Vec::new(), external_ref_count)
+                    .and_then(|val| value_as_param_string(&val))
+                    .unwrap_or_default();
             KeyValue {
                 enabled,
-                name,
+                name: name.to_owned(),
                 value,
             }
         })
         .collect()
 }
 
-fn extract_multipart_fields(
-    root: &Value,
-    media_obj: &Map<String, Value>,
+fn extract_multipart_fields<'a>(
+    root: &'a Value,
+    media_obj: &'a Map<String, Value>,
     external_ref_count: &mut usize,
 ) -> Vec<MultipartField> {
     let Some(schema) = media_obj.get("schema") else {
@@ -1658,20 +1673,19 @@ fn extract_multipart_fields(
         .into_iter()
         .map(|(name, prop_schema)| {
             let enabled = if has_required {
-                required.contains(&name)
+                required.contains(name)
             } else {
                 true
             };
-            let is_binary = is_binary_file_schema(root, &prop_schema, external_ref_count);
+            let is_binary = is_binary_file_schema(root, prop_schema, external_ref_count);
             let value = if is_binary {
                 MultipartValue::File(PathBuf::new())
             } else {
                 let sample = synthesize_schema_value(
                     root,
-                    &prop_schema,
+                    prop_schema,
                     1,
                     &mut Vec::new(),
-                    true,
                     external_ref_count,
                 )
                 .and_then(|val| value_as_param_string(&val))
@@ -1680,7 +1694,7 @@ fn extract_multipart_fields(
             };
             MultipartField {
                 enabled,
-                name,
+                name: name.to_owned(),
                 value,
             }
         })
@@ -1709,9 +1723,9 @@ fn is_binary_file_schema(root: &Value, schema: &Value, external_ref_count: &mut 
     false
 }
 
-fn extract_xml_body(
-    root: &Value,
-    media_obj: &Map<String, Value>,
+fn extract_xml_body<'a>(
+    root: &'a Value,
+    media_obj: &'a Map<String, Value>,
     external_ref_count: &mut usize,
 ) -> String {
     if let Some(example) = media_obj.get("example").and_then(Value::as_str) {
@@ -1720,14 +1734,14 @@ fn extract_xml_body(
     if let Some(Value::String(example)) =
         first_examples_map_value(root, media_obj.get("examples"), external_ref_count)
     {
-        return example;
+        return example.clone();
     }
     synthesize_xml_from_schema(root, media_obj.get("schema"), external_ref_count)
 }
 
-fn synthesize_xml_from_schema(
-    root: &Value,
-    schema: Option<&Value>,
+fn synthesize_xml_from_schema<'a>(
+    root: &'a Value,
+    schema: Option<&'a Value>,
     external_ref_count: &mut usize,
 ) -> String {
     let Some(schema) = schema else {
@@ -1746,7 +1760,7 @@ fn synthesize_xml_from_schema(
         .filter(|name| is_valid_xml_tag(name))
         .unwrap_or("request");
 
-    let value = synthesize_schema_value(root, schema, 0, &mut Vec::new(), true, external_ref_count);
+    let value = synthesize_schema_value(root, schema, 0, &mut Vec::new(), external_ref_count);
     let mut output = String::new();
     render_json_value_as_xml(
         tag_name,
@@ -1764,28 +1778,36 @@ fn is_valid_xml_tag(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'))
 }
 
+fn push_xml_indent(output: &mut String, depth: usize) {
+    output.extend(std::iter::repeat_n(' ', depth.saturating_mul(2)));
+}
+
 fn render_json_value_as_xml(tag: &str, value: &Value, depth: usize, output: &mut String) {
     let safe_tag = if is_valid_xml_tag(tag) { tag } else { "item" };
-    let indent = "  ".repeat(depth);
     match value {
         Value::Object(map) if !map.is_empty() => {
-            let _ = writeln!(output, "{indent}<{safe_tag}>");
+            push_xml_indent(output, depth);
+            let _ = writeln!(output, "<{safe_tag}>");
             for (child_key, child_val) in map {
                 render_json_value_as_xml(child_key, child_val, depth + 1, output);
                 output.push('\n');
             }
-            let _ = write!(output, "{indent}</{safe_tag}>");
+            push_xml_indent(output, depth);
+            let _ = write!(output, "</{safe_tag}>");
         }
         Value::Array(items) if !items.is_empty() => {
-            let _ = writeln!(output, "{indent}<{safe_tag}>");
+            push_xml_indent(output, depth);
+            let _ = writeln!(output, "<{safe_tag}>");
             for item in items {
                 render_json_value_as_xml("item", item, depth + 1, output);
                 output.push('\n');
             }
-            let _ = write!(output, "{indent}</{safe_tag}>");
+            push_xml_indent(output, depth);
+            let _ = write!(output, "</{safe_tag}>");
         }
         Value::Null => {
-            let _ = write!(output, "{indent}<{safe_tag}/>");
+            push_xml_indent(output, depth);
+            let _ = write!(output, "<{safe_tag}/>");
         }
         scalar => {
             let text = value_as_param_string(scalar).unwrap_or_default();
@@ -1793,14 +1815,15 @@ fn render_json_value_as_xml(tag: &str, value: &Value, depth: usize, output: &mut
                 .replace('&', "&amp;")
                 .replace('<', "&lt;")
                 .replace('>', "&gt;");
-            let _ = write!(output, "{indent}<{safe_tag}>{escaped}</{safe_tag}>");
+            push_xml_indent(output, depth);
+            let _ = write!(output, "<{safe_tag}>{escaped}</{safe_tag}>");
         }
     }
 }
 
-fn extract_text_body(
-    root: &Value,
-    media_obj: &Map<String, Value>,
+fn extract_text_body<'a>(
+    root: &'a Value,
+    media_obj: &'a Map<String, Value>,
     external_ref_count: &mut usize,
 ) -> String {
     extract_media_type_value(root, media_obj, external_ref_count)
@@ -1808,11 +1831,11 @@ fn extract_text_body(
         .unwrap_or_default()
 }
 
-fn extract_explicit_schema_example(
-    root: &Value,
-    schema: &Value,
+fn extract_explicit_schema_example<'a>(
+    root: &'a Value,
+    schema: &'a Value,
     depth: usize,
-    visited: &mut Vec<String>,
+    visited: &mut Vec<&'a str>,
     external_ref_count: &mut usize,
 ) -> Option<Value> {
     if depth >= SPEC_SCHEMA_MAX_DEPTH {
@@ -1838,11 +1861,11 @@ fn extract_explicit_schema_example(
             *external_ref_count += 1;
             return None;
         }
-        if visited.iter().any(|seen| seen == ref_str) {
+        if visited.contains(&ref_str) {
             return None;
         }
         let target = resolve_local_ref(root, ref_str)?;
-        visited.push(ref_str.to_owned());
+        visited.push(ref_str);
         let resolved =
             extract_explicit_schema_example(root, target, depth + 1, visited, external_ref_count);
         visited.pop();
@@ -1851,15 +1874,15 @@ fn extract_explicit_schema_example(
     None
 }
 
-fn collect_object_schema_properties(
-    root: &Value,
-    schema: &Value,
+fn collect_object_schema_properties<'a>(
+    root: &'a Value,
+    schema: &'a Value,
     depth: usize,
-    visited: &mut Vec<String>,
+    visited: &mut Vec<&'a str>,
     external_ref_count: &mut usize,
-) -> (Vec<(String, Value)>, HashSet<String>) {
-    let mut properties: Vec<(String, Value)> = Vec::new();
-    let mut required: HashSet<String> = HashSet::new();
+) -> (Vec<(&'a str, &'a Value)>, HashSet<&'a str>) {
+    let mut properties: Vec<(&'a str, &'a Value)> = Vec::new();
+    let mut required: HashSet<&'a str> = HashSet::new();
     collect_object_schema_properties_inner(
         root,
         schema,
@@ -1872,14 +1895,14 @@ fn collect_object_schema_properties(
     (properties, required)
 }
 
-fn collect_object_schema_properties_inner(
-    root: &Value,
-    schema: &Value,
+fn collect_object_schema_properties_inner<'a>(
+    root: &'a Value,
+    schema: &'a Value,
     depth: usize,
-    visited: &mut Vec<String>,
+    visited: &mut Vec<&'a str>,
     external_ref_count: &mut usize,
-    properties: &mut Vec<(String, Value)>,
-    required: &mut HashSet<String>,
+    properties: &mut Vec<(&'a str, &'a Value)>,
+    required: &mut HashSet<&'a str>,
 ) {
     if depth >= SPEC_SCHEMA_MAX_DEPTH {
         return;
@@ -1891,10 +1914,10 @@ fn collect_object_schema_properties_inner(
     if let Some(ref_str) = obj.get("$ref").and_then(Value::as_str) {
         if !ref_str.starts_with('#') {
             *external_ref_count += 1;
-        } else if !visited.iter().any(|seen| seen == ref_str)
+        } else if !visited.contains(&ref_str)
             && let Some(target) = resolve_local_ref(root, ref_str)
         {
-            visited.push(ref_str.to_owned());
+            visited.push(ref_str);
             collect_object_schema_properties_inner(
                 root,
                 target,
@@ -1924,7 +1947,7 @@ fn collect_object_schema_properties_inner(
 
     if let Some(req) = obj.get("required").and_then(Value::as_array) {
         for name in req.iter().filter_map(Value::as_str) {
-            required.insert(name.to_owned());
+            required.insert(name);
         }
     }
 
@@ -1938,10 +1961,10 @@ fn collect_object_schema_properties_inner(
             {
                 continue;
             }
-            if let Some((_, existing)) = properties.iter_mut().find(|(k, _)| k == name) {
-                *existing = prop_schema.clone();
+            if let Some((_, existing)) = properties.iter_mut().find(|(k, _)| *k == name.as_str()) {
+                *existing = prop_schema;
             } else {
-                properties.push((name.clone(), prop_schema.clone()));
+                properties.push((name.as_str(), prop_schema));
             }
         }
     }
@@ -1971,26 +1994,20 @@ fn extract_schema_literal_sample(obj: &Map<String, Value>) -> Option<Value> {
         .cloned()
 }
 
-fn synthesize_composite_schema(
-    root: &Value,
-    obj: &Map<String, Value>,
+fn synthesize_composite_schema<'a>(
+    root: &'a Value,
+    obj: &'a Map<String, Value>,
     depth: usize,
-    visited: &mut Vec<String>,
-    for_request_body: bool,
+    visited: &mut Vec<&'a str>,
     external_ref_count: &mut usize,
 ) -> Option<Value> {
     if let Some(all_of) = obj.get("allOf").and_then(Value::as_array) {
         let mut merged = Map::new();
         let mut fallback: Option<Value> = None;
         for sub in all_of {
-            if let Some(val) = synthesize_schema_value(
-                root,
-                sub,
-                depth + 1,
-                visited,
-                for_request_body,
-                external_ref_count,
-            ) {
+            if let Some(val) =
+                synthesize_schema_value(root, sub, depth + 1, visited, external_ref_count)
+            {
                 match val {
                     Value::Object(map) => {
                         for (k, v) in map {
@@ -2022,7 +2039,6 @@ fn synthesize_composite_schema(
                     branch,
                     depth + 1,
                     visited,
-                    for_request_body,
                     external_ref_count,
                 );
             }
@@ -2032,18 +2048,27 @@ fn synthesize_composite_schema(
     None
 }
 
-fn synthesize_schema_value(
-    root: &Value,
-    schema: &Value,
+fn synthesize_schema_value<'a>(
+    root: &'a Value,
+    schema: &'a Value,
     depth: usize,
-    visited: &mut Vec<String>,
-    for_request_body: bool,
+    visited: &mut Vec<&'a str>,
+    external_ref_count: &mut usize,
+) -> Option<Value> {
+    let obj = schema.as_object()?;
+    synthesize_schema_object(root, obj, depth, visited, external_ref_count)
+}
+
+fn synthesize_schema_object<'a>(
+    root: &'a Value,
+    obj: &'a Map<String, Value>,
+    depth: usize,
+    visited: &mut Vec<&'a str>,
     external_ref_count: &mut usize,
 ) -> Option<Value> {
     if depth >= SPEC_SCHEMA_MAX_DEPTH {
         return None;
     }
-    let obj = schema.as_object()?;
 
     if let Some(literal) = extract_schema_literal_sample(obj) {
         return Some(literal);
@@ -2054,55 +2079,34 @@ fn synthesize_schema_value(
             *external_ref_count += 1;
             return None;
         }
-        if visited.iter().any(|seen| seen == ref_str) {
+        if visited.contains(&ref_str) {
             return None;
         }
         let target = resolve_local_ref(root, ref_str)?;
-        visited.push(ref_str.to_owned());
-        let resolved = synthesize_schema_value(
-            root,
-            target,
-            depth + 1,
-            visited,
-            for_request_body,
-            external_ref_count,
-        );
+        visited.push(ref_str);
+        let resolved =
+            synthesize_schema_value(root, target, depth + 1, visited, external_ref_count);
         visited.pop();
         return resolved;
     }
 
-    if let Some(composite) = synthesize_composite_schema(
-        root,
-        obj,
-        depth,
-        visited,
-        for_request_body,
-        external_ref_count,
-    ) {
+    if let Some(composite) =
+        synthesize_composite_schema(root, obj, depth, visited, external_ref_count)
+    {
         return Some(composite);
     }
 
-    synthesize_typed_schema(
-        root,
-        schema,
-        obj,
-        depth,
-        visited,
-        for_request_body,
-        external_ref_count,
-    )
+    synthesize_typed_schema(root, obj, depth, visited, external_ref_count)
 }
 
-fn synthesize_typed_schema(
-    root: &Value,
-    schema: &Value,
-    obj: &Map<String, Value>,
+fn synthesize_typed_schema<'a>(
+    root: &'a Value,
+    obj: &'a Map<String, Value>,
     depth: usize,
-    visited: &mut Vec<String>,
-    for_request_body: bool,
+    visited: &mut Vec<&'a str>,
     external_ref_count: &mut usize,
 ) -> Option<Value> {
-    let primary_type = schema_primary_type(schema).or_else(|| {
+    let primary_type = schema_primary_type_object(obj).or_else(|| {
         if obj.contains_key("properties") || obj.contains_key("additionalProperties") {
             Some("object")
         } else if obj.contains_key("items") || obj.contains_key("prefixItems") {
@@ -2117,12 +2121,11 @@ fn synthesize_typed_schema(
             let mut result = Map::new();
             if let Some(props) = obj.get("properties").and_then(Value::as_object) {
                 for (name, prop_schema) in props {
-                    if for_request_body
-                        && prop_schema
-                            .as_object()
-                            .and_then(|p| p.get("readOnly"))
-                            .and_then(Value::as_bool)
-                            == Some(true)
+                    if prop_schema
+                        .as_object()
+                        .and_then(|p| p.get("readOnly"))
+                        .and_then(Value::as_bool)
+                        == Some(true)
                     {
                         continue;
                     }
@@ -2131,7 +2134,6 @@ fn synthesize_typed_schema(
                         prop_schema,
                         depth + 1,
                         visited,
-                        for_request_body,
                         external_ref_count,
                     )
                     .unwrap_or(Value::Null);
@@ -2155,7 +2157,6 @@ fn synthesize_typed_schema(
                     item_schema,
                     depth + 1,
                     visited,
-                    for_request_body,
                     external_ref_count,
                 )
             {
@@ -2198,7 +2199,10 @@ fn synthesize_typed_schema(
 }
 
 fn schema_primary_type(schema: &Value) -> Option<&str> {
-    let obj = schema.as_object()?;
+    schema_primary_type_object(schema.as_object()?)
+}
+
+fn schema_primary_type_object(obj: &Map<String, Value>) -> Option<&str> {
     match obj.get("type") {
         Some(Value::String(kind)) => Some(kind.as_str()),
         // OpenAPI 3.1 / JSON Schema 2020-12 type arrays e.g. `["string", "null"]`.
@@ -2297,7 +2301,7 @@ fn normalize_export_path(path: &str) -> String {
 
 fn extract_path_template_params(path: &str) -> Vec<String> {
     let mut names = Vec::new();
-    let mut chars = path.chars().peekable();
+    let mut chars = path.chars();
     while let Some(ch) = chars.next() {
         if ch == '{' {
             let mut name = String::new();
@@ -2320,7 +2324,7 @@ fn build_export_parameter(
     name: String,
     location: &str,
     required: bool,
-    values: Vec<String>,
+    mut values: Vec<String>,
 ) -> Value {
     let mut param = Map::new();
     param.insert("name".to_owned(), Value::String(name));
@@ -2330,8 +2334,10 @@ fn build_export_parameter(
     }
     if values.len() == 1 {
         param.insert("schema".to_owned(), json!({ "type": "string" }));
-        if !values[0].is_empty() {
-            param.insert("example".to_owned(), Value::String(values[0].clone()));
+        if let Some(only) = values.pop()
+            && !only.is_empty()
+        {
+            param.insert("example".to_owned(), Value::String(only));
         }
     } else {
         param.insert(
@@ -2443,7 +2449,7 @@ fn build_export_request_body(
         RequestBody::None => None,
         RequestBody::Json(source) => {
             let media_type = explicit_content_type
-                .filter(|ct| is_json_media_type(&ct.to_ascii_lowercase()))
+                .filter(|ct| is_json_media_type(ct))
                 .unwrap_or("application/json");
             let media_object = match serde_json::from_str::<Value>(source) {
                 Ok(parsed) => {
@@ -2467,7 +2473,7 @@ fn build_export_request_body(
         }
         RequestBody::Xml(source) => {
             let media_type = explicit_content_type
-                .filter(|ct| is_xml_media_type(&ct.to_ascii_lowercase()))
+                .filter(|ct| is_xml_media_type(ct))
                 .unwrap_or("application/xml");
             Some(json!({
                 "required": true,

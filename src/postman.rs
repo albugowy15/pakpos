@@ -228,7 +228,7 @@ fn import_request(
     item: &Map<String, Value>,
     value: &Value,
     source_directory: &Path,
-    imported: &mut ImportedCollection,
+    imported: &ImportedCollection,
 ) -> Result<Option<CollectionRequest>, PostmanError> {
     let Some(request) = value.as_object() else {
         return Ok(None);
@@ -403,21 +403,21 @@ fn import_body(body: Option<&Value>, headers: &[KeyValue], source_directory: &Pa
             let language_is_xml =
                 language.is_some_and(|language| language.eq_ignore_ascii_case("xml"));
             let content_type = headers.iter().find_map(|header| {
-                (header.enabled && header.name.eq_ignore_ascii_case("content-type")).then(|| {
-                    header
-                        .value
-                        .split(';')
-                        .next()
-                        .unwrap_or_default()
-                        .trim()
-                        .to_ascii_lowercase()
-                })
+                (header.enabled && header.name.eq_ignore_ascii_case("content-type"))
+                    .then(|| header.value.split(';').next().unwrap_or_default().trim())
             });
-            let content_type_is_json = content_type
-                .as_deref()
-                .is_some_and(|value| value == "application/json" || value.ends_with("+json"));
-            let content_type_is_xml = content_type.as_deref().is_some_and(|value| {
-                value == "application/xml" || value == "text/xml" || value.ends_with("+xml")
+            let content_type_is_json = content_type.is_some_and(|value| {
+                value.eq_ignore_ascii_case("application/json")
+                    || value
+                        .get(value.len().saturating_sub(5)..)
+                        .is_some_and(|suffix| suffix.eq_ignore_ascii_case("+json"))
+            });
+            let content_type_is_xml = content_type.is_some_and(|value| {
+                value.eq_ignore_ascii_case("application/xml")
+                    || value.eq_ignore_ascii_case("text/xml")
+                    || value
+                        .get(value.len().saturating_sub(4)..)
+                        .is_some_and(|suffix| suffix.eq_ignore_ascii_case("+xml"))
             });
             if language_is_json
                 || content_type_is_json
@@ -440,7 +440,7 @@ fn import_body(body: Option<&Value>, headers: &[KeyValue], source_directory: &Pa
                 .and_then(Value::as_array)
                 .map_or_else(Vec::new, |fields| import_formdata(fields, source_directory)),
         ),
-        Some(mode) if mode != "none" => RequestBody::None,
+        // Unsupported Postman body modes (e.g. graphql, file) fall back to None.
         _ => RequestBody::None,
     }
 }
@@ -563,6 +563,10 @@ fn export_formdata(field: &MultipartField, destination_directory: &Path) -> Valu
 }
 
 fn export_url(request: &Request) -> Value {
+    let has_request_params = request.params.iter().any(|param| !param.is_blank_param());
+    if !has_request_params && !request.url.contains('?') {
+        return Value::String(request.url.clone());
+    }
     let (base_url, mut query_params) = split_url_and_query_params(&request.url);
     query_params.extend(
         request
@@ -663,10 +667,10 @@ fn export_key_value(item: &KeyValue) -> Value {
 
 #[cfg(test)]
 mod tests {
-    use crate::models::Method;
     use std::{path::PathBuf, sync::Arc};
 
     use super::*;
+    use crate::models::Method;
 
     #[test]
     fn imports_nested_folders_as_one_flat_request_list() {

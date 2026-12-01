@@ -28,13 +28,15 @@ use reqwest::{
 use thiserror::Error;
 use tokio::sync::oneshot;
 
-use crate::config::{
-    DEFAULT_ACCEPT, DEFAULT_ACCEPT_ENCODING, DEFAULT_USER_AGENT, REQUEST_TIMEOUT,
-    SPEC_IMPORT_MAX_BYTES, SPEC_URL_MAX_REDIRECTS,
-};
-use crate::models::{MultipartValue, Request, RequestBody, ValidationError};
-use crate::response::{ResponseBodyCollector, system_download_directory};
 pub use crate::response::{ResponseData, ResponseHeader, ResponseInfo};
+use crate::{
+    config::{
+        DEFAULT_ACCEPT, DEFAULT_ACCEPT_ENCODING, DEFAULT_USER_AGENT, REQUEST_TIMEOUT,
+        SPEC_IMPORT_MAX_BYTES, SPEC_URL_MAX_REDIRECTS,
+    },
+    models::{MultipartValue, Request, RequestBody, ValidationError},
+    response::{DownloadDirectoryError, ResponseBodyCollector, system_download_directory},
+};
 
 /// Errors produced while validating, building, or executing an HTTP request.
 #[derive(Debug, Error)]
@@ -103,7 +105,7 @@ pub async fn execute(
 pub async fn execute_with_download_directory(
     request: Request,
     cancel: oneshot::Receiver<()>,
-    download_directory: Result<PathBuf, String>,
+    download_directory: Result<PathBuf, DownloadDirectoryError>,
 ) -> Result<ResponseData, RequestError> {
     tokio::select! {
         _ = cancel => Err(RequestError::Cancelled),
@@ -122,7 +124,7 @@ fn ensure_tls_crypto_provider() {
 
 async fn execute_inner(
     request: Request,
-    download_directory: Result<PathBuf, String>,
+    download_directory: Result<PathBuf, DownloadDirectoryError>,
 ) -> Result<ResponseData, RequestError> {
     let request = request.validated()?;
     ensure_tls_crypto_provider();
@@ -178,7 +180,7 @@ async fn build_outbound_request(
         })?;
         let value =
             HeaderValue::from_str(&header.value).map_err(|error| RequestError::InvalidHeader {
-                name: header.name.clone(),
+                name: header.name,
                 reason: error.to_string(),
             })?;
         headers.append(name, value);
@@ -229,7 +231,7 @@ async fn read_response_data(
     sent_at_unix_ms: Option<i64>,
     request_url: String,
     request_headers: Vec<ResponseHeader>,
-    download_directory: Result<PathBuf, String>,
+    download_directory: Result<PathBuf, DownloadDirectoryError>,
 ) -> Result<ResponseData, RequestError> {
     let status = response.status();
     let remote_addr = response.remote_addr().map(|addr| addr.to_string());
@@ -284,13 +286,11 @@ async fn read_response_data(
 }
 
 fn collect_sent_request_headers(headers: &HeaderMap) -> Vec<ResponseHeader> {
-    let mut collected: Vec<ResponseHeader> = headers
-        .iter()
-        .map(|(name, value)| ResponseHeader {
-            name: name.as_str().to_owned(),
-            value: String::from_utf8_lossy(value.as_bytes()).into_owned(),
-        })
-        .collect();
+    let mut collected = Vec::with_capacity(headers.len() + 3);
+    collected.extend(headers.iter().map(|(name, value)| ResponseHeader {
+        name: name.as_str().to_owned(),
+        value: String::from_utf8_lossy(value.as_bytes()).into_owned(),
+    }));
 
     if !headers.contains_key(USER_AGENT) {
         collected.push(ResponseHeader {
@@ -475,7 +475,11 @@ async fn fetch_spec_text_inner(
     }
 
     let final_url = response.url().clone();
-    let mut bytes = Vec::new();
+    let initial_capacity = response
+        .content_length()
+        .and_then(|len| usize::try_from(len).ok())
+        .map_or(0, |len| len.min(max_bytes).min(1024 * 1024));
+    let mut bytes = Vec::with_capacity(initial_capacity);
     while let Some(chunk) = response.chunk().await? {
         if bytes.len().saturating_add(chunk.len()) > max_bytes {
             return Err(SpecFetchError::TooLarge {
@@ -492,14 +496,17 @@ async fn fetch_spec_text_inner(
 #[cfg(test)]
 mod tests {
     use std::{
+        assert_matches,
         io::{Read, Write},
         net::TcpListener,
         sync::mpsc,
     };
 
     use super::*;
-    use crate::models::{KeyValue, Method, Request, RequestBody};
-    use crate::response::{ResponseBody, ResponseTextKind};
+    use crate::{
+        models::{KeyValue, Method, Request, RequestBody},
+        response::{ResponseBody, ResponseTextKind},
+    };
 
     fn response(preview: &[u8], content_type: Option<&str>) -> ResponseData {
         let kind = if content_type
@@ -553,10 +560,7 @@ mod tests {
         let error = execute(Request::default(), cancel_receiver)
             .await
             .unwrap_err();
-        assert!(matches!(
-            error,
-            RequestError::Validation(ValidationError::MissingUrl)
-        ));
+        assert_matches!(error, RequestError::Validation(ValidationError::MissingUrl));
     }
 
     #[tokio::test]
@@ -939,10 +943,10 @@ mod tests {
     #[tokio::test]
     async fn fetch_spec_text_rejects_bad_scheme_http_errors_and_oversized_bodies() {
         let (_cancel_tx, cancel_rx) = oneshot::channel();
-        assert!(matches!(
+        assert_matches!(
             fetch_spec_text("file:///etc/passwd", cancel_rx).await,
             Err(SpecFetchError::UnsupportedScheme(_))
-        ));
+        );
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
@@ -975,16 +979,16 @@ mod tests {
         });
 
         let (_tx1, rx1) = oneshot::channel();
-        assert!(matches!(
+        assert_matches!(
             fetch_spec_text(&format!("http://{address}/missing"), rx1).await,
             Err(SpecFetchError::HttpStatus { status: 404, .. })
-        ));
+        );
 
         let (_tx2, rx2) = oneshot::channel();
-        assert!(matches!(
+        assert_matches!(
             fetch_spec_text_with_limit(&format!("http://{address}/big"), rx2, 64).await,
             Err(SpecFetchError::TooLarge { limit_bytes: 64 })
-        ));
+        );
 
         server.join().unwrap();
     }
@@ -1164,10 +1168,10 @@ mod tests {
             body: RequestBody::None,
         };
         let (_tx3, rx3) = oneshot::channel();
-        assert!(matches!(
+        assert_matches!(
             execute(blocked_request, rx3).await,
             Err(RequestError::Validation(ValidationError::ManualUserAgent))
-        ));
+        );
     }
 
     #[tokio::test]

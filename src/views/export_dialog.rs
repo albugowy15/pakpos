@@ -26,7 +26,7 @@ pub(crate) struct ExportCollectionDialogView {
 }
 
 impl ExportCollectionDialogView {
-    pub(crate) fn new(collection_name: String, request_count: usize) -> Self {
+    pub(crate) const fn new(collection_name: String, request_count: usize) -> Self {
         Self {
             collection_name,
             request_count,
@@ -35,11 +35,11 @@ impl ExportCollectionDialogView {
         }
     }
 
-    pub(crate) fn format(&self) -> ExportFormat {
+    pub(crate) const fn format(&self) -> ExportFormat {
         self.format
     }
 
-    pub(crate) fn effective_encoding(&self) -> TextEncoding {
+    pub(crate) const fn effective_encoding(&self) -> TextEncoding {
         self.format.effective_encoding(self.encoding)
     }
 
@@ -88,7 +88,7 @@ impl ExportCollectionDialogView {
                         });
                     }
                 })
-                .children(ExportFormat::ALL.into_iter().map(|format| {
+                .children(ExportFormat::ALL.iter().copied().map(|format| {
                     Radio::new(format.label()).label(format.label()).child(
                         div()
                             .text_xs()

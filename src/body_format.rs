@@ -74,7 +74,7 @@ fn format_xml(text: &str, indent_width: usize) -> Result<String, FormatError> {
         output.push_str(prefix);
         output.push('\n');
     }
-    format_xml_node(root, text, &" ".repeat(indent_width), 0, &mut output)?;
+    format_xml_node(root, text, indent_width, 0, &mut output)?;
     let suffix = text[range.end..].trim();
     if !suffix.is_empty() {
         output.push('\n');
@@ -86,7 +86,7 @@ fn format_xml(text: &str, indent_width: usize) -> Result<String, FormatError> {
 fn format_xml_node(
     node: roxmltree::Node<'_, '_>,
     text: &str,
-    indent: &str,
+    indent_width: usize,
     depth: usize,
     output: &mut String,
 ) -> Result<(), FormatError> {
@@ -150,31 +150,31 @@ fn format_xml_node(
 
     output.push_str(&text[range.start..opening_end]);
     for child in children {
-        append_indent(output, indent, depth + 1);
+        append_indent(output, indent_width, depth + 1);
         if child.is_element() {
-            format_xml_node(child, text, indent, depth + 1, output)?;
+            format_xml_node(child, text, indent_width, depth + 1, output)?;
         } else {
             output.push_str(&text[child.range()]);
         }
     }
-    append_indent(output, indent, depth);
+    append_indent(output, indent_width, depth);
     output.push_str(&text[closing_start..range.end]);
     Ok(())
 }
 
-fn is_xml_space(character: char) -> bool {
+const fn is_xml_space(character: char) -> bool {
     matches!(character, ' ' | '\t' | '\r' | '\n')
 }
 
-fn append_indent(output: &mut String, indent: &str, depth: usize) {
+fn append_indent(output: &mut String, indent_width: usize, depth: usize) {
     output.push('\n');
-    for _ in 0..depth {
-        output.push_str(indent);
-    }
+    output.extend(std::iter::repeat_n(' ', depth.saturating_mul(indent_width)));
 }
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
 
     #[test]
@@ -213,14 +213,14 @@ mod tests {
             format_body("<root><child/></root>", BodyFormat::Auto, 4).unwrap(),
             "<root>\n    <child/>\n</root>"
         );
-        assert!(matches!(
+        assert_matches!(
             format_body("arbitrary plain text", BodyFormat::Auto, 2),
             Err(FormatError::UnsupportedText)
-        ));
-        assert!(matches!(
+        );
+        assert_matches!(
             format_body("<root><broken></root>", BodyFormat::Auto, 2),
             Err(FormatError::Xml(_))
-        ));
+        );
     }
 
     #[test]
@@ -233,11 +233,9 @@ mod tests {
             "<root a='1' a='2'/>",
             "<root>&unknown;</root>",
         ] {
-            assert!(
-                matches!(
-                    format_body(text, BodyFormat::Xml, 2),
-                    Err(FormatError::Xml(_))
-                ),
+            assert_matches!(
+                format_body(text, BodyFormat::Xml, 2),
+                Err(FormatError::Xml(_)),
                 "accepted {text:?}"
             );
         }
@@ -246,9 +244,9 @@ mod tests {
             "<e>".repeat(XML_FORMAT_MAX_DEPTH),
             "</e>".repeat(XML_FORMAT_MAX_DEPTH)
         );
-        assert!(matches!(
+        assert_matches!(
             format_body(&input, BodyFormat::Xml, 2),
             Err(FormatError::XmlNestingLimit)
-        ));
+        );
     }
 }

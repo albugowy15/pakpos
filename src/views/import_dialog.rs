@@ -56,7 +56,7 @@ pub(crate) enum ImportSourceTab {
 }
 
 impl ImportSourceTab {
-    fn index(self) -> usize {
+    const fn index(self) -> usize {
         match self {
             Self::File => 0,
             Self::Url => 1,
@@ -64,7 +64,7 @@ impl ImportSourceTab {
         }
     }
 
-    fn from_index(index: usize) -> Self {
+    const fn from_index(index: usize) -> Self {
         match index {
             1 => Self::Url,
             2 => Self::Paste,
@@ -284,7 +284,7 @@ impl ImportCollectionDialogView {
         }
     }
 
-    pub(crate) fn browse_file(window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn browse_file(window: &Window, cx: &Context<Self>) {
         prompt_single_file(
             "Select Collection or API Specification",
             window,
@@ -295,7 +295,7 @@ impl ImportCollectionDialogView {
         );
     }
 
-    pub(crate) fn load_file(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn load_file(&mut self, path: PathBuf, window: &Window, cx: &mut Context<Self>) {
         self.cancel_active_op(cx);
         self.paste_debounce_task = None;
         self.active_tab = ImportSourceTab::File;
@@ -339,7 +339,7 @@ impl ImportCollectionDialogView {
         });
     }
 
-    pub(crate) fn fetch_url(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn fetch_url(&mut self, window: &Window, cx: &mut Context<Self>) {
         let raw_url = self.url_input.read(cx).value().trim().to_owned();
         if raw_url.is_empty() {
             self.error_message = Some("Enter an HTTP or HTTPS specification URL.".into());
@@ -413,12 +413,11 @@ impl ImportCollectionDialogView {
         self.inspect_pasted_now(window, cx);
     }
 
-    fn schedule_paste_inspect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn schedule_paste_inspect(&mut self, window: &Window, cx: &mut Context<Self>) {
         if self.active_tab != ImportSourceTab::Paste {
             return;
         }
-        let text = self.paste_input.read(cx).value().to_string();
-        if text.trim().is_empty() {
+        if self.paste_input.read(cx).value().trim().is_empty() {
             self.paste_debounce_task = None;
             self.cancel_active_op(cx);
             self.error_message = None;
@@ -437,19 +436,26 @@ impl ImportCollectionDialogView {
         }));
     }
 
-    pub(crate) fn inspect_pasted_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn inspect_pasted_now(&mut self, window: &Window, cx: &mut Context<Self>) {
         if self.active_tab != ImportSourceTab::Paste {
             return;
         }
         self.paste_debounce_task = None;
-        let text = self.paste_input.read(cx).value().to_string();
-        if text.trim().is_empty() {
+        let text = {
+            let value = self.paste_input.read(cx).value();
+            if value.trim().is_empty() {
+                None
+            } else {
+                Some(value.to_string())
+            }
+        };
+        let Some(text) = text else {
             self.cancel_active_op(cx);
             self.error_message = None;
             self.parsed_spec = None;
             cx.notify();
             return;
-        }
+        };
 
         self.cancel_active_op(cx);
         let bg = cx.background_executor().spawn(async move {
@@ -485,19 +491,19 @@ impl ImportCollectionDialogView {
                 let preview = spec.preview();
                 let default_name = preview.default_collection_name.clone();
                 let is_openapi = preview.format.is_openapi_family();
-                let default_base_url = preview.default_base_url.clone();
-                let server_choices: Vec<ServerOptionChoice> = preview
-                    .servers
-                    .iter()
-                    .cloned()
-                    .map(ServerOptionChoice)
-                    .collect();
-                let first_server = preview.servers.first().map(|s| s.url.clone());
 
                 self.collection_name_input.update(cx, |input, cx| {
                     input.set_value(default_name, window, cx);
                 });
                 if is_openapi {
+                    let default_base_url = preview.default_base_url.clone();
+                    let server_choices: Vec<ServerOptionChoice> = preview
+                        .servers
+                        .iter()
+                        .cloned()
+                        .map(ServerOptionChoice)
+                        .collect();
+                    let first_server = preview.servers.first().map(|s| s.url.clone());
                     self.base_url_input.update(cx, |input, cx| {
                         input.set_value(default_base_url, window, cx);
                     });
@@ -521,28 +527,28 @@ impl ImportCollectionDialogView {
     }
 
     #[cfg(test)]
-    pub(crate) fn url_input(&self) -> &Entity<InputState> {
+    pub(crate) const fn url_input(&self) -> &Entity<InputState> {
         &self.url_input
     }
 
     #[cfg(test)]
-    pub(crate) fn paste_input(&self) -> &Entity<TextareaState> {
+    pub(crate) const fn paste_input(&self) -> &Entity<TextareaState> {
         &self.paste_input
     }
 
     #[cfg(test)]
-    pub(crate) fn collection_name_input(&self) -> &Entity<InputState> {
+    pub(crate) const fn collection_name_input(&self) -> &Entity<InputState> {
         &self.collection_name_input
     }
 
     #[cfg(test)]
-    pub(crate) fn base_url_input(&self) -> &Entity<InputState> {
+    pub(crate) const fn base_url_input(&self) -> &Entity<InputState> {
         &self.base_url_input
     }
 
     #[cfg(test)]
-    pub(crate) fn parsed_spec(&self) -> Option<&Arc<ParsedSpec>> {
-        self.parsed_spec.as_ref()
+    pub(crate) fn parsed_spec(&self) -> Option<&ParsedSpec> {
+        self.parsed_spec.as_deref()
     }
 
     #[cfg(test)]
@@ -551,7 +557,7 @@ impl ImportCollectionDialogView {
     }
 
     #[cfg(test)]
-    pub(crate) fn is_loading(&self) -> bool {
+    pub(crate) const fn is_loading(&self) -> bool {
         self.loading_message.is_some()
     }
 }

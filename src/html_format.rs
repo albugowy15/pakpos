@@ -93,7 +93,9 @@ pub(crate) fn format_html(text: &str) -> Option<String> {
                 }
                 output.push_str(raw);
             }
-            Token::String(_) | Token::Error(_) => unreachable!(),
+            Token::String(_) | Token::Error(_) => {
+                unreachable!("string and error tokens are skipped above")
+            }
         }
         cursor = span.end;
         if output.len() > RESPONSE_PREVIEW_LIMIT {
@@ -138,7 +140,7 @@ fn close_optional_elements(elements: &mut Vec<Element>, name: &[u8]) {
     }
 }
 
-fn is_preserved(name: &[u8]) -> bool {
+const fn is_preserved(name: &[u8]) -> bool {
     matches!(
         name,
         b"script"
@@ -154,7 +156,7 @@ fn is_preserved(name: &[u8]) -> bool {
     )
 }
 
-fn is_void(name: &[u8]) -> bool {
+const fn is_void(name: &[u8]) -> bool {
     matches!(
         name,
         b"area"
@@ -174,7 +176,7 @@ fn is_void(name: &[u8]) -> bool {
     )
 }
 
-fn is_block(name: &[u8]) -> bool {
+const fn is_block(name: &[u8]) -> bool {
     matches!(
         name,
         b"html"

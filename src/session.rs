@@ -98,7 +98,7 @@ pub struct CollectionSession {
 impl CollectionSession {
     /// Creates an empty session for a newly created collection.
     #[must_use]
-    pub fn empty(summary: CollectionSummary) -> Self {
+    pub const fn empty(summary: CollectionSummary) -> Self {
         Self {
             summary,
             requests: Vec::new(),
@@ -130,13 +130,13 @@ impl CollectionSession {
 
     /// Returns the open collection's metadata summary.
     #[must_use]
-    pub fn summary(&self) -> &CollectionSummary {
+    pub const fn summary(&self) -> &CollectionSummary {
         &self.summary
     }
 
     /// Returns the UUID of the currently selected request, if any.
     #[must_use]
-    pub fn active_request(&self) -> Option<Uuid> {
+    pub const fn active_request(&self) -> Option<Uuid> {
         self.active_request
     }
 
@@ -170,7 +170,7 @@ impl CollectionSession {
         self.requests
             .iter()
             .find(|entry| entry.summary.id == request_id)
-            .and_then(|entry| entry.request.clone())
+            .and_then(|entry| entry.request.as_ref().map(Arc::clone))
     }
 
     /// Returns the summary and optionally loaded request details for `request_id`.
@@ -182,7 +182,12 @@ impl CollectionSession {
         self.requests
             .iter()
             .find(|request| request.summary.id == request_id)
-            .map(|request| (request.summary.clone(), request.request.clone()))
+            .map(|request| {
+                (
+                    request.summary.clone(),
+                    request.request.as_ref().map(Arc::clone),
+                )
+            })
     }
 
     /// Iterates over lightweight sidebar entries for all requests in collection order.
@@ -209,22 +214,23 @@ impl CollectionSession {
         let Some(active_id) = self.active_request else {
             return;
         };
-        if let Some(entry) = self
+        let Some(entry) = self
             .requests
             .iter_mut()
             .find(|entry| entry.summary.id == active_id)
-        {
-            // Reuse the saved allocation when an edit is reverted, and keep the
-            // existing allocation when the view captures an unchanged editor.
-            entry.summary.method = request.method.clone();
-            if entry.request.as_deref() == Some(&request) {
-                return;
-            }
-            entry.request = Some(match &entry.saved_request {
-                Some(saved) if **saved == request => Arc::clone(saved),
-                _ => Arc::new(request),
-            });
+        else {
+            return;
+        };
+        // Reuse the saved allocation when an edit is reverted, and keep the
+        // existing allocation when the view captures an unchanged editor.
+        entry.summary.method = request.method.clone();
+        if entry.request.as_deref() == Some(&request) {
+            return;
         }
+        entry.request = Some(match &entry.saved_request {
+            Some(saved) if **saved == request => Arc::clone(saved),
+            _ => Arc::new(request),
+        });
     }
 
     /// Selects `request_id`, evicts clean inactive details, and reports whether its details are loaded.
@@ -256,7 +262,7 @@ impl CollectionSession {
         }
         request.summary.method = loaded.request.method.clone();
         request.saved_summary = Some(loaded.summary);
-        request.request = Some(loaded.request.clone());
+        request.request = Some(Arc::clone(&loaded.request));
         request.saved_request = Some(loaded.request);
         true
     }
@@ -272,8 +278,16 @@ impl CollectionSession {
             .requests
             .iter_mut()
             .find(|entry| entry.summary.id == request_id)?;
-        let mut updated = (**entry.request.as_ref()?).clone();
-        updated.body = body;
+        let existing = entry.request.as_deref()?;
+        // Build the replacement request directly so switching away from a large
+        // body never clones the outgoing payload just to overwrite it.
+        let updated = Request {
+            method: existing.method.clone(),
+            url: existing.url.clone(),
+            params: existing.params.clone(),
+            headers: existing.headers.clone(),
+            body,
+        };
         let shared = Arc::new(updated);
         entry.request = Some(Arc::clone(&shared));
         entry.saved_request = Some(Arc::clone(&shared));
@@ -380,7 +394,7 @@ impl CollectionSession {
             .filter_map(|request| {
                 Some(CollectionRequest {
                     summary: request.summary.clone(),
-                    request: request.request.clone()?,
+                    request: request.request.as_ref().map(Arc::clone)?,
                 })
             })
             .collect();

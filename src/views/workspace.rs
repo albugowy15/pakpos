@@ -107,8 +107,8 @@ impl WorkspaceView {
         let focus_handle = cx.focus_handle();
 
         let weak = cx.entity().downgrade();
-        window.on_window_should_close(cx, move |window, cx| {
-            weak.update(cx, |this, cx| this.handle_window_close(window, cx))
+        window.on_window_should_close(cx, move |_window, cx| {
+            weak.update(cx, |this, cx| this.handle_window_close(cx))
                 .unwrap_or(true)
         });
 
@@ -144,7 +144,7 @@ impl WorkspaceView {
         sidebar: &Entity<SidebarView>,
         request_pane: &Entity<RequestPaneView>,
         root_split_state: &Entity<ResizableState>,
-        window: &mut Window,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Vec<Subscription> {
         vec![
@@ -197,13 +197,13 @@ impl WorkspaceView {
     }
 
     fn handle_header_event(
-        &mut self,
+        &self,
         event: &HeaderEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         match event {
-            HeaderEvent::NewCollection => self.trigger_new_collection(window, cx),
+            HeaderEvent::NewCollection => self.trigger_new_collection(cx),
             HeaderEvent::ImportCollection => {
                 let _ = Self::open_import_collection(window, cx);
             }
@@ -221,7 +221,7 @@ impl WorkspaceView {
                 });
             }
             HeaderEvent::CloseWindow => {
-                if self.handle_window_close(window, cx) {
+                if self.handle_window_close(cx) {
                     window.remove_window();
                 }
             }
@@ -229,7 +229,7 @@ impl WorkspaceView {
     }
 
     fn handle_sidebar_event(
-        &mut self,
+        &self,
         event: &SidebarEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -260,7 +260,7 @@ impl WorkspaceView {
     }
 
     fn handle_request_pane_event(
-        &mut self,
+        &self,
         event: &RequestPaneEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -300,7 +300,7 @@ impl WorkspaceView {
             .map(|_| self.request_pane.read(cx).collect_request(cx))
     }
 
-    fn handle_window_close(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> bool {
+    fn handle_window_close(&self, cx: &mut Context<Self>) -> bool {
         if self.allow_close {
             self.store.update(cx, WorkspaceStore::cancel_request);
             return true;
@@ -321,35 +321,35 @@ impl WorkspaceView {
         !needs_flush
     }
 
-    fn trigger_send(&mut self, cx: &mut Context<Self>) {
+    fn trigger_send(&self, cx: &mut Context<Self>) {
         let request = self.request_pane.read(cx).collect_request(cx);
         self.store.update(cx, |store, cx| {
             store.send_request(request, cx);
         });
     }
 
-    fn trigger_new_collection(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    fn trigger_new_collection(&self, cx: &mut Context<Self>) {
         let active = self.capture_editor_if_active(cx);
         self.store.update(cx, |store, cx| {
             store.flush_and_transition(active, PendingTransition::CreateCollection, cx);
         });
     }
 
-    fn trigger_new_request(&mut self, cx: &mut Context<Self>) {
+    fn trigger_new_request(&self, cx: &mut Context<Self>) {
         let active = self.capture_editor_if_active(cx);
         self.store.update(cx, |store, cx| {
             store.add_request(active, cx);
         });
     }
 
-    fn trigger_copy_curl(&mut self, cx: &mut Context<Self>) {
+    fn trigger_copy_curl(&self, cx: &mut Context<Self>) {
         let request = self.request_pane.read(cx).collect_request(cx);
         self.store.update(cx, |_, cx| {
             WorkspaceStore::export_current_as_curl(&request, cx);
         });
     }
 
-    fn trigger_paste_curl(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn trigger_paste_curl(&self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
             push_toast(window, cx, "The clipboard has no text.", true);
             return;
@@ -383,7 +383,7 @@ impl WorkspaceView {
     }
 
     fn open_export_collection(
-        &mut self,
+        &self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Entity<crate::views::export_dialog::ExportCollectionDialogView>> {
@@ -422,19 +422,14 @@ impl WorkspaceView {
         ))
     }
 
-    fn open_create_collection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_create_collection(&self, window: &mut Window, cx: &mut Context<Self>) {
         let store = self.store.clone();
         open_create_collection_dialog(window, cx, move |name, _, cx| {
             store.update(cx, |store, cx| store.create_collection(&name, cx));
         });
     }
 
-    fn open_rename_request(
-        &mut self,
-        request_id: Uuid,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn open_rename_request(&self, request_id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
         let Some(current_name) = self
             .store
             .read(cx)
@@ -451,12 +446,7 @@ impl WorkspaceView {
         });
     }
 
-    fn open_delete_request(
-        &mut self,
-        request_id: Uuid,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn open_delete_request(&self, request_id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
         let Some(request_name) = self
             .store
             .read(cx)
@@ -477,27 +467,27 @@ impl WorkspaceView {
     }
 
     #[cfg(test)]
-    pub(crate) fn store(&self) -> &Entity<WorkspaceStore> {
+    pub(crate) const fn store(&self) -> &Entity<WorkspaceStore> {
         &self.store
     }
 
     #[cfg(test)]
-    pub(crate) fn header(&self) -> &Entity<HeaderBarView> {
+    pub(crate) const fn header(&self) -> &Entity<HeaderBarView> {
         &self.header
     }
 
     #[cfg(test)]
-    pub(crate) fn sidebar(&self) -> &Entity<SidebarView> {
+    pub(crate) const fn sidebar(&self) -> &Entity<SidebarView> {
         &self.sidebar
     }
 
     #[cfg(test)]
-    pub(crate) fn request_pane(&self) -> &Entity<RequestPaneView> {
+    pub(crate) const fn request_pane(&self) -> &Entity<RequestPaneView> {
         &self.request_pane
     }
 
     #[cfg(test)]
-    pub(crate) fn response_pane(&self) -> &Entity<ResponsePaneView> {
+    pub(crate) const fn response_pane(&self) -> &Entity<ResponsePaneView> {
         &self.response_pane
     }
 
@@ -516,7 +506,7 @@ impl WorkspaceView {
 
     #[cfg(test)]
     pub(crate) fn open_export_collection_dialog_for_test(
-        &mut self,
+        &self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Entity<crate::views::export_dialog::ExportCollectionDialogView>> {
@@ -525,7 +515,7 @@ impl WorkspaceView {
 
     #[cfg(test)]
     pub(crate) fn open_rename_request_dialog_for_test(
-        &mut self,
+        &self,
         request_id: Uuid,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -535,7 +525,7 @@ impl WorkspaceView {
 
     #[cfg(test)]
     pub(crate) fn open_delete_request_dialog_for_test(
-        &mut self,
+        &self,
         request_id: Uuid,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -544,12 +534,8 @@ impl WorkspaceView {
     }
 
     #[cfg(test)]
-    pub(crate) fn request_close_for_test(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        self.handle_window_close(window, cx)
+    pub(crate) fn request_close_for_test(&self, cx: &mut Context<Self>) -> bool {
+        self.handle_window_close(cx)
     }
 }
 
@@ -607,7 +593,7 @@ impl Render for WorkspaceView {
             }))
             .on_action(cx.listener(|this, _: &NewCollection, window, cx| {
                 if !window.has_active_dialog(cx) {
-                    this.trigger_new_collection(window, cx);
+                    this.trigger_new_collection(cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &NewRequest, window, cx| {

@@ -4,6 +4,8 @@
 //! transactions, lazy reads, per-mode body persistence, cascading deletes,
 //! restart persistence, private file modes, and lossless Linux path storage.
 
+use std::assert_matches;
+
 use super::*;
 
 fn collection(name: &str) -> CollectionSummary {
@@ -170,7 +172,7 @@ fn stores_only_the_latest_text_response_and_cascades_on_request_delete() {
     assert_eq!(loaded.status, 201);
     assert_eq!(loaded.headers.len(), 1);
     assert_eq!(loaded.headers[0].name, "x-latest");
-    assert!(matches!(loaded.body, ResponseBody::Empty));
+    assert_matches!(loaded.body, ResponseBody::Empty);
 
     let downloaded = ResponseData {
         body: ResponseBody::Downloaded {
@@ -494,10 +496,10 @@ fn request_listing_does_not_deserialize_request_details() {
         store.list_requests(collection.id).unwrap(),
         vec![request.summary.clone()]
     );
-    assert!(matches!(
+    assert_matches!(
         store.load_request(request.summary.id),
         Err(StorageError::InvalidData { .. })
-    ));
+    );
 }
 
 #[test]
@@ -568,10 +570,10 @@ fn failed_save_rolls_back_all_changes() {
     let missing = RequestSummary::new(collection.id, "Orphan", 0, Method::GET);
     // Updating metadata for a missing request fails after the collection insert
     // and must roll back the entire transaction.
-    assert!(matches!(
+    assert_matches!(
         store.save_collection(&collection, std::slice::from_ref(&missing), &[], &[]),
         Err(StorageError::RequestNotFound(_))
-    ));
+    );
     assert_eq!(
         store.list_collections().unwrap(),
         Vec::<CollectionSummary>::new()
@@ -604,10 +606,10 @@ fn deletion_cascades_to_request_details() {
         store.list_requests(collection.id).unwrap(),
         Vec::<RequestSummary>::new()
     );
-    assert!(matches!(
+    assert_matches!(
         store.load_request(request.summary.id),
         Err(StorageError::RequestNotFound(_))
-    ));
+    );
 }
 
 #[test]
@@ -661,7 +663,7 @@ fn persists_across_reopen() {
         assert_eq!(loaded_response.reason, "No Content");
         assert_eq!(loaded_response.info, response.info);
         assert_eq!(loaded_response.request_headers, response.request_headers);
-        assert!(matches!(loaded_response.body, ResponseBody::Empty));
+        assert_matches!(loaded_response.body, ResponseBody::Empty);
     }
     fs::remove_file(path).unwrap();
 }

@@ -232,7 +232,9 @@ fn exported_openapi_30_and_31_validate_against_official_schemas_in_json_and_yaml
         match format {
             ExportFormat::OpenApi30 => assert_valid_openapi_30_schema(&parsed_doc),
             ExportFormat::OpenApi31 => assert_valid_openapi_31_schema(&parsed_doc),
-            ExportFormat::PostmanV21 => unreachable!(),
+            ExportFormat::PostmanV21 => {
+                unreachable!("loop only iterates over OpenAPI export formats")
+            }
         }
 
         let round_tripped = interchange::import_spec(
@@ -347,7 +349,9 @@ fn duplicate_operations_warn_and_still_satisfy_official_openapi_schemas() {
         match format {
             ExportFormat::OpenApi30 => assert_valid_openapi_30_schema(&doc),
             ExportFormat::OpenApi31 => assert_valid_openapi_31_schema(&doc),
-            ExportFormat::PostmanV21 => unreachable!(),
+            ExportFormat::PostmanV21 => {
+                unreachable!("loop only iterates over OpenAPI export formats")
+            }
         }
     }
 }

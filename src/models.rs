@@ -77,9 +77,18 @@ impl KeyValue {
         self.name.trim().is_empty() && self.value.is_empty()
     }
 
-    pub(crate) fn is_blank_field(&self) -> bool {
+    pub(crate) const fn is_blank_field(&self) -> bool {
         self.name.is_empty() && self.value.is_empty()
     }
+}
+
+/// Controls whether multipart file paths are checked against the local filesystem.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MultipartFileCheck {
+    /// Verify each enabled multipart file path exists, is a regular file, and can be opened.
+    VerifyOnDisk,
+    /// Skip disk checks (used when importing commands whose files may be reselected later).
+    SkipDiskCheck,
 }
 
 /// Discriminant identifying the active [`RequestBody`] mode.
@@ -187,19 +196,22 @@ pub struct DefaultHeader {
     pub overridden: bool,
 }
 
-/// Computes the default HTTP headers Pakpos will automatically send for a
-/// request with `body_mode`, marking overridable entries as `overridden` when
-/// an enabled user header already supplies that header name (case-insensitively).
+/// Computes the default HTTP headers Pakpos sends automatically for `body_mode`.
+///
+/// Overridable entries (`Accept`, `Accept-Encoding`, and static body
+/// `Content-Type`) are marked `overridden` when an enabled header name in
+/// `enabled_header_names` matches case-insensitively.
 #[must_use]
-pub fn default_headers<'a>(
+pub fn default_headers<S: AsRef<str>>(
     body_mode: BodyMode,
-    enabled_header_names: impl IntoIterator<Item = &'a str>,
+    enabled_header_names: impl IntoIterator<Item = S>,
 ) -> Vec<DefaultHeader> {
     let mut has_accept = false;
     let mut has_accept_encoding = false;
     let mut has_content_type = false;
 
     for name in enabled_header_names {
+        let name = name.as_ref();
         if name.trim().is_empty() {
             continue;
         }
@@ -386,7 +398,7 @@ impl Request {
     /// assert_eq!(validated.url, "https://example.com/items");
     /// ```
     pub fn validated(mut self) -> Result<Self, ValidationError> {
-        self.check(true)?;
+        self.check(MultipartFileCheck::VerifyOnDisk)?;
         // Trim in place so validating a large request does not clone its URL or
         // body merely to normalize the send-time representation.
         let start = self.url.len() - self.url.trim_start().len();
@@ -397,11 +409,17 @@ impl Request {
             .retain(|param| param.enabled && !param.is_blank_param());
         self.headers
             .retain(|header| header.enabled && !header.is_blank_header());
-        if let RequestBody::Multipart(fields) = &mut self.body {
-            fields.retain(|field| field.enabled && !field.is_blank());
-        }
-        if let RequestBody::FormUrlEncoded(fields) = &mut self.body {
-            fields.retain(|field| field.enabled && !field.is_blank_field());
+        match &mut self.body {
+            RequestBody::Multipart(fields) => {
+                fields.retain(|field| field.enabled && !field.is_blank());
+            }
+            RequestBody::FormUrlEncoded(fields) => {
+                fields.retain(|field| field.enabled && !field.is_blank_field());
+            }
+            RequestBody::None
+            | RequestBody::Json(_)
+            | RequestBody::Xml(_)
+            | RequestBody::Text(_) => {}
         }
         Ok(self)
     }
@@ -443,110 +461,131 @@ impl Request {
         Ok(Cow::Owned(parsed.into()))
     }
 
-    pub(crate) fn check(&self, validate_files: bool) -> Result<(), ValidationError> {
+    pub(crate) fn check(&self, file_check: MultipartFileCheck) -> Result<(), ValidationError> {
         if !SUPPORTED_METHODS.contains(&self.method) {
             return Err(ValidationError::UnsupportedMethod(self.method.to_string()));
         }
         parse_validated_url(self.url.trim())?;
+        validate_params(&self.params)?;
+        validate_headers(&self.headers)?;
+        validate_body(&self.body, &self.headers, file_check)
+    }
+}
 
-        for (index, param) in self.params.iter().enumerate() {
-            if param.is_blank_param() || !param.enabled {
-                continue;
-            }
-            let row = index + 1;
-            if param.name.trim().is_empty() {
-                return Err(ValidationError::MissingParamName { row });
-            }
+fn validate_params(params: &[KeyValue]) -> Result<(), ValidationError> {
+    for (index, param) in params.iter().enumerate() {
+        if param.is_blank_param() || !param.enabled {
+            continue;
         }
-
-        for (index, header) in self.headers.iter().enumerate() {
-            if header.is_blank_header() || !header.enabled {
-                continue;
-            }
-            let row = index + 1;
-            if header.name.trim().is_empty() {
-                return Err(ValidationError::MissingHeaderName { row });
-            }
-            if header.name.contains(['\r', '\n']) || header.value.contains(['\r', '\n']) {
-                return Err(ValidationError::HeaderContainsNewline { row });
-            }
-            HeaderName::from_bytes(header.name.as_bytes())
-                .map_err(|_| ValidationError::InvalidHeaderName { row })?;
-            HeaderValue::from_str(&header.value)
-                .map_err(|_| ValidationError::InvalidHeaderValue { row })?;
-            if header.name.eq_ignore_ascii_case("user-agent") {
-                return Err(ValidationError::ManualUserAgent);
-            }
+        let row = index + 1;
+        if param.name.trim().is_empty() {
+            return Err(ValidationError::MissingParamName { row });
         }
+    }
+    Ok(())
+}
 
-        match &self.body {
-            RequestBody::None
-            | RequestBody::Xml(_)
-            | RequestBody::FormUrlEncoded(_)
-            | RequestBody::Text(_) => {}
-            RequestBody::Json(text) => {
-                if text.trim().is_empty() {
-                    return Err(ValidationError::EmptyJsonBody);
+fn validate_headers(headers: &[KeyValue]) -> Result<(), ValidationError> {
+    for (index, header) in headers.iter().enumerate() {
+        if header.is_blank_header() || !header.enabled {
+            continue;
+        }
+        let row = index + 1;
+        if header.name.trim().is_empty() {
+            return Err(ValidationError::MissingHeaderName { row });
+        }
+        if header.name.contains(['\r', '\n']) || header.value.contains(['\r', '\n']) {
+            return Err(ValidationError::HeaderContainsNewline { row });
+        }
+        HeaderName::from_bytes(header.name.as_bytes())
+            .map_err(|_| ValidationError::InvalidHeaderName { row })?;
+        HeaderValue::from_str(&header.value)
+            .map_err(|_| ValidationError::InvalidHeaderValue { row })?;
+        if header.name.eq_ignore_ascii_case("user-agent") {
+            return Err(ValidationError::ManualUserAgent);
+        }
+    }
+    Ok(())
+}
+
+fn validate_body(
+    body: &RequestBody,
+    headers: &[KeyValue],
+    file_check: MultipartFileCheck,
+) -> Result<(), ValidationError> {
+    match body {
+        RequestBody::None
+        | RequestBody::Xml(_)
+        | RequestBody::FormUrlEncoded(_)
+        | RequestBody::Text(_) => Ok(()),
+        RequestBody::Json(text) => {
+            if text.trim().is_empty() {
+                return Err(ValidationError::EmptyJsonBody);
+            }
+            validate_json(text).map_err(|error| ValidationError::InvalidJson {
+                line: error.line(),
+                column: error.column(),
+                message: error.to_string(),
+            })
+        }
+        RequestBody::Multipart(fields) => validate_multipart_fields(fields, headers, file_check),
+    }
+}
+
+fn validate_multipart_fields(
+    fields: &[MultipartField],
+    headers: &[KeyValue],
+    file_check: MultipartFileCheck,
+) -> Result<(), ValidationError> {
+    if headers.iter().any(|header| {
+        header.enabled
+            && !header.is_blank_header()
+            && header.name.eq_ignore_ascii_case("content-type")
+    }) {
+        return Err(ValidationError::MultipartContentType);
+    }
+
+    for (index, field) in fields.iter().enumerate() {
+        if !field.enabled || field.is_blank() {
+            continue;
+        }
+        let row = index + 1;
+        if field.name.trim().is_empty() {
+            return Err(ValidationError::MissingMultipartName { row });
+        }
+        if field.name.contains(['\r', '\n']) {
+            return Err(ValidationError::MultipartNameContainsNewline { row });
+        }
+        if let MultipartValue::File(path) = &field.value {
+            if path.as_os_str().is_empty() {
+                return Err(ValidationError::MissingMultipartFile { row });
+            }
+            if file_check == MultipartFileCheck::VerifyOnDisk {
+                let metadata = std::fs::metadata(path).map_err(|error| {
+                    ValidationError::UnreadableMultipartFile {
+                        row,
+                        path: path.clone(),
+                        reason: error.to_string(),
+                    }
+                })?;
+                if !metadata.is_file() {
+                    return Err(ValidationError::UnreadableMultipartFile {
+                        row,
+                        path: path.clone(),
+                        reason: "the selected path is not a regular file".to_owned(),
+                    });
                 }
-                validate_json(text).map_err(|error| ValidationError::InvalidJson {
-                    line: error.line(),
-                    column: error.column(),
-                    message: error.to_string(),
+                std::fs::File::open(path).map_err(|error| {
+                    ValidationError::UnreadableMultipartFile {
+                        row,
+                        path: path.clone(),
+                        reason: error.to_string(),
+                    }
                 })?;
             }
-            RequestBody::Multipart(fields) => {
-                if self.headers.iter().any(|header| {
-                    header.enabled
-                        && !header.is_blank_header()
-                        && header.name.eq_ignore_ascii_case("content-type")
-                }) {
-                    return Err(ValidationError::MultipartContentType);
-                }
-
-                for (index, field) in fields.iter().enumerate() {
-                    if !field.enabled || field.is_blank() {
-                        continue;
-                    }
-                    let row = index + 1;
-                    if field.name.trim().is_empty() {
-                        return Err(ValidationError::MissingMultipartName { row });
-                    }
-                    if field.name.contains(['\r', '\n']) {
-                        return Err(ValidationError::MultipartNameContainsNewline { row });
-                    }
-                    if let MultipartValue::File(path) = &field.value {
-                        if path.as_os_str().is_empty() {
-                            return Err(ValidationError::MissingMultipartFile { row });
-                        }
-                        if validate_files {
-                            let metadata = std::fs::metadata(path).map_err(|error| {
-                                ValidationError::UnreadableMultipartFile {
-                                    row,
-                                    path: path.clone(),
-                                    reason: error.to_string(),
-                                }
-                            })?;
-                            if !metadata.is_file() {
-                                return Err(ValidationError::UnreadableMultipartFile {
-                                    row,
-                                    path: path.clone(),
-                                    reason: "the selected path is not a regular file".to_owned(),
-                                });
-                            }
-                            std::fs::File::open(path).map_err(|error| {
-                                ValidationError::UnreadableMultipartFile {
-                                    row,
-                                    path: path.clone(),
-                                    reason: error.to_string(),
-                                }
-                            })?;
-                        }
-                    }
-                }
-            }
         }
-        Ok(())
     }
+    Ok(())
 }
 
 fn parse_validated_url(entered_url: &str) -> Result<Url, ValidationError> {
@@ -612,7 +651,6 @@ pub(crate) fn validate_json(text: &str) -> Result<(), serde_json::Error> {
 /// ```
 pub fn format_json(text: &str, indent_width: usize) -> Result<String, serde_json::Error> {
     validate_json(text)?;
-    let indent = " ".repeat(indent_width);
     let mut formatted = String::with_capacity(text.len());
     let mut characters = text.chars().peekable();
     let mut depth = 0;
@@ -644,19 +682,19 @@ pub fn format_json(text: &str, indent_width: usize) -> Result<String, serde_json
                     characters.next();
                 }
                 if !matches!(characters.peek(), Some('}' | ']')) {
-                    append_json_indent(&mut formatted, &indent, depth);
+                    append_json_indent(&mut formatted, indent_width, depth);
                 }
             }
             '}' | ']' => {
                 depth -= 1;
                 if !matches!(previous, Some('{' | '[')) {
-                    append_json_indent(&mut formatted, &indent, depth);
+                    append_json_indent(&mut formatted, indent_width, depth);
                 }
                 formatted.push(character);
             }
             ',' => {
                 formatted.push(character);
-                append_json_indent(&mut formatted, &indent, depth);
+                append_json_indent(&mut formatted, indent_width, depth);
             }
             ':' => formatted.push_str(": "),
             character if character.is_ascii_whitespace() => continue,
@@ -667,11 +705,9 @@ pub fn format_json(text: &str, indent_width: usize) -> Result<String, serde_json
     Ok(formatted)
 }
 
-fn append_json_indent(output: &mut String, indent: &str, depth: usize) {
+fn append_json_indent(output: &mut String, indent_width: usize, depth: usize) {
     output.push('\n');
-    for _ in 0..depth {
-        output.push_str(indent);
-    }
+    output.extend(std::iter::repeat_n(' ', depth.saturating_mul(indent_width)));
 }
 
 struct ValidJson;
@@ -822,6 +858,8 @@ pub enum ValidationError {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
 
     #[test]
@@ -1056,10 +1094,7 @@ mod tests {
         let mut value = request("https://example.com");
         value.body = RequestBody::Json("{\n  nope\n}".to_owned());
         let error = value.validated().unwrap_err();
-        assert!(matches!(
-            error,
-            ValidationError::InvalidJson { line: 2, .. }
-        ));
+        assert_matches!(error, ValidationError::InvalidJson { line: 2, .. });
     }
 
     #[test]
@@ -1105,20 +1140,20 @@ mod tests {
     fn rejects_missing_or_unreadable_multipart_files() {
         let mut missing = request("https://example.com/upload");
         missing.body = RequestBody::Multipart(vec![MultipartField::file("asset", "")]);
-        assert!(matches!(
+        assert_matches!(
             missing.validated().unwrap_err(),
             ValidationError::MissingMultipartFile { row: 1 }
-        ));
+        );
 
         let mut unreadable = request("https://example.com/upload");
         unreadable.body = RequestBody::Multipart(vec![MultipartField::file(
             "asset",
             "/missing/pakpos-test-file",
         )]);
-        assert!(matches!(
+        assert_matches!(
             unreadable.validated().unwrap_err(),
             ValidationError::UnreadableMultipartFile { row: 1, .. }
-        ));
+        );
     }
 
     #[test]
@@ -1176,7 +1211,7 @@ mod tests {
             },
         ];
         let resolved = inactive.resolved_url().unwrap();
-        assert!(matches!(resolved, Cow::Borrowed(_)));
+        assert_matches!(resolved, Cow::Borrowed(_));
         assert_eq!(
             resolved.as_ref(),
             "https://example.com/x?b=2&tag=two%20words"

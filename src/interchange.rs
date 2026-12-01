@@ -179,7 +179,7 @@ impl ImportSourceContext {
         }
     }
 
-    fn origin_url(&self) -> Option<&Url> {
+    const fn origin_url(&self) -> Option<&Url> {
         match self {
             Self::Url(url) => Some(url),
             Self::File { .. } | Self::Pasted => None,
@@ -230,7 +230,7 @@ pub struct ParsedSpec {
 impl ParsedSpec {
     /// Returns the preview metadata computed during [`inspect_spec`].
     #[must_use]
-    pub fn preview(&self) -> &ImportPreview {
+    pub const fn preview(&self) -> &ImportPreview {
         &self.preview
     }
 }
@@ -597,11 +597,10 @@ impl<'de> Visitor<'de> for YamlJsonVisitor {
     }
 
     fn visit_i128<E>(self, v: i128) -> Result<Self::Value, E> {
-        if let Ok(narrow) = i64::try_from(v) {
-            Ok(Value::Number(Number::from(narrow)))
-        } else {
-            Ok(Value::String(v.to_string()))
-        }
+        Ok(i64::try_from(v).map_or_else(
+            |_| Value::String(v.to_string()),
+            |narrow| Value::Number(Number::from(narrow)),
+        ))
     }
 
     fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
@@ -609,11 +608,10 @@ impl<'de> Visitor<'de> for YamlJsonVisitor {
     }
 
     fn visit_u128<E>(self, v: u128) -> Result<Self::Value, E> {
-        if let Ok(narrow) = u64::try_from(v) {
-            Ok(Value::Number(Number::from(narrow)))
-        } else {
-            Ok(Value::String(v.to_string()))
-        }
+        Ok(u64::try_from(v).map_or_else(
+            |_| Value::String(v.to_string()),
+            |narrow| Value::Number(Number::from(narrow)),
+        ))
     }
 
     fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E> {
@@ -735,12 +733,11 @@ impl<'de> Visitor<'de> for YamlScalarKeyVisitor {
 mod tests {
     use std::sync::Arc;
 
+    use super::*;
     use crate::{
         config::POSTMAN_COLLECTION_SCHEMA,
         models::{Method, Request, RequestBody},
     };
-
-    use super::*;
 
     #[test]
     fn parses_openapi_yaml_with_unquoted_integer_response_status_keys() {

@@ -88,7 +88,7 @@ enum MeasurementScenario {
 impl MeasurementScenario {
     fn parse(
         scenario: &str,
-        store: &mut CollectionStore,
+        store: &CollectionStore,
         request_id: Uuid,
     ) -> Result<Self, StorageError> {
         match scenario {
@@ -127,7 +127,7 @@ fn run_measurement(arguments: &[std::ffi::OsString]) -> Result<(), Box<dyn std::
     let request_id = parse_uuid(arguments.get(5), "request")?;
     let mut store = CollectionStore::open(database)?;
 
-    let scenario = MeasurementScenario::parse(scenario_arg, &mut store, request_id)?;
+    let scenario = MeasurementScenario::parse(scenario_arg, &store, request_id)?;
 
     let baseline_rss = memory_kib("VmRSS:")?;
     let started = Instant::now();

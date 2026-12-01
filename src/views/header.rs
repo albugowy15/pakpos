@@ -112,7 +112,7 @@ impl HeaderBarView {
             },
         );
 
-        let mut view = Self {
+        let view = Self {
             store,
             collection_select,
             _subscriptions: vec![select_sub, store_sub],
@@ -128,13 +128,13 @@ impl HeaderBarView {
     }
 
     #[cfg(test)]
-    pub(crate) fn collection_select(
+    pub(crate) const fn collection_select(
         &self,
     ) -> &Entity<SelectState<SearchableVec<CollectionChoice>>> {
         &self.collection_select
     }
 
-    fn sync_items(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn sync_items(&self, window: &mut Window, cx: &mut Context<Self>) {
         let choices: Vec<CollectionChoice> = self
             .store
             .read(cx)
@@ -148,7 +148,7 @@ impl HeaderBarView {
         });
     }
 
-    fn sync_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn sync_selected(&self, window: &mut Window, cx: &mut Context<Self>) {
         let active_id = self.store.read(cx).active_collection_id();
         let current_selected = self.collection_select.read(cx).selected_value().copied();
         if current_selected != active_id {

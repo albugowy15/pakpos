@@ -17,6 +17,7 @@ use gpui_kit::{
     Anchor, App, KeyBinding, SharedString, Window,
     component::{WindowExt as _, input::Search, notification::Notification},
 };
+use pakpos::models::Method;
 
 pub use workspace::WorkspaceView;
 
@@ -76,10 +77,30 @@ pub(crate) fn push_toast(
     window.push_notification(note, cx);
 }
 
+/// Returns a zero-allocation `SharedString` label for standard HTTP methods.
+pub(crate) fn method_shared_label(method: &Method) -> SharedString {
+    match method.as_str() {
+        "GET" => SharedString::new_static("GET"),
+        "POST" => SharedString::new_static("POST"),
+        "PUT" => SharedString::new_static("PUT"),
+        "PATCH" => SharedString::new_static("PATCH"),
+        "DELETE" => SharedString::new_static("DELETE"),
+        "HEAD" => SharedString::new_static("HEAD"),
+        other => other.to_owned().into(),
+    }
+}
+
 /// Extracts the bare MIME media type without parameters (e.g. `charset=utf-8`).
 pub(crate) fn response_mime_type(content_type: &str) -> Option<&str> {
     let mime_type = content_type.split(';').next()?.trim();
     (!mime_type.is_empty()).then_some(mime_type)
+}
+
+fn ends_with_ignore_ascii_case(text: &str, suffix: &str) -> bool {
+    text.len()
+        .checked_sub(suffix.len())
+        .and_then(|start| text.get(start..))
+        .is_some_and(|tail| tail.eq_ignore_ascii_case(suffix))
 }
 
 /// Maps an HTTP `Content-Type` header to a `syntect` highlighter language name.
@@ -87,16 +108,22 @@ pub(crate) fn response_language_for_content_type(content_type: Option<&str>) -> 
     let Some(mime) = content_type.and_then(response_mime_type) else {
         return "text";
     };
-    let lower = mime.to_ascii_lowercase();
-    if lower == "application/json" || lower.ends_with("+json") {
+    if mime.eq_ignore_ascii_case("application/json") || ends_with_ignore_ascii_case(mime, "+json") {
         "json"
-    } else if lower == "text/html" || lower == "application/xhtml+xml" {
+    } else if mime.eq_ignore_ascii_case("text/html")
+        || mime.eq_ignore_ascii_case("application/xhtml+xml")
+    {
         "html"
-    } else if lower == "application/xml" || lower == "text/xml" || lower.ends_with("+xml") {
+    } else if mime.eq_ignore_ascii_case("application/xml")
+        || mime.eq_ignore_ascii_case("text/xml")
+        || ends_with_ignore_ascii_case(mime, "+xml")
+    {
         "xml"
-    } else if lower == "text/css" {
+    } else if mime.eq_ignore_ascii_case("text/css") {
         "css"
-    } else if lower == "text/javascript" || lower == "application/javascript" {
+    } else if mime.eq_ignore_ascii_case("text/javascript")
+        || mime.eq_ignore_ascii_case("application/javascript")
+    {
         "javascript"
     } else {
         "text"

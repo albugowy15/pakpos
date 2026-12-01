@@ -612,11 +612,12 @@ impl CollectionStore {
             params![SqlId::new(collection.id), collection.name],
         )?;
 
-        for request_id in deleted_requests {
-            transaction.execute(
-                "DELETE FROM requests WHERE id = ?1 AND collection_id = ?2",
-                params![SqlId::new(*request_id), SqlId::new(collection.id)],
-            )?;
+        if !deleted_requests.is_empty() {
+            let mut delete_stmt =
+                transaction.prepare("DELETE FROM requests WHERE id = ?1 AND collection_id = ?2")?;
+            for request_id in deleted_requests {
+                delete_stmt.execute(params![SqlId::new(*request_id), SqlId::new(collection.id)])?;
+            }
         }
 
         let mut saved_request_ids = HashSet::with_capacity(changed_requests.len());
@@ -625,23 +626,25 @@ impl CollectionStore {
             saved_request_ids.insert(request.summary.id);
         }
 
-        for summary in changed_summaries {
-            if saved_request_ids.contains(&summary.id) {
-                continue;
-            }
-            let changed = transaction.execute(
+        if !changed_summaries.is_empty() {
+            let mut update_stmt = transaction.prepare(
                 "UPDATE requests
                  SET name = ?1, position = ?2
                  WHERE id = ?3 AND collection_id = ?4",
-                params![
+            )?;
+            for summary in changed_summaries {
+                if saved_request_ids.contains(&summary.id) {
+                    continue;
+                }
+                let changed = update_stmt.execute(params![
                     summary.name,
                     summary.position,
                     SqlId::new(summary.id),
                     SqlId::new(summary.collection_id),
-                ],
-            )?;
-            if changed == 0 {
-                return Err(StorageError::RequestNotFound(summary.id));
+                ])?;
+                if changed == 0 {
+                    return Err(StorageError::RequestNotFound(summary.id));
+                }
             }
         }
 
@@ -662,7 +665,7 @@ impl CollectionStore {
     }
 
     #[cfg(test)]
-    fn connection(&self) -> &Connection {
+    const fn connection(&self) -> &Connection {
         &self.connection
     }
 }
@@ -745,7 +748,9 @@ struct PersistableResponse<'a> {
     notices: &'a [String],
 }
 
-fn extract_persistable_response_body(response: &ResponseData) -> Option<PersistableResponse<'_>> {
+const fn extract_persistable_response_body(
+    response: &ResponseData,
+) -> Option<PersistableResponse<'_>> {
     match &response.body {
         ResponseBody::Empty => Some(PersistableResponse {
             response,
@@ -783,12 +788,22 @@ fn extract_persistable_response_body(response: &ResponseData) -> Option<Persista
     }
 }
 
+struct StoredHeaderPairs<'a>(&'a [ResponseHeader]);
+
+impl serde::Serialize for StoredHeaderPairs<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq as _;
+
+        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+        for header in self.0 {
+            seq.serialize_element(&(header.name.as_str(), header.value.as_str()))?;
+        }
+        seq.end()
+    }
+}
+
 fn encode_stored_headers(headers: &[ResponseHeader], label: &str) -> Result<String, StorageError> {
-    let pairs: Vec<(&str, &str)> = headers
-        .iter()
-        .map(|h| (h.name.as_str(), h.value.as_str()))
-        .collect();
-    serde_json::to_string(&pairs).map_err(|error| StorageError::InvalidData {
+    serde_json::to_string(&StoredHeaderPairs(headers)).map_err(|error| StorageError::InvalidData {
         message: format!("could not encode {label}: {error}"),
     })
 }
@@ -896,10 +911,10 @@ fn load_multipart_fields(
     )?;
     let rows = statement.query_map([SqlId::new(request_id)], |row| {
         let value = match row.get_ref(3)? {
-            ValueRef::Text(bytes) => match std::str::from_utf8(bytes) {
-                Ok(text) => RawFieldValue::Text(text.to_owned()),
-                Err(_) => RawFieldValue::InvalidType,
-            },
+            ValueRef::Text(bytes) => std::str::from_utf8(bytes)
+                .map_or(RawFieldValue::InvalidType, |text| {
+                    RawFieldValue::Text(text.to_owned())
+                }),
             ValueRef::Blob(bytes) => RawFieldValue::Blob(bytes.to_vec()),
             _ => RawFieldValue::InvalidType,
         };
@@ -957,7 +972,10 @@ fn validate_changes(
             message: "a collection name cannot be empty".to_owned(),
         });
     }
-    for summary in summaries {
+    for summary in summaries
+        .iter()
+        .chain(requests.iter().map(|request| &request.summary))
+    {
         if summary.collection_id != collection.id {
             return Err(StorageError::InvalidData {
                 message: format!("request {} does not belong to this collection", summary.id),
@@ -966,21 +984,6 @@ fn validate_changes(
         if summary.name.trim().is_empty() {
             return Err(StorageError::InvalidData {
                 message: format!("request {} has an empty name", summary.id),
-            });
-        }
-    }
-    for request in requests {
-        if request.summary.collection_id != collection.id {
-            return Err(StorageError::InvalidData {
-                message: format!(
-                    "request {} does not belong to this collection",
-                    request.summary.id
-                ),
-            });
-        }
-        if request.summary.name.trim().is_empty() {
-            return Err(StorageError::InvalidData {
-                message: format!("request {} has an empty name", request.summary.id),
             });
         }
     }
@@ -1077,21 +1080,24 @@ fn replace_key_values(
         "DELETE FROM request_fields WHERE request_id = ?1 AND section = ?2",
         params![request_id, section],
     )?;
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let mut insert = transaction.prepare(
+        "INSERT INTO request_fields
+            (request_id, section, position, enabled, name, value_kind, value)
+         VALUES (?1, ?2, ?3, ?4, ?5, 'text', ?6)",
+    )?;
     for (position, row) in rows.iter().enumerate() {
         let position = field_position_u32(position)?;
-        transaction.execute(
-            "INSERT INTO request_fields
-                (request_id, section, position, enabled, name, value_kind, value)
-             VALUES (?1, ?2, ?3, ?4, ?5, 'text', ?6)",
-            params![
-                request_id,
-                section,
-                position,
-                row.enabled,
-                row.name,
-                row.value,
-            ],
-        )?;
+        insert.execute(params![
+            request_id,
+            section,
+            position,
+            row.enabled,
+            row.name,
+            row.value,
+        ])?;
     }
     Ok(())
 }
@@ -1105,30 +1111,39 @@ fn replace_multipart_fields(
         "DELETE FROM request_fields WHERE request_id = ?1 AND section = 'multipart'",
         [request_id],
     )?;
+    if fields.is_empty() {
+        return Ok(());
+    }
+    let mut insert_text = transaction.prepare(
+        "INSERT INTO request_fields
+            (request_id, section, position, enabled, name, value_kind, value)
+         VALUES (?1, 'multipart', ?2, ?3, ?4, 'text', ?5)",
+    )?;
+    let mut insert_file = transaction.prepare(
+        "INSERT INTO request_fields
+            (request_id, section, position, enabled, name, value_kind, value)
+         VALUES (?1, 'multipart', ?2, ?3, ?4, 'file', ?5)",
+    )?;
     for (position, field) in fields.iter().enumerate() {
         let position = field_position_u32(position)?;
         match &field.value {
             MultipartValue::Text(value) => {
-                transaction.execute(
-                    "INSERT INTO request_fields
-                        (request_id, section, position, enabled, name, value_kind, value)
-                     VALUES (?1, 'multipart', ?2, ?3, ?4, 'text', ?5)",
-                    params![request_id, position, field.enabled, field.name, value],
-                )?;
+                insert_text.execute(params![
+                    request_id,
+                    position,
+                    field.enabled,
+                    field.name,
+                    value
+                ])?;
             }
             MultipartValue::File(path) => {
-                transaction.execute(
-                    "INSERT INTO request_fields
-                        (request_id, section, position, enabled, name, value_kind, value)
-                     VALUES (?1, 'multipart', ?2, ?3, ?4, 'file', ?5)",
-                    params![
-                        request_id,
-                        position,
-                        field.enabled,
-                        field.name,
-                        path_to_bytes(path),
-                    ],
-                )?;
+                insert_file.execute(params![
+                    request_id,
+                    position,
+                    field.enabled,
+                    field.name,
+                    path_to_bytes(path),
+                ])?;
             }
         }
     }

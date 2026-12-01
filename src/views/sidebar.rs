@@ -22,7 +22,7 @@ use uuid::Uuid;
 
 use crate::{
     store::{WorkspaceEvent, WorkspaceStore},
-    views::matches_request_search,
+    views::{matches_request_search, method_shared_label},
 };
 
 #[derive(Debug, Clone)]
@@ -94,7 +94,7 @@ impl SidebarView {
     }
 
     #[cfg(test)]
-    pub(crate) fn search_input(&self) -> &Entity<InputState> {
+    pub(crate) const fn search_input(&self) -> &Entity<InputState> {
         &self.search_input
     }
 }
@@ -131,7 +131,7 @@ impl SidebarView {
 
         let request_id = row.id;
         let badge_color = method_badge_color(&row.method, cx);
-        let method_label: SharedString = row.method.as_str().to_owned().into();
+        let method_label = method_shared_label(&row.method);
         let accessible_name: SharedString = format!("{} {}", row.method.as_str(), row.name).into();
         let name = row.name;
         let row_weak = weak.clone();

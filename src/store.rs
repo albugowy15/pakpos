@@ -19,17 +19,15 @@ use std::{
 use gpui_kit::{Context, EventEmitter, SharedString, Task};
 use pakpos::{
     collections::{CollectionRequest, CollectionSummary, RequestSummary},
-    config::SPEC_IMPORT_MAX_BYTES,
     curl::{from_command, to_command},
-    interchange::{
-        self, ExportFormat, ImportOptions, ImportSourceContext, ParsedSpec, SpecFormat,
-        TextEncoding,
-    },
+    interchange::{self, ExportFormat, ImportOptions, ParsedSpec, SpecFormat, TextEncoding},
     models::{BodyMode, Request},
     net::{ResponseData, execute},
     session::CollectionSession,
     storage::{CollectionStore, StorageError},
 };
+#[cfg(test)]
+use pakpos::{config::SPEC_IMPORT_MAX_BYTES, interchange::ImportSourceContext};
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
@@ -38,7 +36,7 @@ use uuid::Uuid;
 pub enum StoreTarget {
     #[default]
     Default,
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     Path(PathBuf),
 }
 
@@ -46,6 +44,7 @@ impl StoreTarget {
     fn open(&self) -> Result<CollectionStore, StorageError> {
         match self {
             Self::Default => CollectionStore::open_default(),
+            #[cfg(test)]
             Self::Path(path) => CollectionStore::open(path),
         }
     }
@@ -74,7 +73,7 @@ pub enum WorkspaceEvent {
 /// Input for an asynchronous collection import executed by [`WorkspaceStore`].
 #[derive(Debug, Clone)]
 pub enum ImportCollectionRequest {
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     File(PathBuf),
     Prepared {
         spec: Arc<ParsedSpec>,
@@ -143,7 +142,7 @@ pub struct WorkspaceStore {
 impl EventEmitter<WorkspaceEvent> for WorkspaceStore {}
 
 impl WorkspaceStore {
-    pub fn new(target: StoreTarget) -> Self {
+    pub const fn new(target: StoreTarget) -> Self {
         Self {
             target,
             collections: Vec::new(),
@@ -157,15 +156,15 @@ impl WorkspaceStore {
         }
     }
 
-    pub fn collections(&self) -> &[CollectionSummary] {
-        &self.collections
+    pub const fn collections(&self) -> &[CollectionSummary] {
+        self.collections.as_slice()
     }
 
-    pub fn session(&self) -> Option<&CollectionSession> {
+    pub const fn session(&self) -> Option<&CollectionSession> {
         self.session.as_ref()
     }
 
-    pub fn is_side_by_side(&self) -> bool {
+    pub const fn is_side_by_side(&self) -> bool {
         self.side_by_side
     }
 
@@ -204,7 +203,7 @@ impl WorkspaceStore {
             .and_then(|(id, response)| (*id == active_id).then_some(response))
     }
 
-    pub fn is_request_running(&self) -> bool {
+    pub const fn is_request_running(&self) -> bool {
         self.in_flight.is_some()
     }
 
@@ -214,7 +213,7 @@ impl WorkspaceStore {
             .is_some_and(|in_flight| in_flight.request_id == request_id)
     }
 
-    pub fn is_collection_busy(&self) -> bool {
+    pub const fn is_collection_busy(&self) -> bool {
         self.collection_op.is_some()
     }
 
@@ -248,7 +247,7 @@ impl WorkspaceStore {
 
     fn run_collection_op<T: Send + 'static>(
         &mut self,
-        cx: &mut Context<Self>,
+        cx: &Context<Self>,
         work: impl FnOnce(StoreTarget) -> Result<T, String> + Send + 'static,
         on_done: impl FnOnce(&mut Self, Result<T, String>, &mut Context<Self>) + 'static,
     ) {
@@ -650,7 +649,7 @@ impl WorkspaceStore {
         );
     }
 
-    fn load_response_only(&mut self, request_id: Uuid, cx: &mut Context<Self>) {
+    fn load_response_only(&mut self, request_id: Uuid, cx: &Context<Self>) {
         if self.is_request_running_for(request_id) || self.collection_op.is_some() {
             return;
         }
@@ -1087,9 +1086,16 @@ impl WorkspaceStore {
             |this, result, cx| match result {
                 Ok(imported) => {
                     let count = imported.summaries.len();
-                    let collection_name = imported.collection.name.clone();
+                    let noun = if count == 1 { "request" } else { "requests" };
                     let format_label = imported.format.short_label();
-                    let warnings = imported.warnings;
+                    let mut toast = format!(
+                        "Imported ‘{}’ ({count} {noun}) from {format_label}.",
+                        imported.collection.name
+                    );
+                    if let Some(first_warning) = imported.warnings.first() {
+                        toast.push(' ');
+                        toast.push_str(first_warning);
+                    }
                     let mut session =
                         CollectionSession::from_requests(imported.collection, imported.summaries);
                     let first_id = imported.first_request.as_ref().map(|req| req.summary.id);
@@ -1103,14 +1109,6 @@ impl WorkspaceStore {
                         first_id.and_then(|request_id| session.shared_request(request_id));
                     this.session = Some(session);
                     this.set_active_response(None, cx);
-                    let noun = if count == 1 { "request" } else { "requests" };
-                    let mut toast = format!(
-                        "Imported ‘{collection_name}’ ({count} {noun}) from {format_label}."
-                    );
-                    if let Some(first_warning) = warnings.first() {
-                        toast.push(' ');
-                        toast.push_str(first_warning);
-                    }
                     Self::emit_toast(toast, false, cx);
                     cx.emit(WorkspaceEvent::CollectionOpened);
                     cx.emit(WorkspaceEvent::RequestActivated(shared_first));
@@ -1164,15 +1162,20 @@ impl WorkspaceStore {
             move |this, result, cx| {
                 match result {
                     Ok(warnings) => {
-                        let format_desc = if format.supports_yaml() {
-                            format!("{} ({})", format.label(), encoding.label())
+                        let mut message = if format.supports_yaml() {
+                            format!(
+                                "Exported {} ({}) to {}.",
+                                format.label(),
+                                encoding.label(),
+                                reported_destination.display()
+                            )
                         } else {
-                            format.label().to_owned()
+                            format!(
+                                "Exported {} to {}.",
+                                format.label(),
+                                reported_destination.display()
+                            )
                         };
-                        let mut message = format!(
-                            "Exported {format_desc} to {}.",
-                            reported_destination.display()
-                        );
                         if !warnings.is_empty() {
                             let n = warnings.len();
                             let noun = if n == 1 {
@@ -1209,6 +1212,7 @@ fn import_collection_into_store(
     store: &mut CollectionStore,
 ) -> Result<ImportedCollectionData, String> {
     let outcome = match request {
+        #[cfg(test)]
         ImportCollectionRequest::File(source) => {
             let metadata = fs::metadata(&source)
                 .map_err(|error| format!("Could not read {}: {error}", source.display()))?;
@@ -1242,7 +1246,6 @@ fn import_collection_into_store(
         .iter()
         .map(|request| request.summary.clone())
         .collect::<Vec<_>>();
-    let first_request = outcome.collection.requests.first().cloned();
     store
         .save_collection(
             &outcome.collection.summary,
@@ -1254,6 +1257,7 @@ fn import_collection_into_store(
     store
         .mark_collection_opened(outcome.collection.summary.id)
         .map_err(|error| error.to_string())?;
+    let first_request = outcome.collection.requests.into_iter().next();
     Ok(ImportedCollectionData {
         collection: outcome.collection.summary,
         summaries,

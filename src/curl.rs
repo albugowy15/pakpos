@@ -15,8 +15,8 @@ use std::borrow::{Borrow, Cow};
 use thiserror::Error;
 
 use crate::models::{
-    KeyValue, Method, MultipartField, MultipartValue, Request, RequestBody, ValidationError,
-    parse_supported_method, split_url_and_query_params,
+    KeyValue, Method, MultipartField, MultipartFileCheck, MultipartValue, Request, RequestBody,
+    ValidationError, parse_supported_method, split_url_and_query_params,
 };
 
 /// Result of parsing a cURL command into a native [`Request`].
@@ -30,19 +30,25 @@ pub struct CurlImport {
 
 /// Errors produced when importing from or exporting to cURL syntax.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
-#[error("{0}")]
-pub struct CurlError(String);
+pub enum CurlError {
+    /// The request failed Pakpos send-time or structural validation.
+    #[error("{0}")]
+    Validation(#[from] ValidationError),
+    /// The cURL command could not be parsed or uses unsupported options.
+    #[error("{0}")]
+    InvalidCommand(String),
+}
 
 impl CurlError {
     fn new(message: impl Into<String>) -> Self {
-        Self(message.into())
+        Self::InvalidCommand(message.into())
     }
 }
 
-impl From<ValidationError> for CurlError {
-    fn from(error: ValidationError) -> Self {
-        Self(error.to_string())
-    }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FormFieldMode {
+    Parsed,
+    Literal,
 }
 
 /// Converts a Pakpos [`Request`] into a shell-quoted `curl` command string.
@@ -65,7 +71,7 @@ impl From<ValidationError> for CurlError {
 /// ```
 pub fn to_command(request: impl Borrow<Request>) -> Result<String, CurlError> {
     let request = request.borrow();
-    request.check(true)?;
+    request.check(MultipartFileCheck::VerifyOnDisk)?;
     let resolved_url = request.resolved_url()?;
     let mut command = format!("curl --request {} --url ", request.method);
     shell_quote_into(&mut command, resolved_url.as_ref());
@@ -220,7 +226,7 @@ pub fn from_command(command: &str) -> Result<CurlImport, CurlError> {
     };
     // Imported file references may no longer exist on this machine. Preserve
     // them for user reselection and defer filesystem validation until sending.
-    request.check(false)?;
+    request.check(MultipartFileCheck::SkipDiskCheck)?;
 
     Ok(CurlImport {
         request,
@@ -273,8 +279,12 @@ fn apply_long_option_value<'a>(
         "--data" | "--data-ascii" | "--data-raw" | "--data-binary" => {
             parsed.data_parts.push(parse_inline_data(value, option)?);
         }
-        "--form" => parsed.multipart_fields.push(parse_form(value, false)?),
-        "--form-string" => parsed.multipart_fields.push(parse_form(value, true)?),
+        "--form" => parsed
+            .multipart_fields
+            .push(parse_form(value, FormFieldMode::Parsed)?),
+        "--form-string" => parsed
+            .multipart_fields
+            .push(parse_form(value, FormFieldMode::Literal)?),
         "--json" => {
             parsed.json_option = true;
             parsed.data_parts.push(parse_inline_data(value, option)?);
@@ -326,11 +336,15 @@ fn apply_curl_argument<'a>(
         }
         "-F" | "--form" => {
             let value = next_value(arguments, index, argument)?;
-            parsed.multipart_fields.push(parse_form(value, false)?);
+            parsed
+                .multipart_fields
+                .push(parse_form(value, FormFieldMode::Parsed)?);
         }
         "--form-string" => {
             let value = next_value(arguments, index, argument)?;
-            parsed.multipart_fields.push(parse_form(value, true)?);
+            parsed
+                .multipart_fields
+                .push(parse_form(value, FormFieldMode::Literal)?);
         }
         "--data-urlencode" | "-G" | "--get" | "-u" | "--user" | "-b" | "--cookie" | "-A"
         | "--user-agent" | "-e" | "--referer" | "-K" | "--config" | "--connect-timeout" | "-m"
@@ -351,7 +365,7 @@ fn apply_curl_argument<'a>(
         value if value.starts_with("-F") && value.len() > 2 => {
             parsed
                 .multipart_fields
-                .push(parse_form(&value[2..], false)?);
+                .push(parse_form(&value[2..], FormFieldMode::Parsed)?);
         }
         value if value.starts_with('-') => return Err(unsupported_option(value)),
         value => set_url(&mut parsed.url, value)?,
@@ -376,21 +390,9 @@ fn build_curl_body(
     let content_type = headers
         .iter()
         .find(|header| header.enabled && header.name.eq_ignore_ascii_case("content-type"))
-        .map(|header| {
-            header
-                .value
-                .split(';')
-                .next()
-                .unwrap_or_default()
-                .trim()
-                .to_ascii_lowercase()
-        });
-    let is_json = json_option
-        || content_type
-            .as_deref()
-            .is_some_and(|value| value == "application/json" || value.ends_with("+json"))
-        || (content_type.is_none() && crate::models::validate_json(&text).is_ok());
-    if is_json {
+        .map(|header| header.value.split(';').next().unwrap_or_default().trim());
+    let explicit_json = json_option || content_type.is_some_and(is_json_media_type);
+    if explicit_json {
         crate::models::validate_json(&text).map_err(|error| {
             CurlError::new(format!(
                 "The JSON body is invalid at line {}, column {}: {error}",
@@ -399,12 +401,14 @@ fn build_curl_body(
             ))
         })?;
         Ok(RequestBody::Json(text))
-    } else if content_type.as_deref().is_some_and(is_xml_media_type) {
+    } else if content_type.is_none() && crate::models::validate_json(&text).is_ok() {
+        Ok(RequestBody::Json(text))
+    } else if content_type.is_some_and(is_xml_media_type) {
         Ok(RequestBody::Xml(text))
-    } else if content_type.as_deref() == Some("text/plain") {
+    } else if content_type.is_some_and(|value| value.eq_ignore_ascii_case("text/plain")) {
         Ok(RequestBody::Text(text))
-    } else if content_type.as_deref() == Some("application/x-www-form-urlencoded")
-        || content_type.is_none()
+    } else if content_type
+        .is_none_or(|value| value.eq_ignore_ascii_case("application/x-www-form-urlencoded"))
     {
         Ok(RequestBody::FormUrlEncoded(
             url::form_urlencoded::parse(text.as_bytes())
@@ -416,8 +420,19 @@ fn build_curl_body(
     }
 }
 
+fn is_json_media_type(value: &str) -> bool {
+    value.eq_ignore_ascii_case("application/json")
+        || value
+            .get(value.len().saturating_sub(5)..)
+            .is_some_and(|suffix| suffix.eq_ignore_ascii_case("+json"))
+}
+
 fn is_xml_media_type(value: &str) -> bool {
-    value == "application/xml" || value == "text/xml" || value.ends_with("+xml")
+    value.eq_ignore_ascii_case("application/xml")
+        || value.eq_ignore_ascii_case("text/xml")
+        || value
+            .get(value.len().saturating_sub(4)..)
+            .is_some_and(|suffix| suffix.eq_ignore_ascii_case("+xml"))
 }
 
 fn next_value<'a>(
@@ -468,14 +483,14 @@ fn parse_inline_data<'a>(value: &'a str, option: &str) -> Result<&'a str, CurlEr
     Ok(value)
 }
 
-fn parse_form(value: &str, literal: bool) -> Result<MultipartField, CurlError> {
+fn parse_form(value: &str, mode: FormFieldMode) -> Result<MultipartField, CurlError> {
     let (name, value) = value
         .split_once('=')
         .ok_or_else(|| CurlError::new("A multipart cURL field must use the form name=value."))?;
     if name.is_empty() {
         return Err(CurlError::new("A multipart cURL field needs a name."));
     }
-    if literal {
+    if mode == FormFieldMode::Literal {
         return Ok(MultipartField::text(name, value));
     }
     if value.starts_with('<') {
@@ -638,6 +653,8 @@ fn shell_quote_into(output: &mut String, value: &str) {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
 
     #[test]
@@ -873,10 +890,10 @@ mod tests {
             imported.request.body,
             RequestBody::Multipart(vec![MultipartField::file("asset", unavailable)])
         );
-        assert!(matches!(
+        assert_matches!(
             imported.request.validated().unwrap_err(),
             crate::models::ValidationError::UnreadableMultipartFile { row: 1, .. }
-        ));
+        );
     }
 
     #[test]

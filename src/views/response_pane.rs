@@ -31,7 +31,8 @@ use crate::{
     views::{
         RESPONSE_PANE_KEY_CONTEXT,
         folding::{
-            FoldSync, attach_fold_actions, build_editor_context_menu, configure_foldable_editor,
+            EditorMenuOptions, FoldSync, attach_fold_actions, build_editor_context_menu,
+            configure_foldable_editor,
         },
         push_toast, response_language_for_content_type,
     },
@@ -119,14 +120,15 @@ impl HeadersSnapshot {
     }
 }
 
+fn cmp_ascii_case_insensitive(a: &str, b: &str) -> std::cmp::Ordering {
+    a.bytes()
+        .map(|byte| byte.to_ascii_lowercase())
+        .cmp(b.bytes().map(|byte| byte.to_ascii_lowercase()))
+}
+
 fn sorted_header_pairs(headers: &[ResponseHeader]) -> Vec<(SharedString, SharedString)> {
     let mut indices: Vec<usize> = (0..headers.len()).collect();
-    indices.sort_by(|&a, &b| {
-        headers[a]
-            .name
-            .to_ascii_lowercase()
-            .cmp(&headers[b].name.to_ascii_lowercase())
-    });
+    indices.sort_by(|&a, &b| cmp_ascii_case_insensitive(&headers[a].name, &headers[b].name));
     indices
         .into_iter()
         .map(|idx| {
@@ -203,7 +205,7 @@ impl ResponsePaneView {
         view
     }
 
-    fn body_folds_mut(&mut self) -> &mut FoldSync {
+    const fn body_folds_mut(&mut self) -> &mut FoldSync {
         &mut self.body_folds
     }
 
@@ -263,9 +265,10 @@ impl ResponsePaneView {
         if current == self.last_revealed_search_match {
             return;
         }
-        self.last_revealed_search_match.clone_from(&current);
+        let match_range = current.as_ref().and_then(|(_, range)| range.clone());
+        self.last_revealed_search_match = current;
 
-        let Some((_, Some(range))) = current else {
+        let Some(range) = match_range else {
             return;
         };
 
@@ -279,7 +282,7 @@ impl ResponsePaneView {
         });
     }
 
-    pub(crate) fn open_active_search(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn open_active_search(&self, cx: &mut Context<Self>) {
         if self.active_tab != ResponseTab::Response {
             return;
         }
@@ -291,7 +294,7 @@ impl ResponsePaneView {
         });
     }
 
-    fn copy_displayed_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn copy_displayed_text(&self, window: &mut Window, cx: &mut Context<Self>) {
         let text = match self.active_tab {
             ResponseTab::Response => self.body_editor.read(cx).value(),
             ResponseTab::Headers => self
@@ -310,7 +313,7 @@ impl ResponsePaneView {
         push_toast(window, cx, label, false);
     }
 
-    fn render_headers_tab(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_headers_tab(&self, cx: &Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let muted_fg = theme.muted_foreground;
         let request_header_color = theme.magenta;
@@ -383,7 +386,7 @@ impl ResponsePaneView {
             .into_any_element()
     }
 
-    fn render_info_section(&self, rows: &[InfoRow], cx: &mut Context<Self>) -> AnyElement {
+    fn render_info_section(&self, rows: &[InfoRow], cx: &Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let border = theme.border;
         let list_hover = theme.list_hover;
@@ -535,7 +538,7 @@ impl ResponsePaneView {
         spec: &HeaderSectionSpec,
         headers: &[(SharedString, SharedString)],
         toggle: fn(&mut Self),
-        cx: &mut Context<Self>,
+        cx: &Context<Self>,
     ) -> AnyElement {
         let theme = cx.theme();
         let border = theme.border;
@@ -743,7 +746,7 @@ impl ResponsePaneView {
     }
 
     #[cfg(test)]
-    pub(crate) fn body_editor(&self) -> &Entity<EditorState> {
+    pub(crate) const fn body_editor(&self) -> &Entity<EditorState> {
         &self.body_editor
     }
 
@@ -759,7 +762,7 @@ impl ResponsePaneView {
         cx.notify();
     }
 
-    fn render_tab_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_tab_bar(&self, cx: &Context<Self>) -> impl IntoElement {
         let border = cx.theme().border;
         let muted_fg = cx.theme().muted_foreground;
         let mono_font = cx.theme().mono_font_family.clone();
@@ -886,9 +889,7 @@ impl Render for ResponsePaneView {
                                         .context_menu(move |_, _, cx| {
                                             build_editor_context_menu(
                                                 &body_menu_editor,
-                                                false,
-                                                true,
-                                                true,
+                                                EditorMenuOptions::RESPONSE_BODY,
                                                 cx,
                                             )
                                         }),

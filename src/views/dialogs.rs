@@ -48,11 +48,8 @@ fn open_name_dialog(
         }
         input
     });
-    let on_submit = Rc::new(on_submit);
-
     let submit: DialogSubmit = Rc::new({
         let name_input = name_input.clone();
-        let on_submit = Rc::clone(&on_submit);
         move |window, cx| {
             let trimmed = name_input.read(cx).value().trim().to_owned();
             if trimmed.is_empty() {
@@ -180,8 +177,8 @@ fn default_file_dialog_dir() -> PathBuf {
 /// Prompts via the Linux XDG Desktop Portal for a single existing file.
 pub(crate) fn prompt_single_file<V: 'static>(
     prompt: &'static str,
-    window: &mut Window,
-    cx: &mut Context<V>,
+    window: &Window,
+    cx: &Context<V>,
     on_selected: impl FnOnce(&mut V, PathBuf, &mut Window, &mut Context<V>) + 'static,
 ) {
     let receiver = cx.prompt_for_paths(PathPromptOptions {
@@ -315,8 +312,8 @@ pub(crate) fn open_export_collection_dialog(
 /// collection file.
 pub(crate) fn prompt_export_file<V: 'static>(
     suggested_filename: &str,
-    window: &mut Window,
-    cx: &mut Context<V>,
+    window: &Window,
+    cx: &Context<V>,
     on_selected: impl FnOnce(&mut V, PathBuf, &mut Window, &mut Context<V>) + 'static,
 ) {
     let directory = default_file_dialog_dir();

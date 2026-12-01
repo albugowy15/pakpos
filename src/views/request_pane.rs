@@ -2,7 +2,7 @@
 //! button, Params tab, Headers tab, and Body tab (None, JSON, XML, Form URL
 //! Encoded, Multipart, Plain Text).
 
-use std::path::PathBuf;
+use std::{borrow::Cow, path::PathBuf};
 
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Div, Entity, EventEmitter, Focusable as _,
@@ -39,9 +39,10 @@ use crate::{
     views::{
         dialogs::prompt_single_file,
         folding::{
-            FoldSync, attach_fold_actions, build_editor_context_menu, configure_foldable_editor,
+            EditorMenuOptions, FoldSync, attach_fold_actions, build_editor_context_menu,
+            configure_foldable_editor,
         },
-        push_toast,
+        method_shared_label, push_toast,
     },
 };
 
@@ -52,7 +53,7 @@ impl SelectItem for MethodChoice {
     type Value = Method;
 
     fn title(&self) -> SharedString {
-        self.0.as_str().to_owned().into()
+        method_shared_label(&self.0)
     }
 
     fn value(&self) -> &Self::Value {
@@ -83,7 +84,7 @@ enum MultipartKind {
 }
 
 impl MultipartKind {
-    fn value_placeholder(self) -> &'static str {
+    const fn value_placeholder(self) -> &'static str {
         match self {
             Self::Text => "Text value",
             Self::File => "File path",
@@ -227,7 +228,7 @@ struct KeyValueList {
 }
 
 impl KeyValueList {
-    fn new(spec: KeyValueListSpec) -> Self {
+    const fn new(spec: KeyValueListSpec) -> Self {
         Self {
             spec,
             rows: Vec::new(),
@@ -383,7 +384,8 @@ impl RequestPaneView {
 
         let body_mode_items = SearchableVec::new(
             BodyMode::ALL
-                .into_iter()
+                .iter()
+                .copied()
                 .map(BodyModeChoice)
                 .collect::<Vec<_>>(),
         );
@@ -431,31 +433,31 @@ impl RequestPaneView {
         self.url_input.focus_handle(cx).focus(window, cx);
     }
 
-    fn alloc_row_id(&mut self) -> usize {
+    const fn alloc_row_id(&mut self) -> usize {
         let id = self.next_row_id;
         self.next_row_id = self.next_row_id.wrapping_add(1);
         id
     }
 
-    fn params_mut(&mut self) -> &mut KeyValueList {
+    const fn params_mut(&mut self) -> &mut KeyValueList {
         &mut self.params
     }
 
-    fn headers_mut(&mut self) -> &mut KeyValueList {
+    const fn headers_mut(&mut self) -> &mut KeyValueList {
         &mut self.headers
     }
 
-    fn form_rows_mut(&mut self) -> &mut KeyValueList {
+    const fn form_rows_mut(&mut self) -> &mut KeyValueList {
         &mut self.form_rows
     }
 
-    fn body_folds_mut(&mut self) -> &mut FoldSync {
+    const fn body_folds_mut(&mut self) -> &mut FoldSync {
         &mut self.body_folds
     }
 
     fn subscribe_row_input(
         input: &Entity<InputState>,
-        window: &mut Window,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Subscription {
         cx.subscribe_in(
@@ -477,27 +479,19 @@ impl RequestPaneView {
     }
 
     fn current_default_headers(&self, cx: &App) -> Vec<DefaultHeader> {
-        let active_names: Vec<SharedString> = self
-            .headers
-            .rows
-            .iter()
-            .filter_map(|row| {
-                if !row.enabled {
-                    return None;
-                }
-                let name = row.name.read(cx).value();
-                let value = row.value.read(cx).value();
-                if name.trim().is_empty() && value.is_empty() {
-                    None
-                } else {
-                    Some(name)
-                }
-            })
-            .collect();
-        default_headers(
-            self.body_mode,
-            active_names.iter().map(SharedString::as_str),
-        )
+        let active_names = self.headers.rows.iter().filter_map(|row| {
+            if !row.enabled {
+                return None;
+            }
+            let name = row.name.read(cx).value();
+            let value = row.value.read(cx).value();
+            if name.trim().is_empty() && value.is_empty() {
+                None
+            } else {
+                Some(name)
+            }
+        });
+        default_headers(self.body_mode, active_names)
     }
 
     fn push_kv_row(
@@ -724,10 +718,10 @@ impl RequestPaneView {
             } else {
                 for field in fields {
                     let (kind, value) = match &field.value {
-                        MultipartValue::Text(text) => (MultipartKind::Text, text.clone()),
-                        MultipartValue::File(path) => {
-                            (MultipartKind::File, path.to_string_lossy().into_owned())
+                        MultipartValue::Text(text) => {
+                            (MultipartKind::Text, Cow::Borrowed(text.as_str()))
                         }
+                        MultipartValue::File(path) => (MultipartKind::File, path.to_string_lossy()),
                     };
                     self.push_multipart_row(field.enabled, &field.name, kind, &value, window, cx);
                 }
@@ -763,7 +757,7 @@ impl RequestPaneView {
     }
 
     #[cfg(test)]
-    pub(crate) fn body_editor(&self) -> &Entity<EditorState> {
+    pub(crate) const fn body_editor(&self) -> &Entity<EditorState> {
         &self.body_editor
     }
 
@@ -780,7 +774,7 @@ impl RequestPaneView {
     }
 
     #[cfg(test)]
-    pub(crate) fn url_input(&self) -> &Entity<InputState> {
+    pub(crate) const fn url_input(&self) -> &Entity<InputState> {
         &self.url_input
     }
 
@@ -821,7 +815,7 @@ impl RequestPaneView {
         url_input: &Entity<InputState>,
         body_mode_select: &Entity<SelectState<SearchableVec<BodyModeChoice>>>,
         body_editor: &Entity<EditorState>,
-        window: &mut Window,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Vec<Subscription> {
         vec![
@@ -892,7 +886,7 @@ impl RequestPaneView {
         get_list: fn(&mut Self) -> &mut KeyValueList,
         list: &KeyValueList,
         header: Option<AnyElement>,
-        cx: &mut Context<Self>,
+        cx: &Context<Self>,
     ) -> impl IntoElement {
         let spec = list.spec;
         let mono_font = cx.theme().mono_font_family.clone();
@@ -962,7 +956,7 @@ impl RequestPaneView {
         )
     }
 
-    fn render_default_headers_section(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_default_headers_section(&self, cx: &Context<Self>) -> AnyElement {
         let defaults = self.current_default_headers(cx);
         let toggle_label = format!("Default headers ({})", defaults.len());
 
@@ -1057,7 +1051,7 @@ impl RequestPaneView {
         &self,
         aria_label: &'static str,
         format_label: &'static str,
-        cx: &mut Context<Self>,
+        cx: &Context<Self>,
     ) -> impl IntoElement {
         let is_empty = self.body_editor.read(cx).value().is_empty();
         let spacing = cx.theme().spacing_tokens();
@@ -1071,7 +1065,7 @@ impl RequestPaneView {
                 .h_full()
                 .aria_label(aria_label)
                 .context_menu(move |_, _, cx| {
-                    build_editor_context_menu(&menu_editor, true, false, true, cx)
+                    build_editor_context_menu(&menu_editor, EditorMenuOptions::REQUEST_BODY, cx)
                 }),
         )
         .child(
@@ -1090,7 +1084,7 @@ impl RequestPaneView {
         )
     }
 
-    fn render_multipart_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_multipart_tab(&self, cx: &Context<Self>) -> impl IntoElement {
         let mono_font = cx.theme().mono_font_family.clone();
         render_key_value_list(
             "multipart-rows-scroll",
@@ -1193,7 +1187,7 @@ impl RequestPaneView {
         )
     }
 
-    fn render_body_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_body_tab(&self, cx: &Context<Self>) -> impl IntoElement {
         let muted_fg = cx.theme().muted_foreground;
         v_flex()
             .size_full()
@@ -1295,7 +1289,7 @@ fn build_body_editor(
 }
 
 impl RequestPaneView {
-    fn render_url_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_url_bar(&self, cx: &Context<Self>) -> impl IntoElement {
         let is_running = self.store.read(cx).is_request_running();
         let weak = cx.entity().downgrade();
         let mono_font = cx.theme().mono_font_family.clone();

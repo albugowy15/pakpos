@@ -26,6 +26,46 @@ use crate::views::{FoldAll, FoldSection, UnfoldAll, UnfoldSection};
 const SYNC_FOLD_MAX_BYTES: usize = 64 * 1024;
 const ASYNC_FOLD_DEBOUNCE: Duration = Duration::from_millis(120);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BracketDialect {
+    Json,
+    ScriptOrStyle,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MarkupDialect {
+    Xml,
+    Html,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LargeDocTiming {
+    Immediate,
+    Debounced,
+}
+
+/// Feature flags selecting which groups appear in an editor context menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct EditorMenuOptions {
+    pub(crate) editable: bool,
+    pub(crate) searchable: bool,
+    pub(crate) foldable: bool,
+}
+
+impl EditorMenuOptions {
+    pub(crate) const REQUEST_BODY: Self = Self {
+        editable: true,
+        searchable: false,
+        foldable: true,
+    };
+
+    pub(crate) const RESPONSE_BODY: Self = Self {
+        editable: false,
+        searchable: true,
+        foldable: true,
+    };
+}
+
 /// Computes normalized [`FoldRange`] candidates for `text` in `language`.
 ///
 /// Every returned range satisfies `start_line + 2 <= end_line < line_count` so
@@ -37,12 +77,20 @@ pub(crate) fn fold_ranges_for_text(text: &str, language: &str) -> Vec<FoldRange>
         return Vec::new();
     }
 
-    let mut raw = match language.to_ascii_lowercase().as_str() {
-        "json" | "jsonc" => bracket_ranges(text, false),
-        "xml" => markup_tag_ranges(text, false),
-        "html" => markup_tag_ranges(text, true),
-        "css" | "javascript" | "js" => bracket_ranges(text, true),
-        _ => indentation_ranges(text, line_count),
+    let mut raw = if language.eq_ignore_ascii_case("json") || language.eq_ignore_ascii_case("jsonc")
+    {
+        bracket_ranges(text, BracketDialect::Json)
+    } else if language.eq_ignore_ascii_case("xml") {
+        markup_tag_ranges(text, MarkupDialect::Xml)
+    } else if language.eq_ignore_ascii_case("html") {
+        markup_tag_ranges(text, MarkupDialect::Html)
+    } else if language.eq_ignore_ascii_case("css")
+        || language.eq_ignore_ascii_case("javascript")
+        || language.eq_ignore_ascii_case("js")
+    {
+        bracket_ranges(text, BracketDialect::ScriptOrStyle)
+    } else {
+        indentation_ranges(text, line_count)
     };
 
     raw.retain(|range| range.end_line >= range.start_line + 2 && range.end_line < line_count);
@@ -53,7 +101,8 @@ pub(crate) fn fold_ranges_for_text(text: &str, language: &str) -> Vec<FoldRange>
     raw
 }
 
-fn bracket_ranges(text: &str, supports_comments_and_alt_quotes: bool) -> Vec<FoldRange> {
+fn bracket_ranges(text: &str, dialect: BracketDialect) -> Vec<FoldRange> {
+    let supports_comments_and_alt_quotes = dialect == BracketDialect::ScriptOrStyle;
     let mut ranges = Vec::new();
     let mut stack = Vec::new();
     let mut chars = text.chars().peekable();
@@ -118,9 +167,9 @@ fn bracket_ranges(text: &str, supports_comments_and_alt_quotes: bool) -> Vec<Fol
     ranges
 }
 
-fn markup_tag_ranges(text: &str, html: bool) -> Vec<FoldRange> {
+fn markup_tag_ranges(text: &str, dialect: MarkupDialect) -> Vec<FoldRange> {
     let mut ranges = Vec::new();
-    let mut stack: Vec<(String, usize)> = Vec::new();
+    let mut stack: Vec<(&str, usize)> = Vec::new();
     let mut rest = text;
     let mut line = 0usize;
 
@@ -165,21 +214,20 @@ fn markup_tag_ranges(text: &str, html: bool) -> Vec<FoldRange> {
             continue;
         }
         let closing = tag.starts_with("</");
-        let raw_name = tag[if closing { 2 } else { 1 }..]
+        let name = tag[if closing { 2 } else { 1 }..]
             .split(|ch: char| ch.is_whitespace() || ch == '/' || ch == '>')
             .next()
             .unwrap_or_default();
-        if raw_name.is_empty() {
+        if name.is_empty() {
             continue;
         }
-        let name = if html {
-            raw_name.to_ascii_lowercase()
-        } else {
-            raw_name.to_owned()
-        };
 
         if closing {
-            if let Some(pos) = stack.iter().rposition(|(open_name, _)| *open_name == name) {
+            let matched = stack.iter().rposition(|&(open_name, _)| match dialect {
+                MarkupDialect::Html => open_name.eq_ignore_ascii_case(name),
+                MarkupDialect::Xml => open_name == name,
+            });
+            if let Some(pos) = matched {
                 let (_, open_line) = stack.remove(pos);
                 stack.truncate(pos);
                 if line >= open_line + 2 {
@@ -188,7 +236,7 @@ fn markup_tag_ranges(text: &str, html: bool) -> Vec<FoldRange> {
             }
         } else {
             let self_closing = tag.trim_end_matches('>').trim_end().ends_with('/');
-            if !self_closing && (!html || !is_html_void_tag(&name)) {
+            if !self_closing && (dialect == MarkupDialect::Xml || !is_html_void_tag(name)) {
                 stack.push((name, start_line));
             }
         }
@@ -210,23 +258,13 @@ fn find_tag_end(tag_start: &str) -> Option<usize> {
 }
 
 fn is_html_void_tag(name: &str) -> bool {
-    matches!(
-        name,
-        "area"
-            | "base"
-            | "br"
-            | "col"
-            | "embed"
-            | "hr"
-            | "img"
-            | "input"
-            | "link"
-            | "meta"
-            | "param"
-            | "source"
-            | "track"
-            | "wbr"
-    )
+    const VOID_TAGS: [&str; 14] = [
+        "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param",
+        "source", "track", "wbr",
+    ];
+    VOID_TAGS
+        .iter()
+        .any(|void_tag| name.eq_ignore_ascii_case(void_tag))
 }
 
 fn indentation_ranges(text: &str, line_count: usize) -> Vec<FoldRange> {
@@ -316,7 +354,7 @@ pub(crate) struct FoldSync {
 }
 
 impl FoldSync {
-    pub(crate) fn new(editor: Entity<EditorState>) -> Self {
+    pub(crate) const fn new(editor: Entity<EditorState>) -> Self {
         Self {
             editor,
             desired: Vec::new(),
@@ -335,7 +373,7 @@ impl FoldSync {
         cx: &mut Context<V>,
     ) {
         self.needs_post_render_sync = true;
-        self.recompute(false, get_sync, cx);
+        self.recompute(LargeDocTiming::Immediate, get_sync, cx);
     }
 
     /// Recomputes fold candidates after a user edit (`InputEvent::Change`).
@@ -344,7 +382,7 @@ impl FoldSync {
         get_sync: fn(&mut V) -> &mut Self,
         cx: &mut Context<V>,
     ) {
-        self.recompute(true, get_sync, cx);
+        self.recompute(LargeDocTiming::Debounced, get_sync, cx);
     }
 
     /// Re-applies cached candidates if `EditorState`'s built-in highlighter
@@ -367,7 +405,7 @@ impl FoldSync {
     pub(crate) fn schedule_post_render_if_needed<V: 'static>(
         &mut self,
         get_sync: fn(&mut V) -> &mut Self,
-        window: &mut Window,
+        window: &Window,
         cx: &mut Context<V>,
     ) {
         if !self.needs_post_render_sync {
@@ -384,7 +422,7 @@ impl FoldSync {
 
     fn recompute<V: 'static>(
         &mut self,
-        debounce_large: bool,
+        large_doc_timing: LargeDocTiming,
         get_sync: fn(&mut V) -> &mut Self,
         cx: &mut Context<V>,
     ) {
@@ -410,7 +448,7 @@ impl FoldSync {
         let text = value.to_string();
         let lang = language.to_string();
         self.task = Some(cx.spawn(async move |view, cx| {
-            if debounce_large {
+            if large_doc_timing == LargeDocTiming::Debounced {
                 cx.background_executor().timer(ASYNC_FOLD_DEBOUNCE).await;
             }
             let computed = cx
@@ -552,9 +590,7 @@ pub(crate) fn attach_fold_actions(container: Div, editor: &Entity<EditorState>) 
 /// folding actions.
 pub(crate) fn build_editor_context_menu(
     editor: &Entity<EditorState>,
-    editable: bool,
-    searchable: bool,
-    foldable: bool,
+    options: EditorMenuOptions,
     cx: &App,
 ) -> NativeMenu {
     let state = editor.read(cx);
@@ -563,7 +599,7 @@ pub(crate) fn build_editor_context_menu(
     let has_folded = !state.display_map().folded_ranges().is_empty();
 
     let mut menu = NativeMenu::new();
-    if editable {
+    if options.editable {
         menu = menu
             .menu_with_disabled("Cut", !has_selection, Box::new(Cut))
             .menu_with_disabled("Copy", !has_selection, Box::new(Copy))
@@ -574,11 +610,11 @@ pub(crate) fn build_editor_context_menu(
 
     menu = menu.separator().menu("Select All", Box::new(SelectAll));
 
-    if searchable {
+    if options.searchable {
         menu = menu.separator().menu("Find…", Box::new(Search));
     }
 
-    if foldable {
+    if options.foldable {
         menu = menu
             .separator()
             .menu_with_disabled("Collapse Section", !has_candidates, Box::new(FoldSection))

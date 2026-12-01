@@ -1843,7 +1843,7 @@ async fn workspace_flushes_dirty_edits_before_collection_switch_and_window_close
             request_pane.update(cx, |pane, cx| {
                 pane.apply_request(&edited_before_close, window, cx);
             });
-            workspace.update(cx, |view, cx| view.request_close_for_test(window, cx))
+            workspace.update(cx, |view, cx| view.request_close_for_test(cx))
         })
         .expect("trigger close guard");
     assert!(

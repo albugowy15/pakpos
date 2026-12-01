@@ -45,7 +45,7 @@ pub mod storage;
 
 #[cfg(test)]
 mod error_tests {
-    use std::error::Error as _;
+    use std::{assert_matches, error::Error as _};
 
     use uuid::Uuid;
 
@@ -57,6 +57,7 @@ mod error_tests {
         net::{RequestError, SpecFetchError},
         openapi::OpenApiError,
         postman::PostmanError,
+        response::DownloadDirectoryError,
         storage::StorageError,
     };
 
@@ -66,6 +67,7 @@ mod error_tests {
     fn all_public_errors_are_send_sync_static() {
         assert_error_bounds::<FormatError>();
         assert_error_bounds::<CurlError>();
+        assert_error_bounds::<DownloadDirectoryError>();
         assert_error_bounds::<InterchangeError>();
         assert_error_bounds::<ValidationError>();
         assert_error_bounds::<RequestError>();
@@ -91,6 +93,7 @@ mod error_tests {
 
         let curl_validation: CurlError = ValidationError::MissingUrl.into();
         assert_eq!(curl_validation.to_string(), "Enter an HTTP or HTTPS URL.");
+        assert!(curl_validation.source().is_some());
 
         let req_validation: RequestError = ValidationError::MissingUrl.into();
         assert_eq!(req_validation.to_string(), "Enter an HTTP or HTTPS URL.");
@@ -99,6 +102,10 @@ mod error_tests {
         let req_timeout = RequestError::Timeout;
         assert!(req_timeout.to_string().contains("timed out"));
         assert!(req_timeout.source().is_none());
+
+        let download_dir_err = DownloadDirectoryError;
+        assert!(download_dir_err.to_string().contains("Downloads"));
+        assert!(download_dir_err.source().is_none());
 
         let storage_fs = StorageError::Filesystem {
             path: std::path::PathBuf::from("/tmp/pakpos.sqlite3"),
@@ -124,10 +131,7 @@ mod error_tests {
         assert!(spec_too_large.source().is_none());
 
         let interchange_err = inspect_spec("{}", ImportSourceContext::Pasted).unwrap_err();
-        assert!(matches!(
-            interchange_err,
-            InterchangeError::InvalidFormat(_)
-        ));
+        assert_matches!(interchange_err, InterchangeError::InvalidFormat(_));
 
         let postman_err =
             crate::postman::import_collection("{}", std::path::Path::new(".")).unwrap_err();
@@ -140,7 +144,7 @@ mod error_tests {
             ImportSourceContext::Pasted,
         )
         .unwrap_err();
-        assert!(matches!(openapi_err, InterchangeError::OpenApi(_)));
+        assert_matches!(openapi_err, InterchangeError::OpenApi(_));
         assert!(openapi_err.source().is_some());
     }
 }
