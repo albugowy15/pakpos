@@ -1,0 +1,104 @@
+swagger: "2.0"
+info:
+  title: Swagger Petstore Fixture
+  version: 1.0.0
+host: 127.0.0.1:1
+basePath: /v2
+schemes:
+  - http
+  - https
+consumes:
+  - application/json
+securityDefinitions:
+  api_key:
+    type: apiKey
+    name: X-Api-Key
+    in: header
+definitions:
+  NewPet:
+    type: object
+    properties:
+      id:
+        type: integer
+        readOnly: true
+      name:
+        type: string
+        example: Mochi
+      tags:
+        type: array
+        items:
+          type: string
+          default: cat
+paths:
+  /pets/{petId}:
+    parameters:
+      - name: petId
+        in: path
+        required: true
+        type: string
+        x-example: "7"
+    get:
+      summary: Fetch Pet
+      parameters:
+        - name: format
+          in: query
+          required: true
+          type: string
+          default: compact
+        - name: includeOwner
+          in: query
+          required: false
+          type: boolean
+        - name: X-Trace
+          in: header
+          required: true
+          type: string
+          default: trace-1
+        - name: X-Optional
+          in: header
+          required: false
+          type: string
+          default: opt-1
+      security:
+        - api_key: []
+      responses:
+        200:
+          description: OK
+        404:
+          description: Not found
+    options:
+      summary: Preflight Pet
+      responses:
+        204:
+          description: No Content
+  /pets:
+    post:
+      operationId: createPet
+      parameters:
+        - name: body
+          in: body
+          required: true
+          schema:
+            $ref: "#/definitions/NewPet"
+      responses:
+        201:
+          description: Created
+  /pets/form:
+    post:
+      summary: Update Pet Form
+      consumes:
+        - application/x-www-form-urlencoded
+      parameters:
+        - name: nickname
+          in: formData
+          type: string
+          required: true
+          default: Mochi
+        - name: note
+          in: formData
+          type: string
+          required: false
+          default: sleepy
+      responses:
+        200:
+          description: OK

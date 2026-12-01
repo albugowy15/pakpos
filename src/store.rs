@@ -18,10 +18,14 @@ use std::{
 use gpui_kit::{Context, EventEmitter, SharedString, Task};
 use pakpos::{
     collections::{CollectionRequest, CollectionSummary, RequestSummary},
+    config::SPEC_IMPORT_MAX_BYTES,
     curl::{from_command, to_command},
+    interchange::{
+        self, ExportFormat, ImportOptions, ImportSourceContext, ParsedSpec, SpecFormat,
+        TextEncoding,
+    },
     models::{BodyMode, Request},
     net::{ResponseData, execute},
-    postman,
     session::CollectionSession,
     storage::{CollectionStore, StorageError},
 };
@@ -66,6 +70,25 @@ pub enum WorkspaceEvent {
     ReadyToClose,
 }
 
+/// Input for an asynchronous collection import executed by [`WorkspaceStore`].
+#[derive(Debug, Clone)]
+pub enum ImportCollectionRequest {
+    #[cfg_attr(not(test), allow(dead_code))]
+    File(PathBuf),
+    Prepared {
+        spec: Arc<ParsedSpec>,
+        options: ImportOptions,
+    },
+}
+
+/// Parameters for an asynchronous collection export executed by [`WorkspaceStore`].
+#[derive(Debug, Clone)]
+pub struct ExportCollectionRequest {
+    pub destination: PathBuf,
+    pub format: ExportFormat,
+    pub encoding: TextEncoding,
+}
+
 /// A transition deferred until pending dirty collection edits finish saving.
 #[derive(Debug, Clone)]
 pub enum PendingTransition {
@@ -74,8 +97,8 @@ pub enum PendingTransition {
     LoadRequest(Uuid),
     SwitchBodyMode(BodyMode),
     SendRequest(Request),
-    ImportPostman(PathBuf),
-    ExportPostman(PathBuf),
+    ImportCollection(ImportCollectionRequest),
+    ExportCollection(ExportCollectionRequest),
     CloseWindow,
 }
 
@@ -95,10 +118,12 @@ struct LoadedRequestData {
     response: Option<ResponseData>,
 }
 
-struct PostmanImportData {
+struct ImportedCollectionData {
     collection: CollectionSummary,
     summaries: Vec<RequestSummary>,
     first_request: Option<CollectionRequest>,
+    format: SpecFormat,
+    warnings: Vec<String>,
 }
 
 /// Central GPUI state model for a Pakpos window.
@@ -157,6 +182,13 @@ impl WorkspaceStore {
         self.session
             .as_ref()
             .map(|session| session.summary().name.as_str())
+    }
+
+    pub fn active_collection_request_count(&self) -> usize {
+        self.session
+            .as_ref()
+            .map(|session| session.request_items().count())
+            .unwrap_or(0)
     }
 
     pub fn active_request_id(&self) -> Option<Uuid> {
@@ -361,11 +393,11 @@ impl WorkspaceStore {
             PendingTransition::SendRequest(request) => {
                 self.execute_active_request(request, cx);
             }
-            PendingTransition::ImportPostman(source) => {
-                self.import_postman(source, cx);
+            PendingTransition::ImportCollection(request) => {
+                self.import_collection(request, cx);
             }
-            PendingTransition::ExportPostman(destination) => {
-                self.export_postman(destination, cx);
+            PendingTransition::ExportCollection(request) => {
+                self.export_collection(request, cx);
             }
             PendingTransition::CloseWindow => {
                 self.cancel_request(cx);
@@ -1041,7 +1073,7 @@ impl WorkspaceStore {
         self.request_autosave(cx);
     }
 
-    fn import_postman(&mut self, source: PathBuf, cx: &mut Context<Self>) {
+    fn import_collection(&mut self, request: ImportCollectionRequest, cx: &mut Context<Self>) {
         if self.collection_op.is_some() {
             return;
         }
@@ -1051,10 +1083,14 @@ impl WorkspaceStore {
             cx,
             move |target| {
                 let mut store = target.open().map_err(|error| error.to_string())?;
-                import_postman_file(&source, &mut store)
+                import_collection_into_store(request, &mut store)
             },
             |this, result, cx| match result {
                 Ok(imported) => {
+                    let count = imported.summaries.len();
+                    let collection_name = imported.collection.name.clone();
+                    let format_label = imported.format.short_label();
+                    let warnings = imported.warnings;
                     let mut session =
                         CollectionSession::from_requests(imported.collection, imported.summaries);
                     let first_id = imported.first_request.as_ref().map(|req| req.summary.id);
@@ -1068,7 +1104,15 @@ impl WorkspaceStore {
                         first_id.and_then(|request_id| session.shared_request(request_id));
                     this.session = Some(session);
                     this.set_active_response(None, cx);
-                    this.emit_toast("Imported the Postman collection.", false, cx);
+                    let noun = if count == 1 { "request" } else { "requests" };
+                    let mut toast = format!(
+                        "Imported ‘{collection_name}’ ({count} {noun}) from {format_label}."
+                    );
+                    if let Some(first_warning) = warnings.first() {
+                        toast.push(' ');
+                        toast.push_str(first_warning);
+                    }
+                    this.emit_toast(toast, false, cx);
                     cx.emit(WorkspaceEvent::CollectionOpened);
                     cx.emit(WorkspaceEvent::RequestActivated(shared_first));
                     cx.notify();
@@ -1083,7 +1127,7 @@ impl WorkspaceStore {
         );
     }
 
-    fn export_postman(&mut self, destination: PathBuf, cx: &mut Context<Self>) {
+    fn export_collection(&mut self, request: ExportCollectionRequest, cx: &mut Context<Self>) {
         if self.collection_op.is_some() {
             return;
         }
@@ -1091,7 +1135,9 @@ impl WorkspaceStore {
             self.emit_toast("Create or select a collection first.", true, cx);
             return;
         };
-        let reported_destination = destination.clone();
+        let reported_destination = request.destination.clone();
+        let format = request.format;
+        let encoding = format.effective_encoding(request.encoding);
         cx.notify();
 
         self.run_collection_op(
@@ -1101,18 +1147,42 @@ impl WorkspaceStore {
                 let (collection, requests) = store
                     .load_collection_for_export(collection_id)
                     .map_err(|error| error.to_string())?;
-                let directory = destination.parent().unwrap_or_else(|| Path::new("."));
-                let json = postman::export_collection(&collection, &requests, directory)
-                    .map_err(|error| error.to_string())?;
-                write_atomic(&destination, json.as_bytes())
+                let directory = request
+                    .destination
+                    .parent()
+                    .unwrap_or_else(|| Path::new("."));
+                let outcome = interchange::export_collection(
+                    &collection,
+                    &requests,
+                    request.format,
+                    request.encoding,
+                    directory,
+                )
+                .map_err(|error| error.to_string())?;
+                write_atomic(&request.destination, outcome.content.as_bytes())?;
+                Ok(outcome.warnings)
             },
             move |this, result, cx| {
                 match result {
-                    Ok(()) => {
-                        let message = format!(
-                            "Exported Postman collection to {}.",
+                    Ok(warnings) => {
+                        let format_desc = if format.supports_yaml() {
+                            format!("{} ({})", format.label(), encoding.label())
+                        } else {
+                            format.label().to_owned()
+                        };
+                        let mut message = format!(
+                            "Exported {format_desc} to {}.",
                             reported_destination.display()
                         );
+                        if !warnings.is_empty() {
+                            let n = warnings.len();
+                            let noun = if n == 1 {
+                                "duplicate operation"
+                            } else {
+                                "duplicate operations"
+                            };
+                            message.push_str(&format!(" Skipped {n} {noun}."));
+                        }
                         this.emit_toast(message, false, cx);
                     }
                     Err(error) => {
@@ -1135,31 +1205,62 @@ fn replace_stored_response(
     store.replace_response(request_id, response)
 }
 
-fn import_postman_file(
-    source: &Path,
+fn import_collection_into_store(
+    request: ImportCollectionRequest,
     store: &mut CollectionStore,
-) -> Result<PostmanImportData, String> {
-    let json = fs::read_to_string(source)
-        .map_err(|error| format!("Could not read {}: {error}", source.display()))?;
-    let directory = source.parent().unwrap_or_else(|| Path::new("."));
-    let imported =
-        postman::import_collection(&json, directory).map_err(|error| error.to_string())?;
-    let summaries = imported
+) -> Result<ImportedCollectionData, String> {
+    let outcome = match request {
+        ImportCollectionRequest::File(source) => {
+            let metadata = fs::metadata(&source)
+                .map_err(|error| format!("Could not read {}: {error}", source.display()))?;
+            if metadata.len() > SPEC_IMPORT_MAX_BYTES as u64 {
+                return Err(format!(
+                    "The specification exceeds the {} MiB import limit.",
+                    SPEC_IMPORT_MAX_BYTES / (1024 * 1024)
+                ));
+            }
+            let text = fs::read_to_string(&source)
+                .map_err(|error| format!("Could not read {}: {error}", source.display()))?;
+            let directory = source
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .to_path_buf();
+            interchange::import_spec(
+                &text,
+                ImportSourceContext::File { directory },
+                &ImportOptions::default(),
+            )
+            .map_err(|error| error.to_string())?
+        }
+        ImportCollectionRequest::Prepared { spec, options } => {
+            interchange::convert_parsed_spec(&spec, &options).map_err(|error| error.to_string())?
+        }
+    };
+
+    let summaries = outcome
+        .collection
         .requests
         .iter()
         .map(|request| request.summary.clone())
         .collect::<Vec<_>>();
-    let first_request = imported.requests.first().cloned();
+    let first_request = outcome.collection.requests.first().cloned();
     store
-        .save_collection(&imported.summary, &summaries, &imported.requests, &[])
+        .save_collection(
+            &outcome.collection.summary,
+            &summaries,
+            &outcome.collection.requests,
+            &[],
+        )
         .map_err(|error| error.to_string())?;
     store
-        .mark_collection_opened(imported.summary.id)
+        .mark_collection_opened(outcome.collection.summary.id)
         .map_err(|error| error.to_string())?;
-    Ok(PostmanImportData {
-        collection: imported.summary,
+    Ok(ImportedCollectionData {
+        collection: outcome.collection.summary,
         summaries,
         first_request,
+        format: outcome.format,
+        warnings: outcome.warnings,
     })
 }
 
@@ -1223,23 +1324,36 @@ mod tests {
     }
 
     #[test]
-    fn malformed_postman_import_preserves_existing_storage() {
+    fn malformed_spec_import_preserves_existing_storage() {
         let mut store = CollectionStore::open_in_memory().unwrap();
         let existing = CollectionSummary::new("Existing");
         store.save_collection(&existing, &[], &[], &[]).unwrap();
         let before = store.list_collections().unwrap();
-        let source =
+
+        let bad_postman =
             std::env::temp_dir().join(format!("pakpos-invalid-postman-{}.json", Uuid::new_v4()));
         fs::write(
-            &source,
+            &bad_postman,
             r#"{"info":{"name":"Invalid","schema":"v2.0"},"item":[]}"#,
         )
         .unwrap();
-
-        let result = import_postman_file(&source, &mut store);
-        fs::remove_file(source).unwrap();
-
+        let result = import_collection_into_store(
+            ImportCollectionRequest::File(bad_postman.clone()),
+            &mut store,
+        );
+        fs::remove_file(bad_postman).unwrap();
         assert!(result.is_err());
+
+        let bad_openapi =
+            std::env::temp_dir().join(format!("pakpos-invalid-openapi-{}.yaml", Uuid::new_v4()));
+        fs::write(&bad_openapi, "openapi: 9.9.9\ninfo:\n  title: Bad\n").unwrap();
+        let result = import_collection_into_store(
+            ImportCollectionRequest::File(bad_openapi.clone()),
+            &mut store,
+        );
+        fs::remove_file(bad_openapi).unwrap();
+        assert!(result.is_err());
+
         assert_eq!(store.list_collections().unwrap(), before);
     }
 

@@ -25,6 +25,7 @@ use gpui_kit::{
 };
 use pakpos::{
     collections::{CollectionRequest, CollectionSummary},
+    interchange::{ExportFormat, TextEncoding, suggested_export_filename},
     models::{BodyMode, KeyValue, Method, MultipartField, Request, RequestBody},
     storage::CollectionStore,
 };
@@ -32,10 +33,13 @@ use uuid::Uuid;
 
 use super::{
     FocusCollections, FoldAll, FoldSection, NewCollection, NewRequest, UnfoldAll, UnfoldSection,
-    WorkspaceView, matches_request_search, register_keybindings, request_pane::RequestPaneEvent,
-    response_language_for_content_type, response_mime_type, sanitize_export_filename,
+    WorkspaceView, import_dialog::ImportSourceTab, matches_request_search, register_keybindings,
+    request_pane::RequestPaneEvent, response_language_for_content_type, response_mime_type,
 };
-use crate::store::{PendingTransition, StoreTarget, WorkspaceEvent, WorkspaceStore};
+use crate::store::{
+    ExportCollectionRequest, ImportCollectionRequest, PendingTransition, StoreTarget,
+    WorkspaceEvent, WorkspaceStore,
+};
 
 struct TempDir(PathBuf);
 
@@ -185,8 +189,12 @@ fn response_language_maps_supported_media_types() {
 #[test]
 fn sanitize_export_filename_replaces_path_separators() {
     assert_eq!(
-        sanitize_export_filename("Team/API\\v2"),
+        suggested_export_filename("Team/API\\v2", ExportFormat::PostmanV21, TextEncoding::Json),
         "Team-API-v2.postman_collection.json"
+    );
+    assert_eq!(
+        suggested_export_filename("Team/API\\v2", ExportFormat::OpenApi31, TextEncoding::Yaml),
+        "Team-API-v2.openapi.yaml"
     );
 }
 
@@ -2278,7 +2286,7 @@ async fn workspace_imports_and_exports_postman_collections_through_store(cx: &mu
         .detach();
     });
 
-    // Add a request with headers and JSON body, then export via PendingTransition::ExportPostman.
+    // Add a request with headers and JSON body, then export via PendingTransition::ExportCollection.
     cx.update(|cx| {
         store.update(cx, |store, cx| store.add_request(None, cx));
     });
@@ -2316,7 +2324,11 @@ async fn workspace_imports_and_exports_postman_collections_through_store(cx: &mu
         store.update(cx, |store, cx| {
             store.flush_and_transition(
                 Some(captured),
-                PendingTransition::ExportPostman(export_path.clone()),
+                PendingTransition::ExportCollection(ExportCollectionRequest {
+                    destination: export_path.clone(),
+                    format: ExportFormat::PostmanV21,
+                    encoding: TextEncoding::Json,
+                }),
                 cx,
             );
         });
@@ -2346,7 +2358,9 @@ async fn workspace_imports_and_exports_postman_collections_through_store(cx: &mu
         store.update(cx, |store, cx| {
             store.flush_and_transition(
                 None,
-                PendingTransition::ImportPostman(export_path.clone()),
+                PendingTransition::ImportCollection(ImportCollectionRequest::File(
+                    export_path.clone(),
+                )),
                 cx,
             );
         });
@@ -2378,7 +2392,11 @@ async fn workspace_imports_and_exports_postman_collections_through_store(cx: &mu
     fs::write(&bad_path, "{ not valid json").expect("write broken postman file");
     cx.update(|cx| {
         store.update(cx, |store, cx| {
-            store.flush_and_transition(None, PendingTransition::ImportPostman(bad_path), cx);
+            store.flush_and_transition(
+                None,
+                PendingTransition::ImportCollection(ImportCollectionRequest::File(bad_path)),
+                cx,
+            );
         });
     });
     cx.wait_for(window, Duration::from_secs(5), {
@@ -2552,4 +2570,655 @@ async fn workspace_reports_validation_errors_and_handles_lazy_sidebar_actions(
         assert_eq!(request_pane.read(cx).collect_request(cx), second_request);
     })
     .expect("verify duplicated lazy request matches original");
+}
+
+#[gpui_kit::test]
+async fn workspace_export_dialog_switches_formats_encodings_and_filename_preview(
+    cx: &mut TestAppContext,
+) {
+    let (_dir, _db_path, window, workspace) = open_test_workspace(cx);
+    let store = workspace.read_with(cx, |view, _| view.store().clone());
+
+    cx.wait_for(window, Duration::from_secs(5), {
+        let store = store.clone();
+        move |_, cx| {
+            let s = store.read(cx);
+            s.active_collection_name() == Some("Personal") && !s.is_collection_busy()
+        }
+    })
+    .await;
+
+    let dialog_view = cx
+        .update_window(window, |_, window, cx| {
+            let view = workspace
+                .update(cx, |ws, cx| {
+                    ws.open_export_collection_dialog_for_test(window, cx)
+                })
+                .expect("export dialog should open for active collection");
+            window.render_frame(cx);
+            assert!(window.has_active_dialog(cx));
+            view
+        })
+        .expect("open export dialog");
+
+    cx.update_window(window, |_, window, cx| {
+        // Default: Postman v2.1 JSON (YAML requests are ignored/clamped to JSON).
+        assert_eq!(dialog_view.read(cx).format(), ExportFormat::PostmanV21);
+        assert_eq!(
+            dialog_view.read(cx).effective_encoding(),
+            TextEncoding::Json
+        );
+        assert_eq!(
+            dialog_view.read(cx).suggested_filename(),
+            "Personal.postman_collection.json"
+        );
+
+        dialog_view.update(cx, |view, cx| view.set_encoding(TextEncoding::Yaml, cx));
+        assert_eq!(
+            dialog_view.read(cx).effective_encoding(),
+            TextEncoding::Json,
+            "Postman v2.1 must stay JSON even if YAML is requested"
+        );
+
+        // OpenAPI 3.1 allows YAML and updates suggested filename.
+        dialog_view.update(cx, |view, cx| {
+            view.set_format(ExportFormat::OpenApi31, cx);
+            view.set_encoding(TextEncoding::Yaml, cx);
+        });
+        window.render_frame(cx);
+        assert_eq!(
+            dialog_view.read(cx).effective_encoding(),
+            TextEncoding::Yaml
+        );
+        assert_eq!(
+            dialog_view.read(cx).suggested_filename(),
+            "Personal.openapi.yaml"
+        );
+
+        // OpenAPI 3.0 JSON updates filename cleanly.
+        dialog_view.update(cx, |view, cx| {
+            view.set_format(ExportFormat::OpenApi30, cx);
+            view.set_encoding(TextEncoding::Json, cx);
+        });
+        window.render_frame(cx);
+        assert_eq!(
+            dialog_view.read(cx).suggested_filename(),
+            "Personal.openapi.json"
+        );
+
+        // Switching back to Postman from OpenAPI YAML resets encoding to JSON.
+        dialog_view.update(cx, |view, cx| {
+            view.set_encoding(TextEncoding::Yaml, cx);
+            view.set_format(ExportFormat::PostmanV21, cx);
+        });
+        window.render_frame(cx);
+        assert_eq!(
+            dialog_view.read(cx).effective_encoding(),
+            TextEncoding::Json
+        );
+        assert_eq!(
+            dialog_view.read(cx).suggested_filename(),
+            "Personal.postman_collection.json"
+        );
+
+        window.click("cancel-export-collection", cx);
+        window.render_frame(cx);
+        assert!(!window.has_active_dialog(cx));
+    })
+    .expect("verify export dialog interactions");
+}
+
+#[gpui_kit::test]
+async fn workspace_import_dialog_pastes_swagger_yaml_with_overrides_and_persists(
+    cx: &mut TestAppContext,
+) {
+    let (_dir, db_path, window, workspace) = open_test_workspace(cx);
+    let store = workspace.read_with(cx, |view, _| view.store().clone());
+    let request_pane = workspace.read_with(cx, |view, _| view.request_pane().clone());
+
+    cx.wait_for(window, Duration::from_secs(5), {
+        let store = store.clone();
+        move |_, cx| {
+            let s = store.read(cx);
+            s.active_collection_name() == Some("Personal") && !s.is_collection_busy()
+        }
+    })
+    .await;
+
+    let swagger_yaml = r#"
+swagger: "2.0"
+info:
+  title: Legacy Inventory
+  version: 1.0.0
+host: legacy.example.test
+basePath: /api
+schemes:
+  - https
+paths:
+  /items/{id}:
+    post:
+      summary: Update Item
+      parameters:
+        - name: id
+          in: path
+          required: true
+          type: string
+          x-example: "15"
+        - name: X-Req
+          in: header
+          required: true
+          type: string
+          default: req-val
+        - name: X-Opt
+          in: header
+          required: false
+          type: string
+          default: opt-val
+        - name: body
+          in: body
+          schema:
+            type: object
+            properties:
+              name:
+                type: string
+                example: Widget
+      responses:
+        200:
+          description: OK
+"#;
+
+    let dialog_view = cx
+        .update_window(window, |_, window, cx| {
+            let view = workspace.update(cx, |ws, cx| {
+                ws.open_import_collection_dialog_for_test(window, cx)
+            });
+            window.render_frame(cx);
+            assert!(window.has_active_dialog(cx));
+            assert!(!view.read(cx).can_import(cx));
+
+            view.update(cx, |view, cx| {
+                view.select_tab(ImportSourceTab::Paste, window, cx);
+                view.paste_input().update(cx, |input, cx| {
+                    input.set_value(swagger_yaml.to_owned(), window, cx);
+                });
+                view.inspect_pasted_now(window, cx);
+            });
+            view
+        })
+        .expect("open import dialog and paste swagger yaml");
+
+    cx.wait_for(window, Duration::from_secs(5), {
+        let dialog_view = dialog_view.clone();
+        move |_, cx| dialog_view.read(cx).parsed_spec().is_some()
+    })
+    .await;
+
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        let preview = dialog_view
+            .read(cx)
+            .parsed_spec()
+            .expect("parsed spec")
+            .preview()
+            .clone();
+        assert_eq!(preview.format, pakpos::interchange::SpecFormat::Swagger20);
+        assert_eq!(preview.encoding, TextEncoding::Yaml);
+        assert_eq!(preview.request_count, 1);
+        assert_eq!(preview.default_collection_name, "Legacy Inventory");
+        assert_eq!(preview.default_base_url, "https://legacy.example.test/api");
+
+        // Override both collection name and base URL before clicking Import.
+        let name_input = dialog_view.read(cx).collection_name_input().clone();
+        let base_url_input = dialog_view.read(cx).base_url_input().clone();
+        name_input.update(cx, |input, cx| {
+            input.set_value("Local Inventory".to_owned(), window, cx);
+        });
+        base_url_input.update(cx, |input, cx| {
+            input.set_value("http://localhost:8080/v2".to_owned(), window, cx);
+        });
+        window.render_frame(cx);
+        assert!(dialog_view.read(cx).can_import(cx));
+
+        window.click("confirm-import-collection", cx);
+        window.render_frame(cx);
+        assert!(!window.has_active_dialog(cx));
+    })
+    .expect("override options and confirm swagger import");
+
+    cx.wait_for(window, Duration::from_secs(5), {
+        let store = store.clone();
+        move |_, cx| {
+            let s = store.read(cx);
+            s.active_collection_name() == Some("Local Inventory")
+                && !s.is_collection_busy()
+                && s.active_request_id().is_some()
+        }
+    })
+    .await;
+
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        let req = request_pane.read(cx).collect_request(cx);
+        assert_eq!(req.method, Method::POST);
+        assert_eq!(req.url, "http://localhost:8080/v2/items/15");
+        assert_eq!(
+            req.headers,
+            vec![
+                KeyValue::enabled("X-Req", "req-val"),
+                KeyValue {
+                    enabled: false,
+                    name: "X-Opt".to_owned(),
+                    value: "opt-val".to_owned(),
+                },
+            ]
+        );
+        assert_eq!(
+            req.body,
+            RequestBody::Json("{\n  \"name\": \"Widget\"\n}".to_owned())
+        );
+    })
+    .expect("verify imported swagger request in editor");
+
+    let disk = CollectionStore::open(&db_path).expect("reopen sqlite");
+    assert_eq!(disk.list_collections().expect("list collections").len(), 2);
+}
+
+#[gpui_kit::test]
+async fn workspace_import_dialog_fetches_openapi_from_url_and_handles_invalid_input(
+    cx: &mut TestAppContext,
+) {
+    let (_dir, db_path, window, workspace) = open_test_workspace(cx);
+    let store = workspace.read_with(cx, |view, _| view.store().clone());
+    let request_pane = workspace.read_with(cx, |view, _| view.request_pane().clone());
+
+    cx.wait_for(window, Duration::from_secs(5), {
+        let store = store.clone();
+        move |_, cx| {
+            let s = store.read(cx);
+            s.active_collection_name() == Some("Personal") && !s.is_collection_busy()
+        }
+    })
+    .await;
+
+    let spec_yaml = concat!(
+        "openapi: 3.1.0\n",
+        "info:\n",
+        "  title: Remote Spec\n",
+        "  version: 1.0.0\n",
+        "servers:\n",
+        "  - url: /api/v3\n",
+        "paths:\n",
+        "  /ping:\n",
+        "    get:\n",
+        "      summary: Ping Service\n",
+        "      responses:\n",
+        "        200:\n",
+        "          description: OK\n",
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback spec server");
+    let address = listener.local_addr().expect("spec server address");
+    let body_clone = spec_yaml.to_owned();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept spec request");
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        let mut buf = [0_u8; 1024];
+        let _ = stream.read(&mut buf);
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/yaml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body_clone.len(),
+            body_clone
+        )
+        .expect("write spec response");
+    });
+
+    let dialog_view = cx
+        .update_window(window, |_, window, cx| {
+            let view = workspace.update(cx, |ws, cx| {
+                ws.open_import_collection_dialog_for_test(window, cx)
+            });
+            view.update(cx, |view, cx| {
+                view.select_tab(ImportSourceTab::Url, window, cx);
+                view.url_input().update(cx, |input, cx| {
+                    input.set_value(format!("http://{address}/docs/openapi.yaml"), window, cx);
+                });
+                view.fetch_url(window, cx);
+            });
+            view
+        })
+        .expect("start remote spec fetch");
+
+    wait_for_real(cx, window, Duration::from_secs(5), {
+        let dialog_view = dialog_view.clone();
+        move |_, cx| {
+            let state = dialog_view.read(cx);
+            !state.is_loading()
+                && (state.parsed_spec().is_some() || state.error_message().is_some())
+        }
+    });
+    server.join().expect("spec server thread finished");
+
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(dialog_view.read(cx).error_message(), None);
+        let preview = dialog_view
+            .read(cx)
+            .parsed_spec()
+            .expect("remote spec should parse")
+            .preview()
+            .clone();
+        assert_eq!(preview.format, pakpos::interchange::SpecFormat::OpenApi31);
+        assert_eq!(preview.default_base_url, format!("http://{address}/api/v3"));
+        window.click("confirm-import-collection", cx);
+        window.render_frame(cx);
+    })
+    .expect("confirm remote spec import");
+
+    cx.wait_for(window, Duration::from_secs(5), {
+        let store = store.clone();
+        move |_, cx| {
+            let s = store.read(cx);
+            s.active_collection_name() == Some("Remote Spec")
+                && !s.is_collection_busy()
+                && s.active_request_id().is_some()
+        }
+    })
+    .await;
+
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            request_pane.read(cx).collect_request(cx).url,
+            format!("http://{address}/api/v3/ping")
+        );
+    })
+    .expect("verify resolved remote server URL in editor");
+
+    // Verify invalid pasted content surfaces inline error and keeps Import disabled.
+    let error_dialog = cx
+        .update_window(window, |_, window, cx| {
+            let view = workspace.update(cx, |ws, cx| {
+                ws.open_import_collection_dialog_for_test(window, cx)
+            });
+            view.update(cx, |view, cx| {
+                view.select_tab(ImportSourceTab::Paste, window, cx);
+                view.paste_input().update(cx, |input, cx| {
+                    input.set_value("{\"not_a_spec\": true}".to_owned(), window, cx);
+                });
+                view.inspect_pasted_now(window, cx);
+            });
+            view
+        })
+        .expect("inspect invalid pasted spec");
+
+    cx.wait_for(window, Duration::from_secs(5), {
+        let error_dialog = error_dialog.clone();
+        move |_, cx| error_dialog.read(cx).error_message().is_some()
+    })
+    .await;
+
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(!error_dialog.read(cx).can_import(cx));
+        assert!(
+            error_dialog
+                .read(cx)
+                .error_message()
+                .unwrap()
+                .contains("Unrecognized specification format")
+        );
+        window.click("cancel-import-collection", cx);
+        window.render_frame(cx);
+        assert!(!window.has_active_dialog(cx));
+    })
+    .expect("verify error dialog state and cancel");
+
+    let disk = CollectionStore::open(&db_path).expect("reopen sqlite");
+    assert_eq!(disk.list_collections().expect("list collections").len(), 2);
+}
+
+#[gpui_kit::test]
+async fn workspace_exports_and_reimports_openapi_yaml_and_json_with_private_permissions(
+    cx: &mut TestAppContext,
+) {
+    let (dir, db_path, window, workspace) = open_test_workspace(cx);
+    let store = workspace.read_with(cx, |view, _| view.store().clone());
+    let request_pane = workspace.read_with(cx, |view, _| view.request_pane().clone());
+
+    cx.wait_for(window, Duration::from_secs(5), {
+        let store = store.clone();
+        move |_, cx| {
+            let s = store.read(cx);
+            s.active_collection_name() == Some("Personal") && !s.is_collection_busy()
+        }
+    })
+    .await;
+
+    cx.update(|cx| {
+        store.update(cx, |store, cx| store.add_request(None, cx));
+    });
+    cx.wait_for(window, Duration::from_secs(5), {
+        let store = store.clone();
+        move |_, cx| {
+            let s = store.read(cx);
+            !s.is_collection_busy() && !s.is_dirty() && s.active_request_id().is_some()
+        }
+    })
+    .await;
+
+    let req = Request {
+        method: Method::PUT,
+        url: "https://api.example.test/v1/items/{id}?dryRun=true".to_owned(),
+        headers: vec![
+            KeyValue::enabled("X-Token", "abc"),
+            KeyValue {
+                enabled: false,
+                name: "X-Optional".to_owned(),
+                value: "off".to_owned(),
+            },
+        ],
+        body: RequestBody::Json("{\n  \"enabled\": true\n}".to_owned()),
+    };
+
+    let yaml_path = dir.path().join("Personal.openapi.yaml");
+    cx.update_window(window, |_, window, cx| {
+        request_pane.update(cx, |pane, cx| pane.apply_request(&req, window, cx));
+        let captured = request_pane.read(cx).collect_request(cx);
+        store.update(cx, |store, cx| {
+            store.flush_and_transition(
+                Some(captured),
+                PendingTransition::ExportCollection(ExportCollectionRequest {
+                    destination: yaml_path.clone(),
+                    format: ExportFormat::OpenApi31,
+                    encoding: TextEncoding::Yaml,
+                }),
+                cx,
+            );
+        });
+    })
+    .expect("export OpenAPI 3.1 YAML");
+
+    cx.wait_for(window, Duration::from_secs(5), {
+        let store = store.clone();
+        let yaml_path = yaml_path.clone();
+        move |_, cx| !store.read(cx).is_collection_busy() && yaml_path.exists()
+    })
+    .await;
+
+    let mode = fs::metadata(&yaml_path)
+        .expect("yaml export metadata")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(
+        mode, 0o600,
+        "OpenAPI YAML export should use 0600 permissions"
+    );
+
+    let json_path = dir.path().join("Personal.openapi.json");
+    cx.update(|cx| {
+        store.update(cx, |store, cx| {
+            store.flush_and_transition(
+                None,
+                PendingTransition::ExportCollection(ExportCollectionRequest {
+                    destination: json_path.clone(),
+                    format: ExportFormat::OpenApi30,
+                    encoding: TextEncoding::Json,
+                }),
+                cx,
+            );
+        });
+    });
+
+    cx.wait_for(window, Duration::from_secs(5), {
+        let store = store.clone();
+        let json_path = json_path.clone();
+        move |_, cx| !store.read(cx).is_collection_busy() && json_path.exists()
+    })
+    .await;
+
+    let json_mode = fs::metadata(&json_path)
+        .expect("json export metadata")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(
+        json_mode, 0o600,
+        "OpenAPI JSON export should use 0600 permissions"
+    );
+
+    let original_id = store
+        .read_with(cx, |store, _| store.active_collection_id())
+        .expect("original collection id");
+
+    // Re-import the exported OpenAPI 3.1 YAML file and confirm request fidelity.
+    cx.update(|cx| {
+        store.update(cx, |store, cx| {
+            store.flush_and_transition(
+                None,
+                PendingTransition::ImportCollection(ImportCollectionRequest::File(
+                    yaml_path.clone(),
+                )),
+                cx,
+            );
+        });
+    });
+
+    cx.wait_for(window, Duration::from_secs(5), {
+        let store = store.clone();
+        move |_, cx| {
+            let s = store.read(cx);
+            !s.is_collection_busy()
+                && s.active_collection_id().is_some()
+                && s.active_collection_id() != Some(original_id)
+        }
+    })
+    .await;
+
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(request_pane.read(cx).collect_request(cx), req);
+    })
+    .expect("verify re-imported OpenAPI 3.1 YAML matches original request");
+
+    let disk = CollectionStore::open(&db_path).expect("reopen sqlite");
+    assert_eq!(disk.list_collections().expect("list collections").len(), 2);
+}
+
+#[gpui_kit::test]
+async fn workspace_import_dialog_loads_local_openapi_file_with_multiple_servers(
+    cx: &mut TestAppContext,
+) {
+    let (dir, db_path, window, workspace) = open_test_workspace(cx);
+    let store = workspace.read_with(cx, |view, _| view.store().clone());
+    let request_pane = workspace.read_with(cx, |view, _| view.request_pane().clone());
+
+    cx.wait_for(window, Duration::from_secs(5), {
+        let store = store.clone();
+        move |_, cx| {
+            let s = store.read(cx);
+            s.active_collection_name() == Some("Personal") && !s.is_collection_busy()
+        }
+    })
+    .await;
+
+    let spec_path = dir.path().join("multi-server.openapi.yaml");
+    fs::write(
+        &spec_path,
+        concat!(
+            "openapi: 3.0.3\n",
+            "info:\n",
+            "  title: Multi Server API\n",
+            "  version: 1.0.0\n",
+            "servers:\n",
+            "  - url: https://prod.example.test/v1\n",
+            "    description: Production\n",
+            "  - url: https://staging.example.test/v1\n",
+            "    description: Staging\n",
+            "paths:\n",
+            "  /status:\n",
+            "    get:\n",
+            "      summary: Service Status\n",
+            "      responses:\n",
+            "        200:\n",
+            "          description: OK\n",
+        ),
+    )
+    .expect("write local openapi yaml fixture");
+
+    let dialog_view = cx
+        .update_window(window, |_, window, cx| {
+            let view = workspace.update(cx, |ws, cx| {
+                ws.open_import_collection_dialog_for_test(window, cx)
+            });
+            view.update(cx, |view, cx| view.load_file(spec_path.clone(), window, cx));
+            view
+        })
+        .expect("open import dialog and load local file");
+
+    cx.wait_for(window, Duration::from_secs(5), {
+        let dialog_view = dialog_view.clone();
+        move |_, cx| dialog_view.read(cx).parsed_spec().is_some()
+    })
+    .await;
+
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        let preview = dialog_view
+            .read(cx)
+            .parsed_spec()
+            .expect("parsed local file")
+            .preview()
+            .clone();
+        assert_eq!(preview.format, pakpos::interchange::SpecFormat::OpenApi30);
+        assert_eq!(preview.servers.len(), 2);
+        assert_eq!(preview.default_base_url, "https://prod.example.test/v1");
+
+        window.click("confirm-import-collection", cx);
+        window.render_frame(cx);
+    })
+    .expect("confirm local file import");
+
+    cx.wait_for(window, Duration::from_secs(5), {
+        let store = store.clone();
+        move |_, cx| {
+            let s = store.read(cx);
+            s.active_collection_name() == Some("Multi Server API")
+                && !s.is_collection_busy()
+                && s.active_request_id().is_some()
+        }
+    })
+    .await;
+
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            request_pane.read(cx).collect_request(cx).url,
+            "https://prod.example.test/v1/status"
+        );
+    })
+    .expect("verify local file imported request");
+
+    let disk = CollectionStore::open(&db_path).expect("reopen sqlite");
+    assert_eq!(disk.list_collections().expect("list collections").len(), 2);
 }

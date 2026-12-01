@@ -1,10 +1,10 @@
-//! Modal dialogs (Create Collection, Rename Request, Delete Confirmation) and
-//! XDG Desktop Portal file pickers.
+//! Modal dialogs (Create Collection, Rename Request, Delete Confirmation,
+//! Import Collection, Export Collection) and XDG Desktop Portal file pickers.
 
-use std::{cell::Cell, path::PathBuf, rc::Rc};
+use std::{cell::Cell, path::PathBuf, rc::Rc, sync::Arc};
 
 use gpui_kit::{
-    App, AppContext as _, Context, Focusable as _, ParentElement as _, PathPromptOptions,
+    App, AppContext as _, Context, Entity, Focusable as _, ParentElement as _, PathPromptOptions,
     Styled as _, Window,
     component::{
         Disableable as _, WindowExt as _,
@@ -14,6 +14,12 @@ use gpui_kit::{
         label::Label,
         v_flex,
     },
+    px,
+};
+use pakpos::interchange::{ExportFormat, ImportOptions, ParsedSpec, TextEncoding};
+
+use crate::views::{
+    export_dialog::ExportCollectionDialogView, import_dialog::ImportCollectionDialogView,
 };
 
 type DialogSubmit = Rc<dyn Fn(&mut Window, &mut App)>;
@@ -207,9 +213,117 @@ pub(crate) fn prompt_single_file<V: 'static>(
     .detach();
 }
 
+/// Opens the unified modal Import Collection dialog (File, URL, or Paste).
+pub(crate) fn open_import_collection_dialog(
+    window: &mut Window,
+    cx: &mut App,
+    on_import: impl Fn(Arc<ParsedSpec>, ImportOptions, &mut Window, &mut App) + 'static,
+) -> Entity<ImportCollectionDialogView> {
+    let view = cx.new(|cx| ImportCollectionDialogView::new(window, cx));
+    let on_import = Rc::new(on_import);
+    let view_for_dialog = view.clone();
+    let view_for_close = view.clone();
+
+    window.open_dialog(cx, move |dialog, _, cx| {
+        let can_import = view_for_dialog.read(cx).can_import(cx);
+        let view_for_confirm = view_for_dialog.clone();
+        let on_import = Rc::clone(&on_import);
+        let view_for_cancel = view_for_close.clone();
+        let view_for_on_close = view_for_close.clone();
+
+        dialog
+            .title("Import collection")
+            .w(px(560.))
+            .on_close(move |_, _, cx| {
+                view_for_on_close.update(cx, |view, cx| view.cancel_active_op(cx));
+            })
+            .child(view_for_dialog.clone())
+            .footer(
+                DialogFooter::new()
+                    .child(
+                        Button::new("cancel-import-collection")
+                            .label("Cancel")
+                            .on_click(move |_, window, cx| {
+                                view_for_cancel.update(cx, |view, cx| view.cancel_active_op(cx));
+                                window.close_dialog(cx);
+                            }),
+                    )
+                    .child(
+                        Button::new("confirm-import-collection")
+                            .primary()
+                            .label("Import")
+                            .disabled(!can_import)
+                            .on_click(move |_, window, cx| {
+                                let Some((spec, options)) =
+                                    view_for_confirm.read(cx).build_submission(cx)
+                                else {
+                                    return;
+                                };
+                                window.close_dialog(cx);
+                                on_import(spec, options, window, cx);
+                            }),
+                    ),
+            )
+    });
+
+    view
+}
+
+/// Opens the unified modal Export Collection dialog (format and JSON/YAML picker).
+pub(crate) fn open_export_collection_dialog(
+    collection_name: String,
+    request_count: usize,
+    window: &mut Window,
+    cx: &mut App,
+    on_export: impl Fn(ExportFormat, TextEncoding, String, &mut Window, &mut App) + 'static,
+) -> Entity<ExportCollectionDialogView> {
+    let view = cx.new(|_| ExportCollectionDialogView::new(collection_name, request_count));
+    let on_export = Rc::new(on_export);
+    let view_for_dialog = view.clone();
+
+    window.open_dialog(cx, move |dialog, _, _| {
+        let view_for_confirm = view_for_dialog.clone();
+        let on_export = Rc::clone(&on_export);
+
+        dialog
+            .title("Export collection")
+            .w(px(460.))
+            .child(view_for_dialog.clone())
+            .footer(
+                DialogFooter::new()
+                    .child(
+                        Button::new("cancel-export-collection")
+                            .label("Cancel")
+                            .on_click(|_, window, cx| {
+                                window.close_dialog(cx);
+                            }),
+                    )
+                    .child(
+                        Button::new("confirm-export-collection")
+                            .primary()
+                            .label("Export…")
+                            .on_click(move |_, window, cx| {
+                                let (format, encoding, suggested) = {
+                                    let state = view_for_confirm.read(cx);
+                                    (
+                                        state.format(),
+                                        state.effective_encoding(),
+                                        state.suggested_filename(),
+                                    )
+                                };
+                                window.close_dialog(cx);
+                                on_export(format, encoding, suggested, window, cx);
+                            }),
+                    ),
+            )
+    });
+
+    view
+}
+
 /// Prompts via the Linux XDG Desktop Portal for a destination path to export a
-/// Postman collection JSON file.
-pub(crate) fn prompt_export_postman_file<V: 'static>(
+/// collection file.
+pub(crate) fn prompt_export_file<V: 'static>(
     suggested_filename: String,
     window: &mut Window,
     cx: &mut Context<V>,

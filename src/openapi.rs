@@ -1,0 +1,2686 @@
+//! Swagger 2.0 and OpenAPI 3.0 / 3.1 interoperability.
+//!
+//! Converts Swagger 2.0 and OpenAPI 3.0.x / 3.1.x specifications (parsed into
+//! order-preserving `serde_json::Value` trees) into Pakpos's native flat
+//! collection model, and exports native collections to schema-valid OpenAPI
+//! 3.0.3 or 3.1.0 documents.
+//!
+//! Only local JSON Pointer `$ref` references (`#/...`) are resolved; external
+//! file or network `$ref`s are never fetched automatically.
+
+use std::{
+    collections::{HashMap, HashSet},
+    fmt,
+    path::PathBuf,
+};
+
+use percent_encoding::{AsciiSet, CONTROLS, percent_decode_str, utf8_percent_encode};
+use serde_json::{Map, Number, Value, json};
+use url::Url;
+
+use crate::{
+    collections::{CollectionRequest, CollectionSummary},
+    config::{OPENAPI_3_0_VERSION, OPENAPI_3_1_VERSION, SPEC_SCHEMA_MAX_DEPTH},
+    models::{
+        KeyValue, Method, MultipartField, MultipartValue, Request, RequestBody,
+        parse_supported_method,
+    },
+    postman::ImportedCollection,
+};
+
+/// Characters percent-encoded when substituting a path parameter value into a
+/// single URL path segment.
+const PATH_SEGMENT_ENCODE_SET: &AsciiSet = &CONTROLS
+    .add(b' ')
+    .add(b'"')
+    .add(b'#')
+    .add(b'%')
+    .add(b'/')
+    .add(b'<')
+    .add(b'>')
+    .add(b'?')
+    .add(b'`')
+    .add(b'{')
+    .add(b'}');
+
+const DEFAULT_FALLBACK_BASE_URL: &str = "http://localhost";
+
+/// Supported OpenAPI / Swagger specification versions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenApiVersion {
+    Swagger20,
+    V30,
+    V31,
+}
+
+impl OpenApiVersion {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Swagger20 => "Swagger 2.0",
+            Self::V30 => "OpenAPI 3.0",
+            Self::V31 => "OpenAPI 3.1",
+        }
+    }
+}
+
+/// Target OpenAPI version when exporting a Pakpos collection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenApiExportVersion {
+    V30,
+    V31,
+}
+
+impl OpenApiExportVersion {
+    pub const fn version_string(self) -> &'static str {
+        match self {
+            Self::V30 => OPENAPI_3_0_VERSION,
+            Self::V31 => OPENAPI_3_1_VERSION,
+        }
+    }
+}
+
+/// A resolved server option discovered in an OpenAPI or Swagger specification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerChoice {
+    pub url: String,
+    pub description: Option<String>,
+}
+
+/// User-supplied overrides applied when converting a specification into a
+/// Pakpos collection.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OpenApiImportOptions {
+    pub collection_name: Option<String>,
+    pub base_url: Option<String>,
+}
+
+/// Lightweight inspection metadata extracted from an OpenAPI / Swagger document.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenApiInspection {
+    pub version: OpenApiVersion,
+    pub raw_version: String,
+    pub title: String,
+    pub request_count: usize,
+    pub skipped_method_count: usize,
+    pub servers: Vec<ServerChoice>,
+    pub default_base_url: String,
+    pub warnings: Vec<String>,
+}
+
+/// Result of importing an OpenAPI or Swagger specification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenApiImportResult {
+    pub collection: ImportedCollection,
+    pub warnings: Vec<String>,
+}
+
+/// Result of exporting a Pakpos collection to OpenAPI 3.0 / 3.1 JSON value form.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OpenApiExportDocument {
+    pub value: Value,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenApiError(String);
+
+impl OpenApiError {
+    pub(crate) fn new(message: impl Into<String>) -> Self {
+        Self(message.into())
+    }
+}
+
+impl fmt::Display for OpenApiError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for OpenApiError {}
+
+/// Detects whether a parsed JSON/YAML document is Swagger 2.0, OpenAPI 3.0, or
+/// OpenAPI 3.1. Returns `Ok(None)` if neither `openapi` nor `swagger` keys are
+/// present at the document root.
+pub fn detect_version(root: &Value) -> Result<Option<(OpenApiVersion, String)>, OpenApiError> {
+    let Some(object) = root.as_object() else {
+        return Ok(None);
+    };
+    if let Some(version_val) = object.get("openapi") {
+        let Some(version) = version_val.as_str() else {
+            return Err(OpenApiError::new(
+                "The OpenAPI specification has a non-string ‘openapi’ version field.",
+            ));
+        };
+        let trimmed = version.trim();
+        if trimmed == "3.1" || trimmed.starts_with("3.1.") {
+            return Ok(Some((OpenApiVersion::V31, trimmed.to_owned())));
+        }
+        if trimmed == "3.0" || trimmed.starts_with("3.0.") {
+            return Ok(Some((OpenApiVersion::V30, trimmed.to_owned())));
+        }
+        return Err(OpenApiError::new(format!(
+            "OpenAPI version ‘{trimmed}’ is not supported. Supported versions: OpenAPI 3.0, OpenAPI 3.1, and Swagger 2.0."
+        )));
+    }
+    if let Some(version_val) = object.get("swagger") {
+        let Some(version) = version_val.as_str() else {
+            return Err(OpenApiError::new(
+                "The Swagger specification has a non-string ‘swagger’ version field.",
+            ));
+        };
+        let trimmed = version.trim();
+        if trimmed == "2.0" {
+            return Ok(Some((OpenApiVersion::Swagger20, trimmed.to_owned())));
+        }
+        return Err(OpenApiError::new(format!(
+            "Swagger version ‘{trimmed}’ is not supported. Supported versions: Swagger 2.0, OpenAPI 3.0, and OpenAPI 3.1."
+        )));
+    }
+    Ok(None)
+}
+
+/// Inspects an OpenAPI / Swagger document to populate preview metadata and
+/// available server choices before importing.
+pub fn inspect_document(
+    root: &Value,
+    origin_url: Option<&Url>,
+) -> Result<OpenApiInspection, OpenApiError> {
+    let (version, raw_version) = detect_version(root)?.ok_or_else(|| {
+        OpenApiError::new("Document is not a Swagger 2.0 or OpenAPI 3.0/3.1 specification.")
+    })?;
+    let object = root
+        .as_object()
+        .ok_or_else(|| OpenApiError::new("An OpenAPI specification must be an object."))?;
+    let title = extract_title(object)?;
+    let paths = extract_paths(object, version)?;
+    let (servers, default_base_url, missing_server) = extract_servers(object, version, origin_url);
+
+    let mut request_count = 0usize;
+    let mut skipped_methods: Vec<String> = Vec::new();
+    let mut external_ref_count = 0usize;
+
+    if let Some(paths_map) = paths {
+        for (_path_str, raw_path_item) in paths_map {
+            let Some(path_item) = resolve_object_ref(root, raw_path_item, &mut external_ref_count)
+            else {
+                continue;
+            };
+            for (key, value) in path_item {
+                if !value.is_object() {
+                    continue;
+                }
+                match classify_path_method(key) {
+                    PathMethodKind::Supported(_) => request_count += 1,
+                    PathMethodKind::Unsupported(upper) => skipped_methods.push(upper),
+                    PathMethodKind::NotAMethod => {}
+                }
+            }
+        }
+    }
+
+    let mut warnings = Vec::new();
+    if missing_server {
+        warnings.push(format!(
+            "No server URL is defined in this specification; defaulting to {default_base_url}."
+        ));
+    }
+    if !skipped_methods.is_empty() {
+        warnings.push(format_skipped_methods_warning(&skipped_methods));
+    }
+    if external_ref_count > 0 {
+        warnings.push(format_external_ref_warning(external_ref_count));
+    }
+    if request_count == 0 {
+        warnings.push("No supported HTTP operations were found in this specification.".to_owned());
+    }
+
+    Ok(OpenApiInspection {
+        version,
+        raw_version,
+        title,
+        request_count,
+        skipped_method_count: skipped_methods.len(),
+        servers,
+        default_base_url,
+        warnings,
+    })
+}
+
+/// Converts a parsed Swagger 2.0 or OpenAPI 3.0/3.1 document into Pakpos's flat
+/// collection model.
+pub fn import_document(
+    root: &Value,
+    origin_url: Option<&Url>,
+    options: &OpenApiImportOptions,
+) -> Result<OpenApiImportResult, OpenApiError> {
+    let (version, _raw_version) = detect_version(root)?.ok_or_else(|| {
+        OpenApiError::new("Document is not a Swagger 2.0 or OpenAPI 3.0/3.1 specification.")
+    })?;
+    let object = root
+        .as_object()
+        .ok_or_else(|| OpenApiError::new("An OpenAPI specification must be an object."))?;
+    let default_title = extract_title(object)?;
+    let paths = extract_paths(object, version)?;
+    let (_servers, default_base_url, missing_server) = extract_servers(object, version, origin_url);
+
+    let collection_name = options
+        .collection_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .unwrap_or(&default_title);
+
+    let user_base_url = options
+        .base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|url| !url.is_empty());
+
+    let summary = CollectionSummary::new(collection_name);
+    let mut requests = Vec::new();
+    let mut skipped_methods: Vec<String> = Vec::new();
+    let mut external_ref_count = 0usize;
+
+    let root_consumes = string_array(object.get("consumes"));
+    let root_security = object.get("security").and_then(Value::as_array);
+
+    if let Some(paths_map) = paths {
+        for (path_template, raw_path_item) in paths_map {
+            let Some(path_item) = resolve_object_ref(root, raw_path_item, &mut external_ref_count)
+            else {
+                continue;
+            };
+            let path_params =
+                collect_parameters(root, path_item.get("parameters"), &mut external_ref_count);
+            let path_servers = if version == OpenApiVersion::Swagger20 {
+                Vec::new()
+            } else {
+                extract_oas3_servers(path_item.get("servers"), origin_url)
+            };
+
+            for (key, value) in path_item {
+                let Some(operation) = value.as_object() else {
+                    continue;
+                };
+                let method = match classify_path_method(key) {
+                    PathMethodKind::Supported(method) => method,
+                    PathMethodKind::Unsupported(upper) => {
+                        skipped_methods.push(upper);
+                        continue;
+                    }
+                    PathMethodKind::NotAMethod => continue,
+                };
+
+                let op_params =
+                    collect_parameters(root, operation.get("parameters"), &mut external_ref_count);
+                let merged_params = merge_parameters(path_params.clone(), op_params);
+
+                let op_servers = if version == OpenApiVersion::Swagger20 {
+                    Vec::new()
+                } else {
+                    extract_oas3_servers(operation.get("servers"), origin_url)
+                };
+
+                let base_url = user_base_url
+                    .or_else(|| op_servers.first().map(|server| server.url.as_str()))
+                    .or_else(|| path_servers.first().map(|server| server.url.as_str()))
+                    .unwrap_or(default_base_url.as_str());
+
+                let (body, custom_content_type) = match version {
+                    OpenApiVersion::Swagger20 => build_swagger2_body(
+                        root,
+                        operation,
+                        &merged_params,
+                        &root_consumes,
+                        &mut external_ref_count,
+                    ),
+                    OpenApiVersion::V30 | OpenApiVersion::V31 => {
+                        build_oas3_body(root, operation, &mut external_ref_count)
+                    }
+                };
+
+                let is_multipart = matches!(body, RequestBody::Multipart(_));
+                let mut headers = Vec::new();
+                let mut query_pairs: Vec<(String, String)> = Vec::new();
+                let mut rendered_path = path_template.clone();
+
+                for param in &merged_params {
+                    let Some(name) = param.get("name").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let Some(location) = param.get("in").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let required = param
+                        .get("required")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+
+                    match location {
+                        "path" => {
+                            if let Some(sample) =
+                                extract_explicit_param_sample(root, param, &mut external_ref_count)
+                            {
+                                let encoded = utf8_percent_encode(&sample, PATH_SEGMENT_ENCODE_SET)
+                                    .to_string();
+                                rendered_path =
+                                    rendered_path.replace(&format!("{{{name}}}"), &encoded);
+                            }
+                        }
+                        "query" if required => {
+                            let sample =
+                                extract_explicit_param_sample(root, param, &mut external_ref_count)
+                                    .or_else(|| {
+                                        synthesize_param_sample(
+                                            root,
+                                            param,
+                                            &mut external_ref_count,
+                                        )
+                                    })
+                                    .unwrap_or_default();
+                            query_pairs.push((name.to_owned(), sample));
+                        }
+                        "header" => {
+                            if is_multipart && name.eq_ignore_ascii_case("content-type") {
+                                continue;
+                            }
+                            let sample =
+                                extract_explicit_param_sample(root, param, &mut external_ref_count)
+                                    .unwrap_or_default();
+                            headers.push(KeyValue {
+                                enabled: required,
+                                name: name.to_owned(),
+                                value: sample,
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+
+                if let Some(content_type) = custom_content_type
+                    && !is_multipart
+                    && !headers
+                        .iter()
+                        .any(|header| header.name.eq_ignore_ascii_case("content-type"))
+                {
+                    headers.push(KeyValue::enabled("Content-Type", content_type));
+                }
+
+                apply_security_requirements(
+                    root,
+                    version,
+                    operation.get("security").and_then(Value::as_array),
+                    root_security,
+                    &mut headers,
+                    &mut query_pairs,
+                    &mut external_ref_count,
+                );
+
+                let url = build_request_url(base_url, &rendered_path, &query_pairs);
+                let name = operation_display_name(operation, &method, path_template);
+                let position = u32::try_from(requests.len()).map_err(|_| {
+                    OpenApiError::new("The specification contains too many operations.")
+                })?;
+
+                requests.push(CollectionRequest::new(
+                    summary.id,
+                    name,
+                    position,
+                    Request {
+                        method,
+                        url,
+                        headers,
+                        body,
+                    },
+                ));
+            }
+        }
+    }
+
+    let mut warnings = Vec::new();
+    if missing_server && user_base_url.is_none() {
+        warnings.push(format!(
+            "No server URL was defined in this specification; defaulted to {default_base_url}."
+        ));
+    }
+    if !skipped_methods.is_empty() {
+        warnings.push(format_skipped_methods_warning(&skipped_methods));
+    }
+    if external_ref_count > 0 {
+        warnings.push(format_external_ref_warning(external_ref_count));
+    }
+
+    Ok(OpenApiImportResult {
+        collection: ImportedCollection { summary, requests },
+        warnings,
+    })
+}
+
+/// Exports a Pakpos collection into a schema-valid OpenAPI 3.0.3 or 3.1.0
+/// document (returned as an insertion-order-preserving `serde_json::Value`).
+pub fn export_document(
+    collection: &CollectionSummary,
+    requests: &[CollectionRequest],
+    version: OpenApiExportVersion,
+) -> OpenApiExportDocument {
+    let mut warnings = Vec::new();
+    let mut origins: Vec<String> = Vec::new();
+    let mut parsed_urls: Vec<ParsedExportUrl> = Vec::with_capacity(requests.len());
+
+    for request in requests {
+        let parsed = parse_url_for_export(&request.request.url);
+        if let Some(origin) = &parsed.origin
+            && !origins.contains(origin)
+        {
+            origins.push(origin.clone());
+        }
+        parsed_urls.push(parsed);
+    }
+
+    let primary_origin = origins.first().cloned();
+    let mut paths = Map::new();
+
+    for (request, parsed_url) in requests.iter().zip(parsed_urls) {
+        let method_key = request.request.method.as_str().to_ascii_lowercase();
+        let path_entry = paths
+            .entry(parsed_url.path.clone())
+            .or_insert_with(|| Value::Object(Map::new()));
+        let Some(path_object) = path_entry.as_object_mut() else {
+            continue;
+        };
+
+        if path_object.contains_key(&method_key) {
+            warnings.push(format!(
+                "Skipped duplicate {} {} (‘{}’) because OpenAPI paths allow one operation per HTTP method.",
+                request.request.method.as_str(),
+                parsed_url.path,
+                request.summary.name,
+            ));
+            continue;
+        }
+
+        let mut operation = Map::new();
+        operation.insert(
+            "summary".to_owned(),
+            Value::String(request.summary.name.clone()),
+        );
+
+        if let Some(origin) = parsed_url.origin
+            && primary_origin.as_deref() != Some(origin.as_str())
+        {
+            operation.insert("servers".to_owned(), json!([{ "url": origin }]));
+        }
+
+        let explicit_content_type = request.request.headers.iter().find_map(|header| {
+            (header.enabled && header.name.eq_ignore_ascii_case("content-type")).then(|| {
+                header
+                    .value
+                    .split(';')
+                    .next()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_owned()
+            })
+        });
+
+        let parameters = build_export_parameters(
+            &parsed_url.path,
+            &parsed_url.query_pairs,
+            &request.request.headers,
+            &request.request.body,
+        );
+        if !parameters.is_empty() {
+            operation.insert("parameters".to_owned(), Value::Array(parameters));
+        }
+
+        if let Some(request_body) = build_export_request_body(
+            &request.request.body,
+            explicit_content_type.as_deref(),
+            version,
+        ) {
+            operation.insert("requestBody".to_owned(), request_body);
+        }
+
+        operation.insert(
+            "responses".to_owned(),
+            json!({
+                "200": {
+                    "description": "Successful response"
+                }
+            }),
+        );
+
+        path_object.insert(method_key, Value::Object(operation));
+    }
+
+    let mut root = Map::new();
+    root.insert(
+        "openapi".to_owned(),
+        Value::String(version.version_string().to_owned()),
+    );
+    root.insert(
+        "info".to_owned(),
+        json!({
+            "title": collection.name,
+            "version": "1.0.0",
+        }),
+    );
+    if !origins.is_empty() {
+        let server_values = origins
+            .into_iter()
+            .map(|url| json!({ "url": url }))
+            .collect();
+        root.insert("servers".to_owned(), Value::Array(server_values));
+    }
+    root.insert("paths".to_owned(), Value::Object(paths));
+
+    OpenApiExportDocument {
+        value: Value::Object(root),
+        warnings,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers: inspection & metadata
+// ---------------------------------------------------------------------------
+
+enum PathMethodKind {
+    Supported(Method),
+    Unsupported(String),
+    NotAMethod,
+}
+
+fn classify_path_method(key: &str) -> PathMethodKind {
+    let lower = key.to_ascii_lowercase();
+    match lower.as_str() {
+        "get" | "post" | "put" | "patch" | "delete" | "head" => {
+            let upper = key.to_ascii_uppercase();
+            match parse_supported_method(&upper) {
+                Ok(method) => PathMethodKind::Supported(method),
+                Err(_) => PathMethodKind::Unsupported(upper),
+            }
+        }
+        "options" | "trace" | "query" => PathMethodKind::Unsupported(key.to_ascii_uppercase()),
+        _ => PathMethodKind::NotAMethod,
+    }
+}
+
+fn extract_title(root: &Map<String, Value>) -> Result<String, OpenApiError> {
+    let info = root
+        .get("info")
+        .and_then(Value::as_object)
+        .ok_or_else(|| OpenApiError::new("The specification is missing its info object."))?;
+    let title = info
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|title| !title.is_empty())
+        .ok_or_else(|| OpenApiError::new("The specification needs an info.title."))?;
+    Ok(title.to_owned())
+}
+
+fn extract_paths(
+    root: &Map<String, Value>,
+    version: OpenApiVersion,
+) -> Result<Option<&Map<String, Value>>, OpenApiError> {
+    match root.get("paths") {
+        Some(Value::Object(paths)) => Ok(Some(paths)),
+        Some(_) => Err(OpenApiError::new(
+            "The specification ‘paths’ field must be an object.",
+        )),
+        None if version == OpenApiVersion::V31 => Ok(None),
+        None => Err(OpenApiError::new(
+            "The specification is missing its paths object.",
+        )),
+    }
+}
+
+fn extract_servers(
+    root: &Map<String, Value>,
+    version: OpenApiVersion,
+    origin_url: Option<&Url>,
+) -> (Vec<ServerChoice>, String, bool) {
+    match version {
+        OpenApiVersion::Swagger20 => extract_swagger2_servers(root, origin_url),
+        OpenApiVersion::V30 | OpenApiVersion::V31 => {
+            let mut servers = extract_oas3_servers(root.get("servers"), origin_url);
+            if servers.is_empty()
+                && let Some(origin) = origin_url.and_then(url_origin)
+            {
+                servers.push(ServerChoice {
+                    url: origin,
+                    description: Some("Specification host".to_owned()),
+                });
+            }
+            if let Some(first) = servers.first() {
+                (servers.clone(), first.url.clone(), false)
+            } else {
+                (Vec::new(), DEFAULT_FALLBACK_BASE_URL.to_owned(), true)
+            }
+        }
+    }
+}
+
+fn extract_swagger2_servers(
+    root: &Map<String, Value>,
+    origin_url: Option<&Url>,
+) -> (Vec<ServerChoice>, String, bool) {
+    let host = root
+        .get("host")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|host| !host.is_empty());
+    let base_path = root
+        .get("basePath")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default();
+    let normalized_base_path = if base_path.is_empty() || base_path == "/" {
+        String::new()
+    } else if base_path.starts_with('/') {
+        base_path.trim_end_matches('/').to_owned()
+    } else {
+        format!("/{}", base_path.trim_end_matches('/'))
+    };
+
+    let mut schemes: Vec<String> = string_array(root.get("schemes"))
+        .into_iter()
+        .map(|scheme| scheme.to_ascii_lowercase())
+        .filter(|scheme| matches!(scheme.as_str(), "http" | "https"))
+        .collect();
+    if schemes.is_empty() {
+        let fallback_scheme = origin_url
+            .map(Url::scheme)
+            .filter(|scheme| matches!(*scheme, "http" | "https"))
+            .unwrap_or("https");
+        schemes.push(fallback_scheme.to_owned());
+    }
+
+    if let Some(host) = host {
+        let servers: Vec<ServerChoice> = schemes
+            .into_iter()
+            .map(|scheme| ServerChoice {
+                url: format!("{scheme}://{host}{normalized_base_path}"),
+                description: None,
+            })
+            .collect();
+        let default = servers[0].url.clone();
+        return (servers, default, false);
+    }
+
+    if let Some(origin) = origin_url.and_then(url_origin) {
+        let url = format!("{origin}{normalized_base_path}");
+        let servers = vec![ServerChoice {
+            url: url.clone(),
+            description: Some("Specification host".to_owned()),
+        }];
+        return (servers, url, false);
+    }
+
+    let fallback = format!("{DEFAULT_FALLBACK_BASE_URL}{normalized_base_path}");
+    (Vec::new(), fallback, true)
+}
+
+fn extract_oas3_servers(
+    servers_value: Option<&Value>,
+    origin_url: Option<&Url>,
+) -> Vec<ServerChoice> {
+    let Some(servers) = servers_value.and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut resolved = Vec::new();
+    for server in servers.iter().filter_map(Value::as_object) {
+        let Some(raw_url) = server
+            .get("url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+        else {
+            continue;
+        };
+        let substituted = substitute_server_variables(raw_url, server.get("variables"));
+        let final_url = resolve_relative_server(&substituted, origin_url);
+        let description = server
+            .get("description")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|desc| !desc.is_empty())
+            .map(str::to_owned);
+        resolved.push(ServerChoice {
+            url: final_url,
+            description,
+        });
+    }
+    resolved
+}
+
+fn substitute_server_variables(template: &str, variables: Option<&Value>) -> String {
+    let Some(vars) = variables.and_then(Value::as_object) else {
+        return template.to_owned();
+    };
+    let mut output = template.to_owned();
+    for (name, spec) in vars {
+        let Some(spec) = spec.as_object() else {
+            continue;
+        };
+        let replacement = spec.get("default").and_then(Value::as_str).or_else(|| {
+            spec.get("enum")
+                .and_then(Value::as_array)
+                .and_then(|values| values.first())
+                .and_then(Value::as_str)
+        });
+        if let Some(value) = replacement {
+            output = output.replace(&format!("{{{name}}}"), value);
+        }
+    }
+    output
+}
+
+fn resolve_relative_server(server_url: &str, origin_url: Option<&Url>) -> String {
+    let lower = server_url.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        return server_url.trim_end_matches('/').to_owned();
+    }
+    if let Some(origin) = origin_url
+        && let Ok(joined) = origin.join(server_url)
+    {
+        return joined.as_str().trim_end_matches('/').to_owned();
+    }
+    if server_url == "/" {
+        return DEFAULT_FALLBACK_BASE_URL.to_owned();
+    }
+    if server_url.starts_with('/') {
+        return format!(
+            "{DEFAULT_FALLBACK_BASE_URL}{}",
+            server_url.trim_end_matches('/')
+        );
+    }
+    server_url.trim_end_matches('/').to_owned()
+}
+
+fn url_origin(url: &Url) -> Option<String> {
+    let host = url.host_str()?;
+    let mut origin = format!("{}://{host}", url.scheme());
+    if let Some(port) = url.port() {
+        origin.push(':');
+        origin.push_str(&port.to_string());
+    }
+    Some(origin)
+}
+
+fn string_array(value: Option<&Value>) -> Vec<String> {
+    value
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn operation_display_name(
+    operation: &Map<String, Value>,
+    method: &Method,
+    path_template: &str,
+) -> String {
+    operation
+        .get("summary")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .or_else(|| {
+            operation
+                .get("operationId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+        })
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("{} {path_template}", method.as_str()))
+}
+
+fn format_skipped_methods_warning(skipped: &[String]) -> String {
+    let mut unique: Vec<&str> = Vec::new();
+    for method in skipped {
+        if !unique.contains(&method.as_str()) {
+            unique.push(method.as_str());
+        }
+    }
+    let count = skipped.len();
+    let noun = if count == 1 {
+        "operation"
+    } else {
+        "operations"
+    };
+    format!(
+        "Skipped {count} {noun} with unsupported HTTP methods ({}).",
+        unique.join(", ")
+    )
+}
+
+fn format_external_ref_warning(count: usize) -> String {
+    let noun = if count == 1 {
+        "external $ref was"
+    } else {
+        "external $refs were"
+    };
+    format!("{count} {noun} skipped because only local document references are resolved.")
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers: local JSON Pointer `$ref` resolution
+// ---------------------------------------------------------------------------
+
+fn resolve_local_ref<'a>(root: &'a Value, ref_str: &str) -> Option<&'a Value> {
+    let pointer = ref_str.strip_prefix('#')?;
+    if pointer.is_empty() {
+        return Some(root);
+    }
+    let pointer = pointer.strip_prefix('/')?;
+    let mut current = root;
+    for raw_segment in pointer.split('/') {
+        let decoded = percent_decode_str(raw_segment).decode_utf8_lossy();
+        let unescaped = decoded.replace("~1", "/").replace("~0", "~");
+        match current {
+            Value::Object(map) => {
+                current = map.get(&unescaped)?;
+            }
+            Value::Array(items) => {
+                let index = unescaped.parse::<usize>().ok()?;
+                current = items.get(index)?;
+            }
+            _ => return None,
+        }
+    }
+    Some(current)
+}
+
+fn resolve_object_ref<'a>(
+    root: &'a Value,
+    value: &'a Value,
+    external_ref_count: &mut usize,
+) -> Option<&'a Map<String, Value>> {
+    let mut current = value;
+    let mut visited: Vec<&str> = Vec::new();
+    for _ in 0..SPEC_SCHEMA_MAX_DEPTH {
+        let object = current.as_object()?;
+        let Some(ref_str) = object.get("$ref").and_then(Value::as_str) else {
+            return Some(object);
+        };
+        if !ref_str.starts_with('#') {
+            *external_ref_count += 1;
+            return None;
+        }
+        if visited.contains(&ref_str) {
+            return None;
+        }
+        visited.push(ref_str);
+        current = resolve_local_ref(root, ref_str)?;
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers: parameters, security, and URL building
+// ---------------------------------------------------------------------------
+
+fn collect_parameters(
+    root: &Value,
+    params_value: Option<&Value>,
+    external_ref_count: &mut usize,
+) -> Vec<Map<String, Value>> {
+    let Some(params) = params_value.and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    params
+        .iter()
+        .filter_map(|param| resolve_object_ref(root, param, external_ref_count).cloned())
+        .collect()
+}
+
+fn merge_parameters(
+    path_params: Vec<Map<String, Value>>,
+    op_params: Vec<Map<String, Value>>,
+) -> Vec<Map<String, Value>> {
+    let mut merged = path_params;
+    for op_param in op_params {
+        let Some(key) = parameter_identity(&op_param) else {
+            continue;
+        };
+        if let Some(existing) = merged
+            .iter_mut()
+            .find(|candidate| parameter_identity(candidate).as_ref() == Some(&key))
+        {
+            *existing = op_param;
+        } else {
+            merged.push(op_param);
+        }
+    }
+    merged
+}
+
+fn parameter_identity(param: &Map<String, Value>) -> Option<(String, String)> {
+    let location = param.get("in")?.as_str()?.to_ascii_lowercase();
+    let name = param.get("name")?.as_str()?;
+    let normalized_name = if location == "header" {
+        name.to_ascii_lowercase()
+    } else {
+        name.to_owned()
+    };
+    Some((location, normalized_name))
+}
+
+fn extract_explicit_param_sample(
+    root: &Value,
+    param: &Map<String, Value>,
+    external_ref_count: &mut usize,
+) -> Option<String> {
+    if let Some(value) = param.get("example") {
+        return value_as_param_string(value);
+    }
+    if let Some(value) = first_examples_map_value(root, param.get("examples"), external_ref_count) {
+        return value_as_param_string(&value);
+    }
+    if let Some(value) = param.get("default") {
+        return value_as_param_string(value);
+    }
+    if let Some(value) = param.get("x-example") {
+        return value_as_param_string(value);
+    }
+    if let Some(schema) = param.get("schema")
+        && let Some(value) =
+            extract_explicit_schema_example(root, schema, 0, &mut Vec::new(), external_ref_count)
+    {
+        return value_as_param_string(&value);
+    }
+    None
+}
+
+fn synthesize_param_sample(
+    root: &Value,
+    param: &Map<String, Value>,
+    external_ref_count: &mut usize,
+) -> Option<String> {
+    if let Some(schema) = param.get("schema") {
+        return synthesize_schema_value(root, schema, 0, &mut Vec::new(), true, external_ref_count)
+            .and_then(|value| value_as_param_string(&value));
+    }
+    // Swagger 2.0 non-body parameter carries type/enum/default directly on the parameter object.
+    let as_value = Value::Object(param.clone());
+    synthesize_schema_value(
+        root,
+        &as_value,
+        0,
+        &mut Vec::new(),
+        true,
+        external_ref_count,
+    )
+    .and_then(|value| value_as_param_string(&value))
+}
+
+fn value_as_param_string(value: &Value) -> Option<String> {
+    match value {
+        Value::Null => None,
+        Value::String(text) => Some(text.clone()),
+        Value::Bool(flag) => Some(flag.to_string()),
+        Value::Number(number) => Some(number.to_string()),
+        Value::Array(items) => {
+            let parts: Vec<String> = items.iter().filter_map(value_as_param_string).collect();
+            Some(parts.join(","))
+        }
+        Value::Object(_) => serde_json::to_string(value).ok(),
+    }
+}
+
+fn build_request_url(base_url: &str, path: &str, query_pairs: &[(String, String)]) -> String {
+    let trimmed_base = base_url.trim().trim_end_matches('/');
+    let mut url = if trimmed_base.is_empty() {
+        path.to_owned()
+    } else if path.is_empty() {
+        trimmed_base.to_owned()
+    } else if path.starts_with('/') {
+        format!("{trimmed_base}{path}")
+    } else {
+        format!("{trimmed_base}/{path}")
+    };
+
+    if !query_pairs.is_empty() {
+        let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+        for (name, value) in query_pairs {
+            serializer.append_pair(name, value);
+        }
+        let encoded = serializer.finish();
+        if !encoded.is_empty() {
+            url.push(if url.contains('?') { '&' } else { '?' });
+            url.push_str(&encoded);
+        }
+    }
+
+    url
+}
+
+fn apply_security_requirements(
+    root: &Value,
+    version: OpenApiVersion,
+    op_security: Option<&Vec<Value>>,
+    root_security: Option<&Vec<Value>>,
+    headers: &mut Vec<KeyValue>,
+    query_pairs: &mut Vec<(String, String)>,
+    external_ref_count: &mut usize,
+) {
+    let effective = op_security.or(root_security);
+    let Some(requirements) = effective else {
+        return;
+    };
+    let Some(first_requirement) = requirements.first().and_then(Value::as_object) else {
+        return;
+    };
+
+    let schemes_map = match version {
+        OpenApiVersion::Swagger20 => root.get("securityDefinitions").and_then(Value::as_object),
+        OpenApiVersion::V30 | OpenApiVersion::V31 => root
+            .get("components")
+            .and_then(Value::as_object)
+            .and_then(|components| components.get("securitySchemes"))
+            .and_then(Value::as_object),
+    };
+    let Some(schemes_map) = schemes_map else {
+        return;
+    };
+
+    for scheme_name in first_requirement.keys() {
+        let Some(raw_scheme) = schemes_map.get(scheme_name) else {
+            continue;
+        };
+        let Some(scheme) = resolve_object_ref(root, raw_scheme, external_ref_count) else {
+            continue;
+        };
+        let scheme_type = scheme
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+
+        match scheme_type.as_str() {
+            "http" => {
+                let http_scheme = scheme
+                    .get("scheme")
+                    .and_then(Value::as_str)
+                    .unwrap_or("bearer")
+                    .to_ascii_lowercase();
+                let value = match http_scheme.as_str() {
+                    "bearer" => "Bearer <token>".to_owned(),
+                    "basic" => "Basic <credentials>".to_owned(),
+                    other => format!("{other} <credentials>"),
+                };
+                push_header_if_absent(headers, "Authorization", value);
+            }
+            "basic" => {
+                push_header_if_absent(headers, "Authorization", "Basic <credentials>".to_owned());
+            }
+            "oauth2" | "openidconnect" => {
+                push_header_if_absent(headers, "Authorization", "Bearer <token>".to_owned());
+            }
+            "apikey" => {
+                let Some(key_name) = scheme
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .filter(|name| !name.is_empty())
+                else {
+                    continue;
+                };
+                let location = scheme
+                    .get("in")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                match location.as_str() {
+                    "header" => {
+                        push_header_if_absent(headers, key_name, "<api-key>".to_owned());
+                    }
+                    "query" if !query_pairs.iter().any(|(name, _)| name == key_name) => {
+                        query_pairs.push((key_name.to_owned(), "<api-key>".to_owned()));
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn push_header_if_absent(headers: &mut Vec<KeyValue>, name: &str, value: String) {
+    if !headers
+        .iter()
+        .any(|header| header.name.eq_ignore_ascii_case(name))
+    {
+        headers.push(KeyValue::enabled(name, value));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers: request body synthesis
+// ---------------------------------------------------------------------------
+
+fn build_oas3_body(
+    root: &Value,
+    operation: &Map<String, Value>,
+    external_ref_count: &mut usize,
+) -> (RequestBody, Option<String>) {
+    let Some(raw_body) = operation.get("requestBody") else {
+        return (RequestBody::None, None);
+    };
+    let Some(body_obj) = resolve_object_ref(root, raw_body, external_ref_count) else {
+        return (RequestBody::None, None);
+    };
+    let Some(content) = body_obj.get("content").and_then(Value::as_object) else {
+        return (RequestBody::None, None);
+    };
+    let Some((media_type, media_obj)) = select_preferred_media_type(content) else {
+        return (RequestBody::None, None);
+    };
+
+    let lower = media_type
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+
+    if is_json_media_type(&lower) {
+        let value = extract_media_type_value(root, media_obj, external_ref_count)
+            .unwrap_or_else(|| json!({}));
+        let formatted = serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".to_owned());
+        let custom_ct = (lower != "application/json").then(|| lower.clone());
+        return (RequestBody::Json(formatted), custom_ct);
+    }
+
+    if lower == "application/x-www-form-urlencoded" {
+        let fields = extract_form_urlencoded_fields(root, media_obj, external_ref_count);
+        return (RequestBody::FormUrlEncoded(fields), None);
+    }
+
+    if lower == "multipart/form-data" {
+        let fields = extract_multipart_fields(root, media_obj, external_ref_count);
+        return (RequestBody::Multipart(fields), None);
+    }
+
+    if is_xml_media_type(&lower) {
+        let xml = extract_xml_body(root, media_obj, external_ref_count);
+        let custom_ct = (lower != "application/xml").then(|| lower.clone());
+        return (RequestBody::Xml(xml), custom_ct);
+    }
+
+    if lower.starts_with("text/") {
+        let text = extract_text_body(root, media_obj, external_ref_count);
+        let custom_ct = (lower != "text/plain").then(|| lower.clone());
+        return (RequestBody::Text(text), custom_ct);
+    }
+
+    if let Some(value) = extract_media_type_value(root, media_obj, external_ref_count)
+        && let Some(text) = value_as_param_string(&value)
+    {
+        return (RequestBody::Text(text), Some(lower));
+    }
+
+    (RequestBody::None, None)
+}
+
+fn build_swagger2_body(
+    root: &Value,
+    operation: &Map<String, Value>,
+    merged_params: &[Map<String, Value>],
+    root_consumes: &[String],
+    external_ref_count: &mut usize,
+) -> (RequestBody, Option<String>) {
+    let op_consumes = string_array(operation.get("consumes"));
+    let consumes = if op_consumes.is_empty() {
+        root_consumes
+    } else {
+        op_consumes.as_slice()
+    };
+
+    if let Some(body_param) = merged_params
+        .iter()
+        .find(|param| param.get("in").and_then(Value::as_str) == Some("body"))
+    {
+        let preferred_media = consumes
+            .iter()
+            .find(|ct| is_json_media_type(&ct.to_ascii_lowercase()))
+            .or_else(|| {
+                consumes
+                    .iter()
+                    .find(|ct| is_xml_media_type(&ct.to_ascii_lowercase()))
+            })
+            .or_else(|| consumes.first())
+            .map(|ct| ct.to_ascii_lowercase())
+            .unwrap_or_else(|| "application/json".to_owned());
+
+        let schema = body_param.get("schema");
+        if is_xml_media_type(&preferred_media) {
+            let xml = synthesize_xml_from_schema(root, schema, external_ref_count);
+            let custom_ct = (preferred_media != "application/xml").then_some(preferred_media);
+            return (RequestBody::Xml(xml), custom_ct);
+        }
+        if preferred_media.starts_with("text/") {
+            let text = schema
+                .and_then(|s| {
+                    synthesize_schema_value(root, s, 0, &mut Vec::new(), true, external_ref_count)
+                })
+                .and_then(|val| value_as_param_string(&val))
+                .unwrap_or_default();
+            let custom_ct = (preferred_media != "text/plain").then_some(preferred_media);
+            return (RequestBody::Text(text), custom_ct);
+        }
+
+        let value = body_param
+            .get("x-examples")
+            .and_then(Value::as_object)
+            .and_then(|examples| examples.values().next().cloned())
+            .or_else(|| {
+                schema.and_then(|s| {
+                    synthesize_schema_value(root, s, 0, &mut Vec::new(), true, external_ref_count)
+                })
+            })
+            .unwrap_or_else(|| json!({}));
+        let formatted = serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".to_owned());
+        let custom_ct = (preferred_media != "application/json").then_some(preferred_media);
+        return (RequestBody::Json(formatted), custom_ct);
+    }
+
+    let form_params: Vec<&Map<String, Value>> = merged_params
+        .iter()
+        .filter(|param| param.get("in").and_then(Value::as_str) == Some("formData"))
+        .collect();
+    if form_params.is_empty() {
+        return (RequestBody::None, None);
+    }
+
+    let has_file = form_params
+        .iter()
+        .any(|param| param.get("type").and_then(Value::as_str) == Some("file"));
+    let prefers_multipart = has_file
+        || consumes
+            .iter()
+            .any(|ct| ct.eq_ignore_ascii_case("multipart/form-data"));
+
+    let any_required = form_params
+        .iter()
+        .any(|param| param.get("required").and_then(Value::as_bool) == Some(true));
+
+    if prefers_multipart {
+        let fields = form_params
+            .into_iter()
+            .filter_map(|param| {
+                let name = param.get("name")?.as_str()?.to_owned();
+                let required = param
+                    .get("required")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let enabled = if any_required { required } else { true };
+                let value = if param.get("type").and_then(Value::as_str) == Some("file") {
+                    MultipartValue::File(PathBuf::new())
+                } else {
+                    let sample = extract_explicit_param_sample(root, param, external_ref_count)
+                        .or_else(|| synthesize_param_sample(root, param, external_ref_count))
+                        .unwrap_or_default();
+                    MultipartValue::Text(sample)
+                };
+                Some(MultipartField {
+                    enabled,
+                    name,
+                    value,
+                })
+            })
+            .collect();
+        (RequestBody::Multipart(fields), None)
+    } else {
+        let fields = form_params
+            .into_iter()
+            .filter_map(|param| {
+                let name = param.get("name")?.as_str()?.to_owned();
+                let required = param
+                    .get("required")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let enabled = if any_required { required } else { true };
+                let sample = extract_explicit_param_sample(root, param, external_ref_count)
+                    .or_else(|| synthesize_param_sample(root, param, external_ref_count))
+                    .unwrap_or_default();
+                Some(KeyValue {
+                    enabled,
+                    name,
+                    value: sample,
+                })
+            })
+            .collect();
+        (RequestBody::FormUrlEncoded(fields), None)
+    }
+}
+
+fn select_preferred_media_type<'a>(
+    content: &'a Map<String, Value>,
+) -> Option<(&'a str, &'a Map<String, Value>)> {
+    let entries: Vec<(&str, &Map<String, Value>)> = content
+        .iter()
+        .filter_map(|(k, v)| Some((k.as_str(), v.as_object()?)))
+        .collect();
+
+    let priority_match =
+        |predicate: fn(&str) -> bool| -> Option<(&'a str, &'a Map<String, Value>)> {
+            entries.iter().copied().find(|(mt, _)| {
+                let bare = mt
+                    .split(';')
+                    .next()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_ascii_lowercase();
+                predicate(&bare)
+            })
+        };
+
+    priority_match(|mt| mt == "application/json")
+        .or_else(|| priority_match(is_json_media_type))
+        .or_else(|| priority_match(|mt| mt == "application/x-www-form-urlencoded"))
+        .or_else(|| priority_match(|mt| mt == "multipart/form-data"))
+        .or_else(|| priority_match(is_xml_media_type))
+        .or_else(|| priority_match(|mt| mt == "text/plain"))
+        .or_else(|| priority_match(|mt| mt.starts_with("text/")))
+        .or_else(|| entries.first().copied())
+}
+
+fn is_json_media_type(media_type: &str) -> bool {
+    media_type == "application/json" || media_type.ends_with("+json")
+}
+
+fn is_xml_media_type(media_type: &str) -> bool {
+    media_type == "application/xml" || media_type == "text/xml" || media_type.ends_with("+xml")
+}
+
+fn first_examples_map_value(
+    root: &Value,
+    examples_value: Option<&Value>,
+    external_ref_count: &mut usize,
+) -> Option<Value> {
+    let examples = examples_value?.as_object()?;
+    for example_entry in examples.values() {
+        let Some(resolved) = resolve_object_ref(root, example_entry, external_ref_count) else {
+            continue;
+        };
+        if let Some(value) = resolved.get("value") {
+            return Some(value.clone());
+        }
+    }
+    None
+}
+
+fn extract_media_type_value(
+    root: &Value,
+    media_obj: &Map<String, Value>,
+    external_ref_count: &mut usize,
+) -> Option<Value> {
+    if let Some(example) = media_obj.get("example") {
+        return Some(example.clone());
+    }
+    if let Some(value) =
+        first_examples_map_value(root, media_obj.get("examples"), external_ref_count)
+    {
+        return Some(value);
+    }
+    media_obj.get("schema").and_then(|schema| {
+        synthesize_schema_value(root, schema, 0, &mut Vec::new(), true, external_ref_count)
+    })
+}
+
+fn extract_form_urlencoded_fields(
+    root: &Value,
+    media_obj: &Map<String, Value>,
+    external_ref_count: &mut usize,
+) -> Vec<KeyValue> {
+    if let Some(example_obj) = media_obj
+        .get("example")
+        .and_then(Value::as_object)
+        .cloned()
+        .or_else(|| {
+            first_examples_map_value(root, media_obj.get("examples"), external_ref_count)
+                .and_then(|v| v.as_object().cloned())
+        })
+    {
+        return example_obj
+            .into_iter()
+            .map(|(key, val)| {
+                KeyValue::enabled(key, value_as_param_string(&val).unwrap_or_default())
+            })
+            .collect();
+    }
+
+    let Some(schema) = media_obj.get("schema") else {
+        return Vec::new();
+    };
+    let (properties, required) =
+        collect_object_schema_properties(root, schema, 0, &mut Vec::new(), external_ref_count);
+    let has_required = !required.is_empty();
+    properties
+        .into_iter()
+        .map(|(name, prop_schema)| {
+            let enabled = if has_required {
+                required.contains(&name)
+            } else {
+                true
+            };
+            let value = synthesize_schema_value(
+                root,
+                &prop_schema,
+                1,
+                &mut Vec::new(),
+                true,
+                external_ref_count,
+            )
+            .and_then(|val| value_as_param_string(&val))
+            .unwrap_or_default();
+            KeyValue {
+                enabled,
+                name,
+                value,
+            }
+        })
+        .collect()
+}
+
+fn extract_multipart_fields(
+    root: &Value,
+    media_obj: &Map<String, Value>,
+    external_ref_count: &mut usize,
+) -> Vec<MultipartField> {
+    let Some(schema) = media_obj.get("schema") else {
+        if let Some(example_obj) = media_obj.get("example").and_then(Value::as_object) {
+            return example_obj
+                .iter()
+                .map(|(k, v)| {
+                    MultipartField::text(k.clone(), value_as_param_string(v).unwrap_or_default())
+                })
+                .collect();
+        }
+        return Vec::new();
+    };
+    let (properties, required) =
+        collect_object_schema_properties(root, schema, 0, &mut Vec::new(), external_ref_count);
+    let has_required = !required.is_empty();
+    properties
+        .into_iter()
+        .map(|(name, prop_schema)| {
+            let enabled = if has_required {
+                required.contains(&name)
+            } else {
+                true
+            };
+            let is_binary = is_binary_file_schema(root, &prop_schema, external_ref_count);
+            let value = if is_binary {
+                MultipartValue::File(PathBuf::new())
+            } else {
+                let sample = synthesize_schema_value(
+                    root,
+                    &prop_schema,
+                    1,
+                    &mut Vec::new(),
+                    true,
+                    external_ref_count,
+                )
+                .and_then(|val| value_as_param_string(&val))
+                .unwrap_or_default();
+                MultipartValue::Text(sample)
+            };
+            MultipartField {
+                enabled,
+                name,
+                value,
+            }
+        })
+        .collect()
+}
+
+fn is_binary_file_schema(root: &Value, schema: &Value, external_ref_count: &mut usize) -> bool {
+    let Some(obj) = resolve_object_ref(root, schema, external_ref_count) else {
+        return false;
+    };
+    if let Some(format) = obj.get("format").and_then(Value::as_str)
+        && matches!(format, "binary" | "base64")
+    {
+        return true;
+    }
+    if obj
+        .get("contentMediaType")
+        .and_then(Value::as_str)
+        .is_some()
+    {
+        return true;
+    }
+    if obj.get("contentEncoding").and_then(Value::as_str) == Some("base64") {
+        return true;
+    }
+    false
+}
+
+fn extract_xml_body(
+    root: &Value,
+    media_obj: &Map<String, Value>,
+    external_ref_count: &mut usize,
+) -> String {
+    if let Some(example) = media_obj.get("example").and_then(Value::as_str) {
+        return example.to_owned();
+    }
+    if let Some(Value::String(example)) =
+        first_examples_map_value(root, media_obj.get("examples"), external_ref_count)
+    {
+        return example;
+    }
+    synthesize_xml_from_schema(root, media_obj.get("schema"), external_ref_count)
+}
+
+fn synthesize_xml_from_schema(
+    root: &Value,
+    schema: Option<&Value>,
+    external_ref_count: &mut usize,
+) -> String {
+    let Some(schema) = schema else {
+        return "<request></request>".to_owned();
+    };
+    if let Some(Value::String(explicit)) =
+        extract_explicit_schema_example(root, schema, 0, &mut Vec::new(), external_ref_count)
+    {
+        return explicit;
+    }
+    let tag_name = resolve_object_ref(root, schema, external_ref_count)
+        .and_then(|obj| obj.get("xml"))
+        .and_then(Value::as_object)
+        .and_then(|xml| xml.get("name"))
+        .and_then(Value::as_str)
+        .filter(|name| is_valid_xml_tag(name))
+        .unwrap_or("request");
+
+    let value = synthesize_schema_value(root, schema, 0, &mut Vec::new(), true, external_ref_count);
+    let mut output = String::new();
+    render_json_value_as_xml(
+        tag_name,
+        value.as_ref().unwrap_or(&Value::Null),
+        0,
+        &mut output,
+    );
+    output
+}
+
+fn is_valid_xml_tag(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'))
+}
+
+fn render_json_value_as_xml(tag: &str, value: &Value, depth: usize, output: &mut String) {
+    let safe_tag = if is_valid_xml_tag(tag) { tag } else { "item" };
+    let indent = "  ".repeat(depth);
+    match value {
+        Value::Object(map) if !map.is_empty() => {
+            output.push_str(&format!("{indent}<{safe_tag}>\n"));
+            for (child_key, child_val) in map {
+                render_json_value_as_xml(child_key, child_val, depth + 1, output);
+                output.push('\n');
+            }
+            output.push_str(&format!("{indent}</{safe_tag}>"));
+        }
+        Value::Array(items) if !items.is_empty() => {
+            output.push_str(&format!("{indent}<{safe_tag}>\n"));
+            for item in items {
+                render_json_value_as_xml("item", item, depth + 1, output);
+                output.push('\n');
+            }
+            output.push_str(&format!("{indent}</{safe_tag}>"));
+        }
+        Value::Null => {
+            output.push_str(&format!("{indent}<{safe_tag}/>"));
+        }
+        scalar => {
+            let text = value_as_param_string(scalar).unwrap_or_default();
+            let escaped = text
+                .replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;");
+            output.push_str(&format!("{indent}<{safe_tag}>{escaped}</{safe_tag}>"));
+        }
+    }
+}
+
+fn extract_text_body(
+    root: &Value,
+    media_obj: &Map<String, Value>,
+    external_ref_count: &mut usize,
+) -> String {
+    extract_media_type_value(root, media_obj, external_ref_count)
+        .and_then(|val| value_as_param_string(&val))
+        .unwrap_or_default()
+}
+
+fn extract_explicit_schema_example(
+    root: &Value,
+    schema: &Value,
+    depth: usize,
+    visited: &mut Vec<String>,
+    external_ref_count: &mut usize,
+) -> Option<Value> {
+    if depth >= SPEC_SCHEMA_MAX_DEPTH {
+        return None;
+    }
+    let obj = schema.as_object()?;
+    if let Some(example) = obj.get("example") {
+        return Some(example.clone());
+    }
+    if let Some(examples) = obj.get("examples").and_then(Value::as_array)
+        && let Some(first) = examples.first()
+    {
+        return Some(first.clone());
+    }
+    if let Some(default) = obj.get("default") {
+        return Some(default.clone());
+    }
+    if let Some(const_val) = obj.get("const") {
+        return Some(const_val.clone());
+    }
+    if let Some(ref_str) = obj.get("$ref").and_then(Value::as_str) {
+        if !ref_str.starts_with('#') {
+            *external_ref_count += 1;
+            return None;
+        }
+        if visited.iter().any(|seen| seen == ref_str) {
+            return None;
+        }
+        let target = resolve_local_ref(root, ref_str)?;
+        visited.push(ref_str.to_owned());
+        let resolved =
+            extract_explicit_schema_example(root, target, depth + 1, visited, external_ref_count);
+        visited.pop();
+        return resolved;
+    }
+    None
+}
+
+fn collect_object_schema_properties(
+    root: &Value,
+    schema: &Value,
+    depth: usize,
+    visited: &mut Vec<String>,
+    external_ref_count: &mut usize,
+) -> (Vec<(String, Value)>, HashSet<String>) {
+    let mut properties: Vec<(String, Value)> = Vec::new();
+    let mut required: HashSet<String> = HashSet::new();
+    collect_object_schema_properties_inner(
+        root,
+        schema,
+        depth,
+        visited,
+        external_ref_count,
+        &mut properties,
+        &mut required,
+    );
+    (properties, required)
+}
+
+fn collect_object_schema_properties_inner(
+    root: &Value,
+    schema: &Value,
+    depth: usize,
+    visited: &mut Vec<String>,
+    external_ref_count: &mut usize,
+    properties: &mut Vec<(String, Value)>,
+    required: &mut HashSet<String>,
+) {
+    if depth >= SPEC_SCHEMA_MAX_DEPTH {
+        return;
+    }
+    let Some(obj) = schema.as_object() else {
+        return;
+    };
+
+    if let Some(ref_str) = obj.get("$ref").and_then(Value::as_str) {
+        if !ref_str.starts_with('#') {
+            *external_ref_count += 1;
+        } else if !visited.iter().any(|seen| seen == ref_str)
+            && let Some(target) = resolve_local_ref(root, ref_str)
+        {
+            visited.push(ref_str.to_owned());
+            collect_object_schema_properties_inner(
+                root,
+                target,
+                depth + 1,
+                visited,
+                external_ref_count,
+                properties,
+                required,
+            );
+            visited.pop();
+        }
+    }
+
+    if let Some(all_of) = obj.get("allOf").and_then(Value::as_array) {
+        for sub in all_of {
+            collect_object_schema_properties_inner(
+                root,
+                sub,
+                depth + 1,
+                visited,
+                external_ref_count,
+                properties,
+                required,
+            );
+        }
+    }
+
+    if let Some(req) = obj.get("required").and_then(Value::as_array) {
+        for name in req.iter().filter_map(Value::as_str) {
+            required.insert(name.to_owned());
+        }
+    }
+
+    if let Some(props) = obj.get("properties").and_then(Value::as_object) {
+        for (name, prop_schema) in props {
+            if prop_schema
+                .as_object()
+                .and_then(|p| p.get("readOnly"))
+                .and_then(Value::as_bool)
+                == Some(true)
+            {
+                continue;
+            }
+            if let Some((_, existing)) = properties.iter_mut().find(|(k, _)| k == name) {
+                *existing = prop_schema.clone();
+            } else {
+                properties.push((name.clone(), prop_schema.clone()));
+            }
+        }
+    }
+}
+
+fn synthesize_schema_value(
+    root: &Value,
+    schema: &Value,
+    depth: usize,
+    visited: &mut Vec<String>,
+    for_request_body: bool,
+    external_ref_count: &mut usize,
+) -> Option<Value> {
+    if depth >= SPEC_SCHEMA_MAX_DEPTH {
+        return None;
+    }
+    let obj = schema.as_object()?;
+
+    // OpenAPI 3.1 allows sibling example/default/const alongside `$ref`.
+    if let Some(example) = obj.get("example") {
+        return Some(example.clone());
+    }
+    if let Some(examples) = obj.get("examples").and_then(Value::as_array)
+        && let Some(first) = examples.first()
+    {
+        return Some(first.clone());
+    }
+    if let Some(default) = obj.get("default") {
+        return Some(default.clone());
+    }
+    if let Some(const_val) = obj.get("const") {
+        return Some(const_val.clone());
+    }
+    if let Some(enum_values) = obj.get("enum").and_then(Value::as_array)
+        && let Some(first) = enum_values.first()
+    {
+        return Some(first.clone());
+    }
+
+    if let Some(ref_str) = obj.get("$ref").and_then(Value::as_str) {
+        if !ref_str.starts_with('#') {
+            *external_ref_count += 1;
+            return None;
+        }
+        if visited.iter().any(|seen| seen == ref_str) {
+            return None;
+        }
+        let target = resolve_local_ref(root, ref_str)?;
+        visited.push(ref_str.to_owned());
+        let resolved = synthesize_schema_value(
+            root,
+            target,
+            depth + 1,
+            visited,
+            for_request_body,
+            external_ref_count,
+        );
+        visited.pop();
+        return resolved;
+    }
+
+    if let Some(all_of) = obj.get("allOf").and_then(Value::as_array) {
+        let mut merged = Map::new();
+        let mut fallback: Option<Value> = None;
+        for sub in all_of {
+            if let Some(val) = synthesize_schema_value(
+                root,
+                sub,
+                depth + 1,
+                visited,
+                for_request_body,
+                external_ref_count,
+            ) {
+                match val {
+                    Value::Object(map) => {
+                        for (k, v) in map {
+                            merged.insert(k, v);
+                        }
+                    }
+                    other if fallback.is_none() => fallback = Some(other),
+                    _ => {}
+                }
+            }
+        }
+        if !merged.is_empty() {
+            return Some(Value::Object(merged));
+        }
+        if fallback.is_some() {
+            return fallback;
+        }
+    }
+
+    for branch_key in ["oneOf", "anyOf"] {
+        if let Some(branches) = obj.get(branch_key).and_then(Value::as_array) {
+            let preferred = branches
+                .iter()
+                .find(|branch| schema_primary_type(branch) != Some("null"))
+                .or_else(|| branches.first());
+            if let Some(branch) = preferred {
+                return synthesize_schema_value(
+                    root,
+                    branch,
+                    depth + 1,
+                    visited,
+                    for_request_body,
+                    external_ref_count,
+                );
+            }
+        }
+    }
+
+    let primary_type = schema_primary_type(schema).or_else(|| {
+        if obj.contains_key("properties") || obj.contains_key("additionalProperties") {
+            Some("object")
+        } else if obj.contains_key("items") || obj.contains_key("prefixItems") {
+            Some("array")
+        } else {
+            None
+        }
+    });
+
+    match primary_type {
+        Some("object") => {
+            let mut result = Map::new();
+            if let Some(props) = obj.get("properties").and_then(Value::as_object) {
+                for (name, prop_schema) in props {
+                    if for_request_body
+                        && prop_schema
+                            .as_object()
+                            .and_then(|p| p.get("readOnly"))
+                            .and_then(Value::as_bool)
+                            == Some(true)
+                    {
+                        continue;
+                    }
+                    let val = synthesize_schema_value(
+                        root,
+                        prop_schema,
+                        depth + 1,
+                        visited,
+                        for_request_body,
+                        external_ref_count,
+                    )
+                    .unwrap_or(Value::Null);
+                    result.insert(name.clone(), val);
+                }
+            }
+            Some(Value::Object(result))
+        }
+        Some("array") => {
+            if depth + 1 >= SPEC_SCHEMA_MAX_DEPTH {
+                return Some(Value::Array(Vec::new()));
+            }
+            let item_schema = obj.get("items").or_else(|| {
+                obj.get("prefixItems")
+                    .and_then(Value::as_array)
+                    .and_then(|items| items.first())
+            });
+            if let Some(item_schema) = item_schema
+                && let Some(item_value) = synthesize_schema_value(
+                    root,
+                    item_schema,
+                    depth + 1,
+                    visited,
+                    for_request_body,
+                    external_ref_count,
+                )
+            {
+                return Some(Value::Array(vec![item_value]));
+            }
+            Some(Value::Array(Vec::new()))
+        }
+        Some("string") => {
+            let format = obj.get("format").and_then(Value::as_str);
+            let sample = match format {
+                Some("date-time") => "2026-01-01T00:00:00Z",
+                Some("date") => "2026-01-01",
+                Some("time") => "00:00:00Z",
+                Some("email") | Some("idn-email") => "user@example.com",
+                Some("uuid") => "00000000-0000-0000-0000-000000000000",
+                Some("uri") | Some("url") | Some("iri") => "https://example.com",
+                Some("hostname") => "example.com",
+                Some("ipv4") => "127.0.0.1",
+                Some("ipv6") => "::1",
+                _ => "string",
+            };
+            Some(Value::String(sample.to_owned()))
+        }
+        Some("integer") => {
+            let number = obj.get("minimum").and_then(Value::as_i64).unwrap_or(0);
+            Some(Value::Number(Number::from(number)))
+        }
+        Some("number") => {
+            let number = obj
+                .get("minimum")
+                .and_then(Value::as_f64)
+                .and_then(Number::from_f64)
+                .unwrap_or_else(|| Number::from(0));
+            Some(Value::Number(number))
+        }
+        Some("boolean") => Some(Value::Bool(false)),
+        Some("null") => Some(Value::Null),
+        _ => None,
+    }
+}
+
+fn schema_primary_type(schema: &Value) -> Option<&str> {
+    let obj = schema.as_object()?;
+    match obj.get("type") {
+        Some(Value::String(kind)) => Some(kind.as_str()),
+        // OpenAPI 3.1 / JSON Schema 2020-12 type arrays e.g. `["string", "null"]`.
+        Some(Value::Array(kinds)) => kinds
+            .iter()
+            .filter_map(Value::as_str)
+            .find(|kind| *kind != "null")
+            .or_else(|| kinds.first().and_then(Value::as_str)),
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers: OpenAPI 3.0 / 3.1 export
+// ---------------------------------------------------------------------------
+
+struct ParsedExportUrl {
+    origin: Option<String>,
+    path: String,
+    query_pairs: Vec<(String, String)>,
+}
+
+fn parse_url_for_export(raw_url: &str) -> ParsedExportUrl {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return ParsedExportUrl {
+            origin: None,
+            path: "/".to_owned(),
+            query_pairs: Vec::new(),
+        };
+    }
+
+    // Preserve `{param}` templates when parsing HTTP/HTTPS URLs so
+    // `https://api.example.com/pets/{petId}?limit=5` exports `/pets/{petId}`
+    // rather than `/pets/%7BpetId%7D`.
+    if let Ok(parsed) = Url::parse(trimmed)
+        && matches!(parsed.scheme(), "http" | "https")
+        && parsed.host().is_some()
+    {
+        let origin = url_origin(&parsed);
+        let query_pairs = parsed
+            .query()
+            .map(|query| {
+                url::form_urlencoded::parse(query.as_bytes())
+                    .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let path = extract_raw_http_path(trimmed).unwrap_or_else(|| parsed.path().to_owned());
+        return ParsedExportUrl {
+            origin,
+            path: normalize_export_path(&path),
+            query_pairs,
+        };
+    }
+
+    // Relative path or template-only URL (e.g. `{{baseUrl}}/users?active=1` or `/users`).
+    let without_fragment = trimmed.split('#').next().unwrap_or(trimmed);
+    let (raw_path, raw_query) = match without_fragment.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (without_fragment, None),
+    };
+    let query_pairs = raw_query
+        .map(|query| {
+            url::form_urlencoded::parse(query.as_bytes())
+                .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    ParsedExportUrl {
+        origin: None,
+        path: normalize_export_path(raw_path),
+        query_pairs,
+    }
+}
+
+fn extract_raw_http_path(url: &str) -> Option<String> {
+    let after_scheme = url.split_once("://")?.1;
+    let without_fragment = after_scheme.split('#').next().unwrap_or(after_scheme);
+    let without_query = without_fragment
+        .split('?')
+        .next()
+        .unwrap_or(without_fragment);
+    match without_query.find('/') {
+        Some(slash_index) => Some(without_query[slash_index..].to_owned()),
+        None => Some("/".to_owned()),
+    }
+}
+
+fn normalize_export_path(path: &str) -> String {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        "/".to_owned()
+    } else if trimmed.starts_with('/') {
+        trimmed.to_owned()
+    } else {
+        format!("/{trimmed}")
+    }
+}
+
+fn extract_path_template_params(path: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut chars = path.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '{' {
+            let mut name = String::new();
+            for inner in chars.by_ref() {
+                if inner == '}' {
+                    break;
+                }
+                name.push(inner);
+            }
+            let trimmed = name.trim();
+            if !trimmed.is_empty() && !names.iter().any(|existing| existing == trimmed) {
+                names.push(trimmed.to_owned());
+            }
+        }
+    }
+    names
+}
+
+fn build_export_parameters(
+    path: &str,
+    query_pairs: &[(String, String)],
+    headers: &[KeyValue],
+    body: &RequestBody,
+) -> Vec<Value> {
+    let mut parameters = Vec::new();
+
+    // 1. Path template parameters (always required per OpenAPI spec).
+    for name in extract_path_template_params(path) {
+        parameters.push(json!({
+            "name": name,
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" },
+        }));
+    }
+
+    // 2. Query parameters (deduplicated by name; repeated names use array schema).
+    let mut query_order: Vec<String> = Vec::new();
+    let mut query_values: HashMap<String, Vec<String>> = HashMap::new();
+    for (name, value) in query_pairs {
+        if name.is_empty() {
+            continue;
+        }
+        if !query_values.contains_key(name) {
+            query_order.push(name.clone());
+        }
+        query_values
+            .entry(name.clone())
+            .or_default()
+            .push(value.clone());
+    }
+    for name in query_order {
+        let values = &query_values[&name];
+        if values.len() == 1 {
+            parameters.push(json!({
+                "name": name,
+                "in": "query",
+                "required": true,
+                "schema": { "type": "string" },
+                "example": values[0],
+            }));
+        } else {
+            parameters.push(json!({
+                "name": name,
+                "in": "query",
+                "required": true,
+                "schema": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                },
+                "example": values,
+            }));
+        }
+    }
+
+    // 3. Header parameters (preserve enabled -> required, deduplicate case-insensitively).
+    let has_body = !matches!(body, RequestBody::None);
+    let mut seen_headers: HashMap<String, usize> = HashMap::new();
+    let mut header_entries: Vec<(String, bool, Vec<String>)> = Vec::new();
+    for header in headers {
+        let name = header.name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        // Content-Type is modeled on `requestBody.content` when a body is present.
+        if has_body && name.eq_ignore_ascii_case("content-type") {
+            continue;
+        }
+        let key = name.to_ascii_lowercase();
+        if let Some(&idx) = seen_headers.get(&key) {
+            let entry = &mut header_entries[idx];
+            entry.1 = entry.1 || header.enabled;
+            entry.2.push(header.value.clone());
+        } else {
+            seen_headers.insert(key, header_entries.len());
+            header_entries.push((name.to_owned(), header.enabled, vec![header.value.clone()]));
+        }
+    }
+    for (name, required, values) in header_entries {
+        let mut param = Map::new();
+        param.insert("name".to_owned(), Value::String(name));
+        param.insert("in".to_owned(), Value::String("header".to_owned()));
+        if required {
+            param.insert("required".to_owned(), Value::Bool(true));
+        }
+        if values.len() == 1 {
+            param.insert("schema".to_owned(), json!({ "type": "string" }));
+            if !values[0].is_empty() {
+                param.insert("example".to_owned(), Value::String(values[0].clone()));
+            }
+        } else {
+            param.insert(
+                "schema".to_owned(),
+                json!({
+                    "type": "array",
+                    "items": { "type": "string" },
+                }),
+            );
+            param.insert(
+                "example".to_owned(),
+                Value::Array(values.into_iter().map(Value::String).collect()),
+            );
+        }
+        parameters.push(Value::Object(param));
+    }
+
+    parameters
+}
+
+fn build_export_request_body(
+    body: &RequestBody,
+    explicit_content_type: Option<&str>,
+    version: OpenApiExportVersion,
+) -> Option<Value> {
+    match body {
+        RequestBody::None => None,
+        RequestBody::Json(source) => {
+            let media_type = explicit_content_type
+                .filter(|ct| is_json_media_type(&ct.to_ascii_lowercase()))
+                .unwrap_or("application/json");
+            let media_object = match serde_json::from_str::<Value>(source) {
+                Ok(parsed) => {
+                    let schema = infer_json_schema(&parsed, version);
+                    json!({
+                        "schema": schema,
+                        "example": parsed,
+                    })
+                }
+                Err(_) => json!({
+                    "schema": { "type": "string" },
+                    "example": source,
+                }),
+            };
+            Some(json!({
+                "required": true,
+                "content": {
+                    media_type: media_object,
+                },
+            }))
+        }
+        RequestBody::Xml(source) => {
+            let media_type = explicit_content_type
+                .filter(|ct| is_xml_media_type(&ct.to_ascii_lowercase()))
+                .unwrap_or("application/xml");
+            Some(json!({
+                "required": true,
+                "content": {
+                    media_type: {
+                        "schema": { "type": "string" },
+                        "example": source,
+                    }
+                },
+            }))
+        }
+        RequestBody::Text(source) => {
+            let media_type = explicit_content_type
+                .filter(|ct| !ct.is_empty())
+                .unwrap_or("text/plain");
+            Some(json!({
+                "required": true,
+                "content": {
+                    media_type: {
+                        "schema": { "type": "string" },
+                        "example": source,
+                    }
+                },
+            }))
+        }
+        RequestBody::FormUrlEncoded(fields) => {
+            let mut properties = Map::new();
+            let mut required: Vec<Value> = Vec::new();
+            for field in fields {
+                if field.name.is_empty() {
+                    continue;
+                }
+                if !properties.contains_key(&field.name) {
+                    let mut prop = Map::new();
+                    prop.insert("type".to_owned(), Value::String("string".to_owned()));
+                    if !field.value.is_empty() {
+                        prop.insert("example".to_owned(), Value::String(field.value.clone()));
+                    }
+                    properties.insert(field.name.clone(), Value::Object(prop));
+                }
+                if field.enabled && !required.iter().any(|r| r.as_str() == Some(&field.name)) {
+                    required.push(Value::String(field.name.clone()));
+                }
+            }
+            let mut schema = Map::new();
+            schema.insert("type".to_owned(), Value::String("object".to_owned()));
+            schema.insert("properties".to_owned(), Value::Object(properties));
+            if !required.is_empty() {
+                schema.insert("required".to_owned(), Value::Array(required));
+            }
+            Some(json!({
+                "required": true,
+                "content": {
+                    "application/x-www-form-urlencoded": {
+                        "schema": Value::Object(schema),
+                    }
+                },
+            }))
+        }
+        RequestBody::Multipart(fields) => {
+            let mut properties = Map::new();
+            let mut required: Vec<Value> = Vec::new();
+            for field in fields {
+                if field.name.is_empty() {
+                    continue;
+                }
+                if !properties.contains_key(&field.name) {
+                    let prop = match &field.value {
+                        MultipartValue::Text(value) => {
+                            let mut map = Map::new();
+                            map.insert("type".to_owned(), Value::String("string".to_owned()));
+                            if !value.is_empty() {
+                                map.insert("example".to_owned(), Value::String(value.clone()));
+                            }
+                            Value::Object(map)
+                        }
+                        // Never leak local filesystem paths into exported OpenAPI schemas.
+                        MultipartValue::File(_) => match version {
+                            OpenApiExportVersion::V30 => json!({
+                                "type": "string",
+                                "format": "binary",
+                            }),
+                            OpenApiExportVersion::V31 => json!({
+                                "type": "string",
+                                "contentMediaType": "application/octet-stream",
+                            }),
+                        },
+                    };
+                    properties.insert(field.name.clone(), prop);
+                }
+                if field.enabled && !required.iter().any(|r| r.as_str() == Some(&field.name)) {
+                    required.push(Value::String(field.name.clone()));
+                }
+            }
+            let mut schema = Map::new();
+            schema.insert("type".to_owned(), Value::String("object".to_owned()));
+            schema.insert("properties".to_owned(), Value::Object(properties));
+            if !required.is_empty() {
+                schema.insert("required".to_owned(), Value::Array(required));
+            }
+            Some(json!({
+                "required": true,
+                "content": {
+                    "multipart/form-data": {
+                        "schema": Value::Object(schema),
+                    }
+                },
+            }))
+        }
+    }
+}
+
+fn infer_json_schema(value: &Value, version: OpenApiExportVersion) -> Value {
+    match value {
+        Value::Null => match version {
+            OpenApiExportVersion::V30 => json!({ "nullable": true }),
+            OpenApiExportVersion::V31 => json!({ "type": "null" }),
+        },
+        Value::Bool(_) => json!({ "type": "boolean" }),
+        Value::Number(num) => {
+            if num.is_i64() || num.is_u64() {
+                json!({ "type": "integer" })
+            } else {
+                json!({ "type": "number" })
+            }
+        }
+        Value::String(_) => json!({ "type": "string" }),
+        Value::Array(items) => {
+            let item_schema = items
+                .first()
+                .map(|first| infer_json_schema(first, version))
+                .unwrap_or_else(|| json!({}));
+            json!({
+                "type": "array",
+                "items": item_schema,
+            })
+        }
+        Value::Object(map) => {
+            let mut properties = Map::new();
+            for (key, val) in map {
+                properties.insert(key.clone(), infer_json_schema(val, version));
+            }
+            json!({
+                "type": "object",
+                "properties": properties,
+            })
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+
+    #[test]
+    fn imports_swagger_20_with_refs_params_auth_and_bodies() {
+        let doc = json!({
+            "swagger": "2.0",
+            "info": { "title": "Legacy Petstore", "version": "1.0" },
+            "host": "pets.example.com",
+            "basePath": "/v2",
+            "schemes": ["https", "http"],
+            "consumes": ["application/json"],
+            "securityDefinitions": {
+                "api_key": { "type": "apiKey", "name": "X-API-Key", "in": "header" }
+            },
+            "definitions": {
+                "Pet": {
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "integer", "readOnly": true },
+                        "name": { "type": "string", "example": "Milo" },
+                        "vaccinated": { "type": "boolean", "default": true }
+                    }
+                }
+            },
+            "paths": {
+                "/pets/{petId}": {
+                    "parameters": [
+                        { "name": "petId", "in": "path", "required": true, "type": "string", "x-example": "42" }
+                    ],
+                    "get": {
+                        "summary": "Get pet",
+                        "parameters": [
+                            { "name": "expand", "in": "query", "required": true, "type": "string", "default": "owner" },
+                            { "name": "debug", "in": "query", "required": false, "type": "boolean" },
+                            { "name": "X-Trace", "in": "header", "required": false, "type": "string", "default": "abc" },
+                            { "name": "X-Required", "in": "header", "required": true, "type": "string", "default": "yes" }
+                        ],
+                        "security": [{ "api_key": [] }],
+                        "responses": { "200": { "description": "OK" } }
+                    },
+                    "options": {
+                        "summary": "Preflight",
+                        "responses": { "204": { "description": "No Content" } }
+                    }
+                },
+                "/pets": {
+                    "post": {
+                        "operationId": "createPet",
+                        "parameters": [
+                            { "name": "body", "in": "body", "schema": { "$ref": "#/definitions/Pet" } }
+                        ],
+                        "responses": { "201": { "description": "Created" } }
+                    }
+                },
+                "/pets/upload": {
+                    "post": {
+                        "summary": "Upload photo",
+                        "consumes": ["multipart/form-data"],
+                        "parameters": [
+                            { "name": "caption", "in": "formData", "type": "string", "required": true, "default": "cute" },
+                            { "name": "file", "in": "formData", "type": "file", "required": true },
+                            { "name": "note", "in": "formData", "type": "string", "required": false }
+                        ],
+                        "responses": { "200": { "description": "OK" } }
+                    }
+                }
+            }
+        });
+
+        let inspection = inspect_document(&doc, None).unwrap();
+        assert_eq!(inspection.version, OpenApiVersion::Swagger20);
+        assert_eq!(inspection.title, "Legacy Petstore");
+        assert_eq!(inspection.request_count, 3);
+        assert_eq!(inspection.skipped_method_count, 1);
+        assert_eq!(inspection.servers.len(), 2);
+        assert_eq!(inspection.default_base_url, "https://pets.example.com/v2");
+
+        let imported = import_document(&doc, None, &OpenApiImportOptions::default()).unwrap();
+        assert_eq!(imported.collection.summary.name, "Legacy Petstore");
+        assert_eq!(imported.collection.requests.len(), 3);
+
+        let get_pet = &imported.collection.requests[0];
+        assert_eq!(get_pet.summary.name, "Get pet");
+        assert_eq!(
+            get_pet.request.url,
+            "https://pets.example.com/v2/pets/42?expand=owner"
+        );
+        assert_eq!(
+            get_pet.request.headers,
+            vec![
+                KeyValue {
+                    enabled: false,
+                    name: "X-Trace".to_owned(),
+                    value: "abc".to_owned(),
+                },
+                KeyValue::enabled("X-Required", "yes"),
+                KeyValue::enabled("X-API-Key", "<api-key>"),
+            ]
+        );
+
+        let create_pet = &imported.collection.requests[1];
+        assert_eq!(create_pet.summary.name, "createPet");
+        assert_eq!(create_pet.request.method, Method::POST);
+        assert_eq!(
+            create_pet.request.body,
+            RequestBody::Json("{\n  \"name\": \"Milo\",\n  \"vaccinated\": true\n}".to_owned())
+        );
+
+        let upload = &imported.collection.requests[2];
+        assert_eq!(
+            upload.request.body,
+            RequestBody::Multipart(vec![
+                MultipartField::text("caption", "cute"),
+                MultipartField::file("file", PathBuf::new()),
+                MultipartField {
+                    enabled: false,
+                    name: "note".to_owned(),
+                    value: MultipartValue::Text("string".to_owned()),
+                },
+            ])
+        );
+    }
+
+    #[test]
+    fn imports_openapi_31_type_arrays_cycles_and_relative_origin_resolution() {
+        let doc = json!({
+            "openapi": "3.1.0",
+            "info": { "title": "Modern API", "version": "3.1" },
+            "servers": [{ "url": "/api/{env}", "variables": { "env": { "default": "v3" } } }],
+            "components": {
+                "schemas": {
+                    "Node": {
+                        "type": "object",
+                        "properties": {
+                            "label": { "type": ["string", "null"], "examples": ["root"] },
+                            "child": { "$ref": "#/components/schemas/Node" }
+                        }
+                    }
+                }
+            },
+            "paths": {
+                "/nodes": {
+                    "post": {
+                        "summary": "Create node",
+                        "requestBody": {
+                            "content": {
+                                "application/json": {
+                                    "schema": { "$ref": "#/components/schemas/Node" }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        let origin = Url::parse("https://api.acme.test/docs/openapi.json").unwrap();
+        let imported =
+            import_document(&doc, Some(&origin), &OpenApiImportOptions::default()).unwrap();
+        assert_eq!(
+            imported.collection.requests[0].request.url,
+            "https://api.acme.test/api/v3/nodes"
+        );
+        assert_eq!(
+            imported.collection.requests[0].request.body,
+            RequestBody::Json("{\n  \"label\": \"root\",\n  \"child\": null\n}".to_owned())
+        );
+    }
+
+    #[test]
+    fn export_and_reimport_round_trips_distinct_operations_and_warns_on_duplicates() {
+        let collection = CollectionSummary::new("Orders API");
+        let requests = vec![
+            CollectionRequest::new(
+                collection.id,
+                "Get Order",
+                0,
+                Arc::new(Request {
+                    method: Method::GET,
+                    url: "https://api.orders.test/orders/{orderId}?expand=items".to_owned(),
+                    headers: vec![
+                        KeyValue::enabled("Authorization", "Bearer secret"),
+                        KeyValue {
+                            enabled: false,
+                            name: "X-Debug".to_owned(),
+                            value: "1".to_owned(),
+                        },
+                    ],
+                    body: RequestBody::None,
+                }),
+            ),
+            CollectionRequest::new(
+                collection.id,
+                "Duplicate Get Order",
+                1,
+                Arc::new(Request {
+                    method: Method::GET,
+                    url: "https://api.orders.test/orders/{orderId}?expand=customer".to_owned(),
+                    headers: Vec::new(),
+                    body: RequestBody::None,
+                }),
+            ),
+            CollectionRequest::new(
+                collection.id,
+                "Upload Receipt",
+                2,
+                Arc::new(Request {
+                    method: Method::POST,
+                    url: "https://uploads.orders.test/receipts".to_owned(),
+                    headers: Vec::new(),
+                    body: RequestBody::Multipart(vec![
+                        MultipartField::text("note", "lunch"),
+                        MultipartField::file("receipt", "/home/alice/private/secret.pdf"),
+                    ]),
+                }),
+            ),
+        ];
+
+        let exported = export_document(&collection, &requests, OpenApiExportVersion::V31);
+        assert_eq!(exported.warnings.len(), 1);
+        assert!(exported.warnings[0].contains("Duplicate Get Order"));
+        let serialized = serde_json::to_string(&exported.value).unwrap();
+        assert!(
+            !serialized.contains("/home/alice/private/secret.pdf"),
+            "OpenAPI export must not leak local filesystem paths"
+        );
+
+        let reimported =
+            import_document(&exported.value, None, &OpenApiImportOptions::default()).unwrap();
+        assert_eq!(reimported.collection.requests.len(), 2);
+        assert_eq!(
+            reimported.collection.requests[0].request.url,
+            "https://api.orders.test/orders/{orderId}?expand=items"
+        );
+        assert_eq!(
+            reimported.collection.requests[0].request.headers,
+            vec![
+                KeyValue::enabled("Authorization", "Bearer secret"),
+                KeyValue {
+                    enabled: false,
+                    name: "X-Debug".to_owned(),
+                    value: "1".to_owned(),
+                },
+            ]
+        );
+        assert_eq!(
+            reimported.collection.requests[1].request.url,
+            "https://uploads.orders.test/receipts"
+        );
+        assert_eq!(
+            reimported.collection.requests[1].request.body,
+            RequestBody::Multipart(vec![
+                MultipartField::text("note", "lunch"),
+                MultipartField::file("receipt", PathBuf::new()),
+            ])
+        );
+    }
+}

@@ -1,0 +1,124 @@
+openapi: 3.1.0
+info:
+  title: OpenAPI 3.1 Interop
+  version: 1.0.0
+servers:
+  - url: http://127.0.0.1:1
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+  schemas:
+    TreeNode:
+      type: object
+      properties:
+        label:
+          type:
+            - string
+            - "null"
+          examples:
+            - root
+        child:
+          $ref: "#/components/schemas/TreeNode"
+paths:
+  /echo/json:
+    post:
+      summary: Send JSON
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: tag
+          in: query
+          required: true
+          schema:
+            type: string
+          example: one
+        - name: X-Trace
+          in: header
+          required: true
+          schema:
+            type: string
+          example: active-trace
+        - name: X-Optional
+          in: header
+          required: false
+          schema:
+            type: string
+          example: skipped-header
+      requestBody:
+        required: true
+        content:
+          application/json:
+            example:
+              message: hello
+              count: 2
+      responses:
+        200:
+          description: OK
+  /echo/tree:
+    post:
+      summary: Create Recursive Node
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TreeNode"
+      responses:
+        200:
+          description: OK
+  /echo/form:
+    post:
+      summary: Submit Form
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              required:
+                - name
+              properties:
+                name:
+                  type: string
+                  example: Pakpos
+                optionalNote:
+                  type: string
+                  example: ignored
+      responses:
+        200:
+          description: OK
+  /echo/upload:
+    post:
+      summary: Upload File
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required:
+                - label
+                - asset
+              properties:
+                label:
+                  type: string
+                  example: avatar
+                asset:
+                  type: string
+                  contentMediaType: application/octet-stream
+      responses:
+        200:
+          description: OK
+  /echo/text:
+    post:
+      summary: Send Plain Text
+      requestBody:
+        required: true
+        content:
+          text/plain:
+            example: hello plain text
+      responses:
+        200:
+          description: OK

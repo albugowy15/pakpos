@@ -1,0 +1,84 @@
+openapi: 3.0.3
+info:
+  title: OpenAPI 3.0 Fixture
+  version: 1.0.0
+servers:
+  - url: http://127.0.0.1:1/{stage}
+    description: Loopback stage
+    variables:
+      stage:
+        default: v1
+  - url: https://staging.example.test/v1
+    description: Staging
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+  parameters:
+    TraceHeader:
+      name: X-Trace
+      in: header
+      required: true
+      schema:
+        type: string
+      example: oas30-trace
+  schemas:
+    OrderBase:
+      type: object
+      properties:
+        currency:
+          type: string
+          enum: [USD, EUR]
+    CreateOrder:
+      allOf:
+        - $ref: "#/components/schemas/OrderBase"
+        - type: object
+          properties:
+            amount:
+              type: integer
+              example: 42
+            createdAt:
+              type: string
+              format: date-time
+              readOnly: true
+paths:
+  /orders:
+    post:
+      summary: Create Order
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/TraceHeader"
+        - name: X-Debug
+          in: header
+          required: false
+          schema:
+            type: string
+          example: "true"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateOrder"
+      responses:
+        201:
+          description: Created
+  /orders/xml:
+    post:
+      summary: Submit XML Order
+      requestBody:
+        required: true
+        content:
+          application/xml:
+            example: "<order><id>99</id></order>"
+      responses:
+        200:
+          description: OK
+  /orders/trace:
+    trace:
+      summary: Unsupported Trace
+      responses:
+        200:
+          description: OK

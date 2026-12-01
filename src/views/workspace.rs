@@ -17,19 +17,22 @@ use gpui_kit::{
 use uuid::Uuid;
 
 use crate::{
-    store::{PendingTransition, WorkspaceEvent, WorkspaceStore},
+    store::{
+        ExportCollectionRequest, ImportCollectionRequest, PendingTransition, WorkspaceEvent,
+        WorkspaceStore,
+    },
     views::{
         FocusCollections, NewCollection, NewRequest, SendRequest, TOAST_PLACEMENT,
         WORKSPACE_KEY_CONTEXT,
         dialogs::{
-            open_create_collection_dialog, open_delete_request_dialog, open_rename_request_dialog,
-            prompt_export_postman_file, prompt_single_file,
+            open_create_collection_dialog, open_delete_request_dialog,
+            open_export_collection_dialog, open_import_collection_dialog,
+            open_rename_request_dialog, prompt_export_file,
         },
         header::{HeaderBarView, HeaderEvent},
         push_toast,
         request_pane::{RequestPaneEvent, RequestPaneView},
         response_pane::ResponsePaneView,
-        sanitize_export_filename,
         sidebar::{SidebarEvent, SidebarView},
     },
 };
@@ -147,8 +150,12 @@ impl WorkspaceView {
             window,
             |this, _, event: &HeaderEvent, window, cx| match event {
                 HeaderEvent::NewCollection => this.trigger_new_collection(window, cx),
-                HeaderEvent::ImportPostman => this.trigger_import_postman(window, cx),
-                HeaderEvent::ExportPostman => this.trigger_export_postman(window, cx),
+                HeaderEvent::ImportCollection => {
+                    let _ = this.open_import_collection(window, cx);
+                }
+                HeaderEvent::ExportCollection => {
+                    let _ = this.open_export_collection(window, cx);
+                }
                 HeaderEvent::SelectCollection(collection) => {
                     let active = this.capture_editor_if_active(cx);
                     this.store.update(cx, |store, cx| {
@@ -309,37 +316,67 @@ impl WorkspaceView {
         });
     }
 
-    fn trigger_import_postman(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        prompt_single_file(
-            "Import Postman Collection",
-            window,
-            cx,
-            |this, path, _, cx| {
+    fn open_import_collection(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<crate::views::import_dialog::ImportCollectionDialogView> {
+        let weak = cx.entity().downgrade();
+        open_import_collection_dialog(window, cx, move |spec, options, _, cx| {
+            let _ = weak.update(cx, |this, cx| {
                 let active = this.capture_editor_if_active(cx);
                 this.store.update(cx, |store, cx| {
-                    store.flush_and_transition(active, PendingTransition::ImportPostman(path), cx);
+                    store.flush_and_transition(
+                        active,
+                        PendingTransition::ImportCollection(ImportCollectionRequest::Prepared {
+                            spec,
+                            options,
+                        }),
+                        cx,
+                    );
                 });
-            },
-        );
+            });
+        })
     }
 
-    fn trigger_export_postman(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(collection_name) = self
-            .store
-            .read(cx)
-            .active_collection_name()
-            .map(str::to_owned)
-        else {
-            push_toast(window, cx, "Create or select a collection first.", true);
-            return;
+    fn open_export_collection(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<crate::views::export_dialog::ExportCollectionDialogView>> {
+        let (collection_name, request_count) = {
+            let store = self.store.read(cx);
+            let Some(name) = store.active_collection_name().map(str::to_owned) else {
+                push_toast(window, cx, "Create or select a collection first.", true);
+                return None;
+            };
+            (name, store.active_collection_request_count())
         };
-        let suggested = sanitize_export_filename(&collection_name);
-        prompt_export_postman_file(suggested, window, cx, |this, path, _, cx| {
-            let active = this.capture_editor_if_active(cx);
-            this.store.update(cx, |store, cx| {
-                store.flush_and_transition(active, PendingTransition::ExportPostman(path), cx);
-            });
-        });
+        let weak = cx.entity().downgrade();
+        Some(open_export_collection_dialog(
+            collection_name,
+            request_count,
+            window,
+            cx,
+            move |format, encoding, suggested, window, cx| {
+                let _ = weak.update(cx, |_, cx| {
+                    prompt_export_file(suggested, window, cx, move |this, destination, _, cx| {
+                        let active = this.capture_editor_if_active(cx);
+                        this.store.update(cx, |store, cx| {
+                            store.flush_and_transition(
+                                active,
+                                PendingTransition::ExportCollection(ExportCollectionRequest {
+                                    destination,
+                                    format,
+                                    encoding,
+                                }),
+                                cx,
+                            );
+                        });
+                    });
+                });
+            },
+        ))
     }
 
     fn open_create_collection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -424,6 +461,24 @@ impl WorkspaceView {
     #[cfg(test)]
     pub(crate) fn is_side_by_side(&self, cx: &gpui_kit::App) -> bool {
         self.store.read(cx).is_side_by_side()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_import_collection_dialog_for_test(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<crate::views::import_dialog::ImportCollectionDialogView> {
+        self.open_import_collection(window, cx)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_export_collection_dialog_for_test(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<crate::views::export_dialog::ExportCollectionDialogView>> {
+        self.open_export_collection(window, cx)
     }
 
     #[cfg(test)]

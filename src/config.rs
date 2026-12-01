@@ -10,9 +10,17 @@ use reqwest::Method;
 pub const APPLICATION_ID: &str = "com.bughowi.Pakpos";
 pub const POSTMAN_COLLECTION_SCHEMA: &str =
     "https://schema.getpostman.com/json/collection/v2.1.0/collection.json";
+pub const OPENAPI_3_0_VERSION: &str = "3.0.3";
+pub const OPENAPI_3_1_VERSION: &str = "3.1.0";
 
 /// Maximum decoded response text retained for an in-memory preview, in bytes.
 pub const RESPONSE_PREVIEW_LIMIT: usize = 5 * 1024 * 1024;
+/// Maximum byte size accepted when importing a collection or API specification.
+pub const SPEC_IMPORT_MAX_BYTES: usize = 10 * 1024 * 1024;
+/// Maximum recursion depth for resolving OpenAPI/Swagger local `$ref`s and nested schemas.
+pub const SPEC_SCHEMA_MAX_DEPTH: usize = 16;
+/// Maximum HTTP redirects followed when fetching a remote specification URL.
+pub const SPEC_URL_MAX_REDIRECTS: usize = 5;
 /// Maximum time for the whole HTTP exchange, including reading its body.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// Maximum time SQLite waits for another writer before returning a lock error.

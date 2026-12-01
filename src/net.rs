@@ -14,14 +14,14 @@
 use std::{fmt, path::PathBuf, sync::Once, time::Instant};
 
 use reqwest::{
-    Client,
-    header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue},
+    Client, Url,
+    header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue},
     multipart::{Form, Part},
     redirect::Policy,
 };
 use tokio::sync::oneshot;
 
-use crate::config::REQUEST_TIMEOUT;
+use crate::config::{REQUEST_TIMEOUT, SPEC_IMPORT_MAX_BYTES, SPEC_URL_MAX_REDIRECTS};
 use crate::models::{MultipartValue, Request, RequestBody, ValidationError};
 use crate::response::{ResponseBodyCollector, system_download_directory};
 pub use crate::response::{ResponseData, ResponseHeader};
@@ -218,6 +218,158 @@ async fn execute_inner(
         headers: response_headers,
         body: body.finish(),
     })
+}
+
+/// Errors produced when fetching an API specification or collection from a URL.
+#[derive(Debug)]
+pub enum SpecFetchError {
+    MissingUrl,
+    InvalidUrl(String),
+    UnsupportedScheme(String),
+    Cancelled,
+    Timeout,
+    HttpStatus { status: u16, reason: String },
+    TooLarge { limit_bytes: usize },
+    InvalidUtf8,
+    Transport(reqwest::Error),
+}
+
+impl fmt::Display for SpecFetchError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MissingUrl => formatter.write_str("Enter an HTTP or HTTPS specification URL."),
+            Self::InvalidUrl(reason) => write!(formatter, "The URL is invalid: {reason}."),
+            Self::UnsupportedScheme(scheme) => write!(
+                formatter,
+                "The URL scheme ‘{scheme}’ is not supported. Use http:// or https://."
+            ),
+            Self::Cancelled => formatter.write_str("Fetch cancelled."),
+            Self::Timeout => write!(
+                formatter,
+                "Fetching the specification timed out after {} seconds.",
+                REQUEST_TIMEOUT.as_secs()
+            ),
+            Self::HttpStatus { status, reason } => {
+                write!(formatter, "The server returned HTTP {status} {reason}.")
+            }
+            Self::TooLarge { limit_bytes } => {
+                let mib = *limit_bytes as f64 / (1024.0 * 1024.0);
+                write!(
+                    formatter,
+                    "The specification exceeds the {mib:.0} MiB import limit."
+                )
+            }
+            Self::InvalidUtf8 => {
+                formatter.write_str("The fetched response is not valid UTF-8 text.")
+            }
+            Self::Transport(error) if error.is_connect() => {
+                write!(formatter, "Could not connect to the server: {error}")
+            }
+            Self::Transport(error) => {
+                write!(formatter, "Could not fetch the specification: {error}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for SpecFetchError {}
+
+/// Fetches a UTF-8 JSON/YAML specification or collection from an HTTP(S) URL
+/// with bounded redirects, streaming size limit, timeout, and cancellation.
+pub async fn fetch_spec_text(
+    raw_url: &str,
+    cancel: oneshot::Receiver<()>,
+) -> Result<(String, Url), SpecFetchError> {
+    fetch_spec_text_with_limit(raw_url, cancel, SPEC_IMPORT_MAX_BYTES).await
+}
+
+async fn fetch_spec_text_with_limit(
+    raw_url: &str,
+    cancel: oneshot::Receiver<()>,
+    max_bytes: usize,
+) -> Result<(String, Url), SpecFetchError> {
+    tokio::select! {
+        _ = cancel => Err(SpecFetchError::Cancelled),
+        result = tokio::time::timeout(REQUEST_TIMEOUT, fetch_spec_text_inner(raw_url, max_bytes)) => {
+            result.map_err(|_| SpecFetchError::Timeout)?
+        }
+    }
+}
+
+async fn fetch_spec_text_inner(
+    raw_url: &str,
+    max_bytes: usize,
+) -> Result<(String, Url), SpecFetchError> {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return Err(SpecFetchError::MissingUrl);
+    }
+    let parsed =
+        Url::parse(trimmed).map_err(|error| SpecFetchError::InvalidUrl(error.to_string()))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(SpecFetchError::UnsupportedScheme(
+            parsed.scheme().to_owned(),
+        ));
+    }
+    if parsed.host().is_none() {
+        return Err(SpecFetchError::InvalidUrl(
+            "the URL must include a host".to_owned(),
+        ));
+    }
+
+    ensure_tls_crypto_provider();
+    let client = Client::builder()
+        .redirect(Policy::custom(|attempt| {
+            if attempt.previous().len() >= SPEC_URL_MAX_REDIRECTS {
+                attempt.error("too many redirects")
+            } else if !matches!(attempt.url().scheme(), "http" | "https") {
+                attempt.error("redirected to an unsupported URL scheme")
+            } else {
+                attempt.follow()
+            }
+        }))
+        .build()
+        .map_err(SpecFetchError::Transport)?;
+
+    let mut response = client
+        .get(parsed)
+        .header(
+            ACCEPT,
+            "application/json, application/yaml, application/x-yaml, text/yaml, text/plain;q=0.5, */*;q=0.1",
+        )
+        .send()
+        .await
+        .map_err(SpecFetchError::Transport)?;
+
+    let status = response.status();
+    if !status.is_success() {
+        return Err(SpecFetchError::HttpStatus {
+            status: status.as_u16(),
+            reason: status.canonical_reason().unwrap_or("Error").to_owned(),
+        });
+    }
+
+    if let Some(declared_len) = response.content_length()
+        && declared_len > max_bytes as u64
+    {
+        return Err(SpecFetchError::TooLarge {
+            limit_bytes: max_bytes,
+        });
+    }
+
+    let final_url = response.url().clone();
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(SpecFetchError::Transport)? {
+        if bytes.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(SpecFetchError::TooLarge {
+                limit_bytes: max_bytes,
+            });
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+
+    let text = String::from_utf8(bytes).map_err(|_| SpecFetchError::InvalidUtf8)?;
+    Ok((text, final_url))
 }
 
 #[cfg(test)]
@@ -561,5 +713,100 @@ mod tests {
             .redirect(Policy::none())
             .build()
             .expect("reqwest client should build with the installed ring provider");
+    }
+
+    #[tokio::test]
+    async fn fetch_spec_text_follows_http_redirect_and_returns_final_url() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let body = "openapi: 3.1.0\ninfo:\n  title: Redirected\n  version: 1.0.0\npaths: {}\n";
+        let body_clone = body.to_owned();
+        let server = std::thread::spawn(move || {
+            for i in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                    .unwrap();
+                let mut buf = [0_u8; 1024];
+                let _ = stream.read(&mut buf);
+                if i == 0 {
+                    write!(
+                        stream,
+                        "HTTP/1.1 302 Found\r\nLocation: http://{address}/v1/openapi.yaml\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                    .unwrap();
+                } else {
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/yaml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body_clone.len(),
+                        body_clone
+                    )
+                    .unwrap();
+                }
+            }
+        });
+
+        let (_cancel_tx, cancel_rx) = oneshot::channel();
+        let (text, final_url) = fetch_spec_text(&format!("http://{address}/docs"), cancel_rx)
+            .await
+            .unwrap();
+        server.join().unwrap();
+
+        assert_eq!(text, body);
+        assert_eq!(final_url.path(), "/v1/openapi.yaml");
+    }
+
+    #[tokio::test]
+    async fn fetch_spec_text_rejects_bad_scheme_http_errors_and_oversized_bodies() {
+        let (_cancel_tx, cancel_rx) = oneshot::channel();
+        assert!(matches!(
+            fetch_spec_text("file:///etc/passwd", cancel_rx).await,
+            Err(SpecFetchError::UnsupportedScheme(_))
+        ));
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            // Request 1: 404 Not Found
+            {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0_u8; 1024];
+                let _ = stream.read(&mut buf);
+                stream
+                    .write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found",
+                    )
+                    .unwrap();
+            }
+            // Request 2: oversized payload
+            {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0_u8; 1024];
+                let _ = stream.read(&mut buf);
+                let big = "x".repeat(256);
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    big.len(),
+                    big
+                )
+                .unwrap();
+            }
+        });
+
+        let (_tx1, rx1) = oneshot::channel();
+        assert!(matches!(
+            fetch_spec_text(&format!("http://{address}/missing"), rx1).await,
+            Err(SpecFetchError::HttpStatus { status: 404, .. })
+        ));
+
+        let (_tx2, rx2) = oneshot::channel();
+        assert!(matches!(
+            fetch_spec_text_with_limit(&format!("http://{address}/big"), rx2, 64).await,
+            Err(SpecFetchError::TooLarge { limit_bytes: 64 })
+        ));
+
+        server.join().unwrap();
     }
 }

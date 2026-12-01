@@ -36,8 +36,8 @@ impl SelectItem for CollectionChoice {
 #[derive(Debug, Clone)]
 pub(crate) enum HeaderEvent {
     NewCollection,
-    ImportPostman,
-    ExportPostman,
+    ImportCollection,
+    ExportCollection,
     SelectCollection(CollectionSummary),
     CloseWindow,
 }
@@ -164,9 +164,13 @@ impl HeaderBarView {
 impl Render for HeaderBarView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let weak = cx.entity().downgrade();
-        let (has_collections, side_by_side) = {
+        let (has_collections, has_active_collection, side_by_side) = {
             let store = self.store.read(cx);
-            (!store.collections().is_empty(), store.is_side_by_side())
+            (
+                !store.collections().is_empty(),
+                store.active_collection_id().is_some(),
+                store.is_side_by_side(),
+            )
         };
         let layout_icon = if side_by_side {
             IconName::PanelBottom
@@ -219,20 +223,21 @@ impl Render for HeaderBarView {
                                         )
                                         .separator()
                                         .item(
-                                            PopupMenuItem::new("Import Postman Collection…")
+                                            PopupMenuItem::new("Import Collection…")
                                                 .icon(IconName::FolderOpen)
                                                 .on_click(move |_, _, cx| {
                                                     let _ = w_imp.update(cx, |_, cx| {
-                                                        cx.emit(HeaderEvent::ImportPostman);
+                                                        cx.emit(HeaderEvent::ImportCollection);
                                                     });
                                                 }),
                                         )
                                         .item(
-                                            PopupMenuItem::new("Export Postman Collection…")
+                                            PopupMenuItem::new("Export Collection…")
                                                 .icon(IconName::ExternalLink)
+                                                .disabled(!has_active_collection)
                                                 .on_click(move |_, _, cx| {
                                                     let _ = w_exp.update(cx, |_, cx| {
-                                                        cx.emit(HeaderEvent::ExportPostman);
+                                                        cx.emit(HeaderEvent::ExportCollection);
                                                     });
                                                 }),
                                         )

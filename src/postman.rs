@@ -47,6 +47,13 @@ impl fmt::Display for PostmanError {
 
 impl std::error::Error for PostmanError {}
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PostmanInspection {
+    pub name: String,
+    pub request_count: usize,
+    pub skipped_method_count: usize,
+}
+
 /// Converts a Postman v2.1 collection into Pakpos's flat collection model.
 ///
 /// Folder nodes are traversed only to find request leaves. Unsupported methods
@@ -58,6 +65,42 @@ pub fn import_collection(
 ) -> Result<ImportedCollection, PostmanError> {
     let root: Value = serde_json::from_str(source)
         .map_err(|error| PostmanError::new(format!("Invalid Postman JSON: {error}")))?;
+    import_value(&root, source_directory, None)
+}
+
+pub(crate) fn inspect_value(root: &Value) -> Result<PostmanInspection, PostmanError> {
+    let (name, items) = parse_postman_header(root)?;
+    let mut request_count = 0usize;
+    let mut skipped_method_count = 0usize;
+    count_items(items, &mut request_count, &mut skipped_method_count);
+    Ok(PostmanInspection {
+        name: name.to_owned(),
+        request_count,
+        skipped_method_count,
+    })
+}
+
+pub(crate) fn import_value(
+    root: &Value,
+    source_directory: &Path,
+    name_override: Option<&str>,
+) -> Result<ImportedCollection, PostmanError> {
+    let (default_name, items) = parse_postman_header(root)?;
+    let collection_name = name_override
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .unwrap_or(default_name);
+
+    let summary = CollectionSummary::new(collection_name);
+    let mut imported = ImportedCollection {
+        summary,
+        requests: Vec::new(),
+    };
+    flatten_items(items, source_directory, &mut imported)?;
+    Ok(imported)
+}
+
+fn parse_postman_header(root: &Value) -> Result<(&str, &[Value]), PostmanError> {
     let root = root
         .as_object()
         .ok_or_else(|| PostmanError::new("A Postman collection must be a JSON object."))?;
@@ -83,14 +126,30 @@ pub fn import_collection(
         .get("item")
         .and_then(Value::as_array)
         .ok_or_else(|| PostmanError::new("The Postman collection is missing its item list."))?;
+    Ok((name, items))
+}
 
-    let summary = CollectionSummary::new(name);
-    let mut imported = ImportedCollection {
-        summary,
-        requests: Vec::new(),
-    };
-    flatten_items(items, source_directory, &mut imported)?;
-    Ok(imported)
+fn count_items(items: &[Value], request_count: &mut usize, skipped_method_count: &mut usize) {
+    for item in items {
+        let Some(item) = item.as_object() else {
+            continue;
+        };
+        if let Some(request) = item.get("request") {
+            if let Some(method) = request
+                .as_object()
+                .and_then(|req| req.get("method"))
+                .and_then(Value::as_str)
+            {
+                if parse_supported_method(method).is_ok() {
+                    *request_count += 1;
+                } else {
+                    *skipped_method_count += 1;
+                }
+            }
+        } else if let Some(children) = item.get("item").and_then(Value::as_array) {
+            count_items(children, request_count, skipped_method_count);
+        }
+    }
 }
 
 pub fn export_collection(

@@ -1,8 +1,10 @@
 //! Composable GPUI view entities, actions, keybindings, and UI helpers.
 
 mod dialogs;
+mod export_dialog;
 mod folding;
 mod header;
+mod import_dialog;
 mod request_pane;
 mod response_pane;
 mod sidebar;
@@ -99,12 +101,6 @@ pub(crate) fn response_language_for_content_type(content_type: Option<&str>) -> 
     } else {
         "text"
     }
-}
-
-/// Sanitizes a collection name into a safe default Postman export filename.
-pub(crate) fn sanitize_export_filename(collection_name: &str) -> String {
-    let safe = collection_name.replace(['/', '\\'], "-");
-    format!("{safe}.postman_collection.json")
 }
 
 /// Case-insensitive substring check against the normalized sidebar search term.
