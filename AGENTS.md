@@ -1,5 +1,10 @@
 # Repository Guidelines
 
+## Skills
+
+- **`rust-best-practices`** (`.agents/skills/rust-best-practices/SKILL.md`): Always required. Apply to every Rust change across the entire codebase (library, binary shell, storage, examples, and tests).
+- **`gpui-kit`** (`.agents/skills/gpui-kit/SKILL.md`): Load only when changing GPUI-related code (`src/main.rs`, `src/store.rs`, `src/views/`, or `#[gpui_kit::test]` UI tests).
+
 ## Project Structure & Module Organization
 
 Pakpos is a native Linux Wayland HTTP client written in Rust 2024 with GPUI (`gpui-kit`).
