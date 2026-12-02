@@ -23,17 +23,18 @@ use gpui_kit::{
         ActiveTheme as _, Disableable as _, Icon, IconName, IndexPath, Sizable as _,
         alert::Alert,
         button::{Button, ButtonVariants as _},
+        form::{Field, Form},
         h_flex,
         input::{Input, InputEvent, InputState, Textarea, TextareaState},
         label::Label,
-        scroll::ScrollableElement as _,
+        scroll::{ScrollableElement as _, Scrollbar},
         select::{SearchableVec, Select, SelectEvent, SelectItem, SelectState},
         spinner::Spinner,
         tab::{Tab, TabBar},
         tag::Tag,
         v_flex,
     },
-    div, px,
+    div, rems,
 };
 use pakpos::{
     config::SPEC_IMPORT_MAX_BYTES,
@@ -46,6 +47,8 @@ use tokio::sync::oneshot;
 use crate::views::dialogs::prompt_single_file;
 
 const PASTE_PARSE_DEBOUNCE: Duration = Duration::from_millis(160);
+const PASTE_INPUT_HEIGHT_REMS: f32 = 8.75;
+const DIALOG_BODY_MAX_HEIGHT_REMS: f32 = 28.75;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum ImportSourceTab {
@@ -80,10 +83,10 @@ impl SelectItem for ServerOptionChoice {
     type Value = String;
 
     fn title(&self) -> SharedString {
-        match &self.0.description {
-            Some(description) => format!("{} — {description}", self.0.url).into(),
-            None => self.0.url.clone().into(),
-        }
+        self.0.description.as_ref().map_or_else(
+            || self.0.url.clone().into(),
+            |description| format!("{} — {description}", self.0.url).into(),
+        )
     }
 
     fn value(&self) -> &Self::Value {
@@ -115,6 +118,7 @@ pub(crate) struct ImportCollectionDialogView {
     loading_message: Option<SharedString>,
     error_message: Option<SharedString>,
     parsed_spec: Option<Arc<ParsedSpec>>,
+    op_generation: u64,
     active_op: Option<ActiveImportOp>,
     paste_debounce_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
@@ -199,13 +203,19 @@ impl ImportCollectionDialogView {
             loading_message: None,
             error_message: None,
             parsed_spec: None,
+            op_generation: 0,
             active_op: None,
             paste_debounce_task: None,
             _subscriptions: subscriptions,
         }
     }
 
-    pub(crate) fn can_import(&self, cx: &App) -> bool {
+    const fn next_op_generation(&mut self) -> u64 {
+        self.op_generation = self.op_generation.wrapping_add(1);
+        self.op_generation
+    }
+
+    pub(crate) fn is_import_ready(&self, cx: &App) -> bool {
         self.loading_message.is_none()
             && self.parsed_spec.is_some()
             && !self
@@ -217,7 +227,7 @@ impl ImportCollectionDialogView {
     }
 
     pub(crate) fn build_submission(&self, cx: &App) -> Option<(Arc<ParsedSpec>, ImportOptions)> {
-        if !self.can_import(cx) {
+        if !self.is_import_ready(cx) {
             return None;
         }
         let spec = Arc::clone(self.parsed_spec.as_ref()?);
@@ -277,6 +287,7 @@ impl ImportCollectionDialogView {
     }
 
     pub(crate) fn cancel_active_op(&mut self, cx: &mut Context<Self>) {
+        self.next_op_generation();
         self.active_op = None;
         if self.loading_message.is_some() {
             self.loading_message = None;
@@ -286,7 +297,7 @@ impl ImportCollectionDialogView {
 
     pub(crate) fn browse_file(window: &Window, cx: &Context<Self>) {
         prompt_single_file(
-            "Select Collection or API Specification",
+            "Select collection or API specification",
             window,
             cx,
             |this, path, window, cx| {
@@ -298,6 +309,7 @@ impl ImportCollectionDialogView {
     pub(crate) fn load_file(&mut self, path: PathBuf, window: &Window, cx: &mut Context<Self>) {
         self.cancel_active_op(cx);
         self.paste_debounce_task = None;
+        let generation = self.next_op_generation();
         self.active_tab = ImportSourceTab::File;
         self.selected_file_path = Some(path.clone());
         self.loading_message = Some("Reading file…".into());
@@ -327,6 +339,9 @@ impl ImportCollectionDialogView {
         let task = cx.spawn_in(window, async move |this, cx| {
             let result = bg.await;
             let _ = this.update_in(cx, |this, window, cx| {
+                if this.op_generation != generation {
+                    return;
+                }
                 this.active_op = None;
                 this.loading_message = None;
                 this.apply_inspection_result(result, window, cx);
@@ -350,6 +365,7 @@ impl ImportCollectionDialogView {
 
         self.cancel_active_op(cx);
         self.paste_debounce_task = None;
+        let generation = self.next_op_generation();
         self.active_tab = ImportSourceTab::Url;
         self.loading_message = Some("Fetching specification…".into());
         self.error_message = None;
@@ -389,6 +405,9 @@ impl ImportCollectionDialogView {
                 return;
             };
             let _ = this.update_in(cx, |this, window, cx| {
+                if this.op_generation != generation {
+                    return;
+                }
                 this.active_op = None;
                 this.loading_message = None;
                 this.apply_inspection_result(result, window, cx);
@@ -458,6 +477,7 @@ impl ImportCollectionDialogView {
         };
 
         self.cancel_active_op(cx);
+        let generation = self.next_op_generation();
         let bg = cx.background_executor().spawn(async move {
             interchange::inspect_spec(&text, ImportSourceContext::Pasted)
                 .map_err(|error| error.to_string())
@@ -466,7 +486,7 @@ impl ImportCollectionDialogView {
         let task = cx.spawn_in(window, async move |this, cx| {
             let result = bg.await;
             let _ = this.update_in(cx, |this, window, cx| {
-                if this.active_tab != ImportSourceTab::Paste {
+                if this.op_generation != generation || this.active_tab != ImportSourceTab::Paste {
                     return;
                 }
                 this.active_op = None;
@@ -563,12 +583,10 @@ impl ImportCollectionDialogView {
 }
 
 fn format_tag(format: SpecFormat) -> Tag {
-    let tag = match format {
-        SpecFormat::PostmanV21 => Tag::warning(),
-        SpecFormat::Swagger20 => Tag::info(),
-        SpecFormat::OpenApi30 | SpecFormat::OpenApi31 => Tag::success(),
-    };
-    tag.outline().small().child(format.short_label())
+    Tag::secondary()
+        .outline()
+        .small()
+        .child(format.short_label())
 }
 
 fn source_tab(icon: IconName, label: &'static str, aria_label: &'static str) -> Tab {
@@ -584,20 +602,20 @@ fn source_tab(icon: IconName, label: &'static str, aria_label: &'static str) -> 
 impl ImportCollectionDialogView {
     fn render_file_source_tab(&self, is_loading: bool, cx: &Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let spacing = theme.spacing_tokens();
         let radius = theme.radius;
         let muted_fg = theme.muted_foreground;
         let fg = theme.foreground;
         let border = theme.border;
         let secondary_bg = theme.secondary;
         let mono_font = theme.mono_font_family.clone();
-        let path_display = self
-            .selected_file_path
-            .as_ref()
-            .map(|path| path.display().to_string());
+        let has_selected_file = self.selected_file_path.is_some();
+        let path_display = self.selected_file_path.as_ref().map_or_else(
+            || SharedString::new_static("No file selected"),
+            |path| SharedString::from(path.display().to_string()),
+        );
 
         v_flex()
-            .gap(spacing.sm)
+            .gap_2()
             .child(div().text_xs().text_color(muted_fg).child(
                 "Auto-detects Postman v2.1, OpenAPI 3.0 / 3.1, and Swagger 2.0 (JSON or YAML).",
             ))
@@ -605,29 +623,29 @@ impl ImportCollectionDialogView {
                 h_flex()
                     .w_full()
                     .items_center()
-                    .gap(spacing.sm)
+                    .gap_2()
                     .child(
                         div()
                             .id("import-selected-file")
                             .flex_1()
                             .min_w_0()
-                            .px(spacing.sm)
-                            .py(spacing.xs)
+                            .px_2()
+                            .py_1()
                             .rounded(radius)
                             .bg(secondary_bg)
                             .border_1()
                             .border_color(border)
                             .text_xs()
                             .font_family(mono_font)
-                            .text_color(if path_display.is_some() { fg } else { muted_fg })
+                            .text_color(if has_selected_file { fg } else { muted_fg })
                             .truncate()
-                            .child(path_display.unwrap_or_else(|| "No file selected".to_owned())),
+                            .child(path_display),
                     )
                     .child(
                         Button::new("import-browse-file")
                             .outline()
                             .icon(IconName::FolderOpen)
-                            .label("Browse File…")
+                            .label("Browse file…")
                             .disabled(is_loading)
                             .on_click(cx.listener(|_, _, window, cx| {
                                 Self::browse_file(window, cx);
@@ -637,62 +655,53 @@ impl ImportCollectionDialogView {
     }
 
     fn render_url_source_tab(&self, is_loading: bool, cx: &Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let spacing = theme.spacing_tokens();
-        let muted_fg = theme.muted_foreground;
-        let mono_font = theme.mono_font_family.clone();
+        let mono_font = cx.theme().mono_font_family.clone();
         let url_empty = self.url_input.read(cx).value().trim().is_empty();
 
-        v_flex()
-            .gap(spacing.sm)
-            .child(Label::new("Specification URL"))
-            .child(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .gap(spacing.sm)
-                    .child(
-                        div().flex_1().min_w_0().child(
-                            Input::new(&self.url_input)
-                                .id("import-spec-url")
-                                .font_family(mono_font)
-                                .aria_label("Specification URL")
-                                .disabled(is_loading),
-                        ),
-                    )
-                    .child(if is_loading {
-                        Button::new("import-cancel-fetch")
-                            .outline()
-                            .label("Cancel")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.cancel_active_op(cx);
-                            }))
-                    } else {
-                        Button::new("import-fetch-url")
-                            .outline()
-                            .icon(IconName::Globe)
-                            .label("Fetch")
-                            .disabled(url_empty)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.fetch_url(window, cx);
-                            }))
-                    }),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(muted_fg)
-                    .child("Fetches an HTTP or HTTPS JSON/YAML spec (up to 10 MiB)."),
-            )
+        Form::new().child(
+            Field::new()
+                .label("Specification URL")
+                .description("Fetches an HTTP or HTTPS JSON/YAML spec (up to 10 MiB).")
+                .child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div().flex_1().min_w_0().child(
+                                Input::new(&self.url_input)
+                                    .id("import-spec-url")
+                                    .font_family(mono_font)
+                                    .aria_label("Specification URL")
+                                    .disabled(is_loading),
+                            ),
+                        )
+                        .child(if is_loading {
+                            Button::new("import-cancel-fetch")
+                                .outline()
+                                .label("Cancel")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.cancel_active_op(cx);
+                                }))
+                        } else {
+                            Button::new("import-fetch-url")
+                                .outline()
+                                .icon(IconName::Globe)
+                                .label("Fetch")
+                                .disabled(url_empty)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.fetch_url(window, cx);
+                                }))
+                        }),
+                ),
+        )
     }
 
     fn render_paste_source_tab(&self, cx: &Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let spacing = theme.spacing_tokens();
-        let mono_font = theme.mono_font_family.clone();
+        let mono_font = cx.theme().mono_font_family.clone();
 
         v_flex()
-            .gap(spacing.sm)
+            .gap_2()
             .child(
                 h_flex()
                     .w_full()
@@ -704,7 +713,7 @@ impl ImportCollectionDialogView {
                             .ghost()
                             .small()
                             .icon(IconName::Copy)
-                            .label("Paste from Clipboard")
+                            .label("Paste from clipboard")
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.paste_from_clipboard(window, cx);
                             })),
@@ -712,7 +721,7 @@ impl ImportCollectionDialogView {
             )
             .child(
                 Textarea::new(&self.paste_input)
-                    .h(px(140.))
+                    .h(rems(PASTE_INPUT_HEIGHT_REMS))
                     .font_family(mono_font)
                     .aria_label("Specification JSON or YAML"),
             )
@@ -720,12 +729,10 @@ impl ImportCollectionDialogView {
 
     fn render_spec_preview(&self, parsed: &ParsedSpec, cx: &Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let spacing = theme.spacing_tokens();
         let radius = theme.radius;
         let muted_fg = theme.muted_foreground;
         let border = theme.border;
         let secondary_bg = theme.secondary;
-        let mono_font = theme.mono_font_family.clone();
 
         let preview = parsed.preview();
         let noun = if preview.request_count == 1 {
@@ -737,11 +744,40 @@ impl ImportCollectionDialogView {
         let is_openapi = preview.format.is_openapi_family();
         let has_multiple_servers = preview.servers.len() > 1;
 
+        let mut form = Form::new().child(
+            Field::new().label("Collection name").child(
+                Input::new(&self.collection_name_input)
+                    .id("import-collection-name")
+                    .aria_label("Collection name"),
+            ),
+        );
+
+        if is_openapi {
+            if has_multiple_servers {
+                form = form.child(
+                    Field::new().label("Server").child(
+                        Select::new(&self.server_select)
+                            .id("import-server-select")
+                            .accessibility_label("Specification server"),
+                    ),
+                );
+            }
+            let mono_font = theme.mono_font_family.clone();
+            form = form.child(
+                Field::new().label("Base URL").child(
+                    Input::new(&self.base_url_input)
+                        .id("import-base-url")
+                        .font_family(mono_font)
+                        .aria_label("Base URL"),
+                ),
+            );
+        }
+
         let mut preview_box = v_flex()
             .id("import-spec-preview")
             .w_full()
-            .gap(spacing.sm)
-            .p(spacing.md)
+            .gap_2()
+            .p_3()
             .rounded(radius)
             .bg(secondary_bg)
             .border_1()
@@ -751,11 +787,11 @@ impl ImportCollectionDialogView {
                     .w_full()
                     .items_center()
                     .justify_between()
-                    .gap(spacing.sm)
+                    .gap_2()
                     .child(
                         h_flex()
                             .items_center()
-                            .gap(spacing.xs)
+                            .gap_1()
                             .child(format_tag(preview.format))
                             .child(
                                 Tag::secondary()
@@ -766,39 +802,7 @@ impl ImportCollectionDialogView {
                     )
                     .child(div().text_xs().text_color(muted_fg).child(request_summary)),
             )
-            .child(
-                v_flex()
-                    .gap(spacing.xs)
-                    .child(Label::new("Collection name"))
-                    .child(
-                        Input::new(&self.collection_name_input)
-                            .id("import-collection-name")
-                            .aria_label("Collection name"),
-                    ),
-            );
-
-        if is_openapi {
-            if has_multiple_servers {
-                preview_box = preview_box.child(
-                    v_flex().gap(spacing.xs).child(Label::new("Server")).child(
-                        Select::new(&self.server_select)
-                            .id("import-server-select")
-                            .accessibility_label("Specification server"),
-                    ),
-                );
-            }
-            preview_box = preview_box.child(
-                v_flex()
-                    .gap(spacing.xs)
-                    .child(Label::new("Base URL"))
-                    .child(
-                        Input::new(&self.base_url_input)
-                            .id("import-base-url")
-                            .font_family(mono_font)
-                            .aria_label("Base URL"),
-                    ),
-            );
-        }
+            .child(form);
 
         if !preview.warnings.is_empty() {
             preview_box = preview_box
@@ -812,13 +816,11 @@ impl ImportCollectionDialogView {
 impl Render for ImportCollectionDialogView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let spacing = theme.spacing_tokens();
         let radius = theme.radius;
         let muted_fg = theme.muted_foreground;
         let border = theme.border;
         let secondary_bg = theme.secondary;
 
-        let tab_entity = cx.entity().downgrade();
         let is_loading = self.loading_message.is_some();
 
         let source_section = match self.active_tab {
@@ -831,22 +833,18 @@ impl Render for ImportCollectionDialogView {
             ImportSourceTab::Paste => self.render_paste_source_tab(cx).into_any_element(),
         };
 
-        let mut content = v_flex()
-            .id("import-dialog-body")
+        let mut inner = v_flex()
             .w_full()
-            .max_h(px(460.))
-            .overflow_y_scrollbar()
-            .gap(spacing.md)
+            .pr(Scrollbar::width())
+            .gap_3()
             .child(
                 TabBar::new("import-source-tabs")
                     .segmented()
                     .selected_index(self.active_tab.index())
-                    .on_click(move |index, window, cx| {
+                    .on_click(cx.listener(|this, index, window, cx| {
                         let next = ImportSourceTab::from_index(*index);
-                        let _ = tab_entity.update(cx, |this, cx| {
-                            this.select_tab(next, window, cx);
-                        });
-                    })
+                        this.select_tab(next, window, cx);
+                    }))
                     .child(source_tab(IconName::File, "File", "Import from file"))
                     .child(source_tab(IconName::Globe, "URL", "Import from URL"))
                     .child(source_tab(
@@ -858,12 +856,12 @@ impl Render for ImportCollectionDialogView {
             .child(source_section);
 
         if let Some(message) = &self.loading_message {
-            content = content.child(
+            inner = inner.child(
                 h_flex()
                     .items_center()
-                    .gap(spacing.sm)
-                    .px(spacing.sm)
-                    .py(spacing.xs)
+                    .gap_2()
+                    .px_2()
+                    .py_1()
                     .rounded(radius)
                     .bg(secondary_bg)
                     .border_1()
@@ -874,13 +872,18 @@ impl Render for ImportCollectionDialogView {
         }
 
         if let Some(error) = &self.error_message {
-            content = content.child(Alert::error("import-spec-error", error.clone()).small());
+            inner = inner.child(Alert::error("import-spec-error", error.clone()).small());
         }
 
         if let Some(parsed) = &self.parsed_spec {
-            content = content.child(self.render_spec_preview(parsed, cx));
+            inner = inner.child(self.render_spec_preview(parsed, cx));
         }
 
-        content
+        div()
+            .id("import-dialog-body")
+            .w_full()
+            .max_h(rems(DIALOG_BODY_MAX_HEIGHT_REMS))
+            .overflow_y_scrollbar()
+            .child(inner)
     }
 }

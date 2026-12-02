@@ -22,6 +22,7 @@ use pakpos::models::Method;
 pub use workspace::WorkspaceView;
 
 pub(crate) const WORKSPACE_KEY_CONTEXT: &str = "PakposWorkspace";
+pub(crate) const SIDEBAR_LIST_KEY_CONTEXT: &str = "PakposSidebarList";
 pub(crate) const RESPONSE_PANE_KEY_CONTEXT: &str = "PakposResponsePane";
 
 gpui_kit::actions!(
@@ -31,6 +32,9 @@ gpui_kit::actions!(
         FocusCollections,
         NewCollection,
         NewRequest,
+        RenameSelectedRequest,
+        DuplicateSelectedRequest,
+        DeleteSelectedRequest,
         FoldSection,
         UnfoldSection,
         FoldAll,
@@ -51,6 +55,17 @@ pub fn register_keybindings(cx: &mut App) {
             "ctrl-alt-shift-right",
             UnfoldAll,
             Some(WORKSPACE_KEY_CONTEXT),
+        ),
+        KeyBinding::new("f2", RenameSelectedRequest, Some(SIDEBAR_LIST_KEY_CONTEXT)),
+        KeyBinding::new(
+            "ctrl-d",
+            DuplicateSelectedRequest,
+            Some(SIDEBAR_LIST_KEY_CONTEXT),
+        ),
+        KeyBinding::new(
+            "delete",
+            DeleteSelectedRequest,
+            Some(SIDEBAR_LIST_KEY_CONTEXT),
         ),
         KeyBinding::new("ctrl-f", Search, Some(RESPONSE_PANE_KEY_CONTEXT)),
     ]);

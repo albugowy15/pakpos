@@ -69,9 +69,7 @@ fn main() {
                 width: px(760.),
                 height: px(500.),
             }),
-            titlebar: Some(TitleBar::title_bar_options()),
-            app_owns_titlebar_drag: true,
-            ..Default::default()
+            ..TitleBar::window_options()
         };
 
         if let Err(error) = gpui_kit::open_window(options, cx, |window, cx| {

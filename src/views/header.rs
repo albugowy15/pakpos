@@ -2,21 +2,24 @@
 //! stacked/side-by-side layout toggle.
 
 use gpui_kit::{
-    AppContext as _, Context, Entity, EventEmitter, IntoElement, ParentElement as _, Render,
-    SharedString, Styled as _, Subscription, Window,
+    AppContext as _, Context, Entity, EventEmitter, FocusHandle, IntoElement, ParentElement as _,
+    Render, SharedString, Styled as _, Subscription, Window,
     component::{
-        ActiveTheme as _, IconName, IndexPath, Selectable as _, TitleBar,
+        IconName, IndexPath, Selectable as _, TitleBar,
         button::{Button, ButtonVariants as _},
         h_flex,
         menu::{DropdownMenu as _, PopupMenuItem},
         select::{SearchableVec, Select, SelectEvent, SelectItem, SelectState},
     },
-    div, px,
+    div, rems,
 };
 use pakpos::collections::CollectionSummary;
 use uuid::Uuid;
 
-use crate::store::{WorkspaceEvent, WorkspaceStore};
+use crate::{
+    store::{WorkspaceEvent, WorkspaceStore},
+    views::NewCollection,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CollectionChoice(CollectionSummary);
@@ -35,7 +38,6 @@ impl SelectItem for CollectionChoice {
 
 #[derive(Debug, Clone)]
 pub(crate) enum HeaderEvent {
-    NewCollection,
     ImportCollection,
     ExportCollection,
     SelectCollection(CollectionSummary),
@@ -44,6 +46,7 @@ pub(crate) enum HeaderEvent {
 
 pub(crate) struct HeaderBarView {
     store: Entity<WorkspaceStore>,
+    workspace_focus: FocusHandle,
     collection_select: Entity<SelectState<SearchableVec<CollectionChoice>>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -53,6 +56,7 @@ impl EventEmitter<HeaderEvent> for HeaderBarView {}
 impl HeaderBarView {
     pub(crate) fn new(
         store: Entity<WorkspaceStore>,
+        workspace_focus: FocusHandle,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -114,6 +118,7 @@ impl HeaderBarView {
 
         let view = Self {
             store,
+            workspace_focus,
             collection_select,
             _subscriptions: vec![select_sub, store_sub],
         };
@@ -159,55 +164,54 @@ impl HeaderBarView {
                 });
         }
     }
+
     fn render_collection_menu(
-        weak: gpui_kit::WeakEntity<Self>,
+        &self,
         has_active_collection: bool,
+        cx: &Context<Self>,
     ) -> impl IntoElement {
+        let weak = cx.entity().downgrade();
+        let workspace_focus = self.workspace_focus.clone();
         Button::new("collection-actions-menu")
             .ghost()
             .icon(IconName::Menu)
             .tooltip("Collection actions")
             .accessibility_label("Collection actions")
             .dropdown_menu(move |menu, _, _| {
-                let w_new = weak.clone();
                 let w_imp = weak.clone();
                 let w_exp = weak.clone();
-                menu.item(
-                    PopupMenuItem::new("New Collection…")
-                        .icon(IconName::Plus)
-                        .on_click(move |_, _, cx| {
-                            let _ = w_new.update(cx, |_, cx| {
-                                cx.emit(HeaderEvent::NewCollection);
-                            });
-                        }),
-                )
-                .separator()
-                .item(
-                    PopupMenuItem::new("Import Collection…")
-                        .icon(IconName::FolderOpen)
-                        .on_click(move |_, _, cx| {
-                            let _ = w_imp.update(cx, |_, cx| {
-                                cx.emit(HeaderEvent::ImportCollection);
-                            });
-                        }),
-                )
-                .item(
-                    PopupMenuItem::new("Export Collection…")
-                        .icon(IconName::ExternalLink)
-                        .disabled(!has_active_collection)
-                        .on_click(move |_, _, cx| {
-                            let _ = w_exp.update(cx, |_, cx| {
-                                cx.emit(HeaderEvent::ExportCollection);
-                            });
-                        }),
-                )
+                menu.action_context(workspace_focus.clone())
+                    .item(
+                        PopupMenuItem::new("New collection…")
+                            .icon(IconName::Plus)
+                            .action(Box::new(NewCollection)),
+                    )
+                    .separator()
+                    .item(
+                        PopupMenuItem::new("Import collection…")
+                            .icon(IconName::FolderOpen)
+                            .on_click(move |_, _, cx| {
+                                let _ = w_imp.update(cx, |_, cx| {
+                                    cx.emit(HeaderEvent::ImportCollection);
+                                });
+                            }),
+                    )
+                    .item(
+                        PopupMenuItem::new("Export collection…")
+                            .icon(IconName::ExternalLink)
+                            .disabled(!has_active_collection)
+                            .on_click(move |_, _, cx| {
+                                let _ = w_exp.update(cx, |_, cx| {
+                                    cx.emit(HeaderEvent::ExportCollection);
+                                });
+                            }),
+                    )
             })
     }
 }
 
 impl Render for HeaderBarView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let weak = cx.entity().downgrade();
         let (has_collections, has_active_collection, side_by_side) = {
             let store = self.store.read(cx);
             (
@@ -227,30 +231,26 @@ impl Render for HeaderBarView {
             "Show the request and response panels side by side"
         };
 
-        let spacing = cx.theme().spacing_tokens();
         TitleBar::new()
-            .h(px(46.))
-            .px(spacing.md)
-            .on_close_window({
-                let weak = weak.clone();
-                move |_, _, cx| {
-                    let _ = weak.update(cx, |_, cx| cx.emit(HeaderEvent::CloseWindow));
-                }
-            })
+            .h(rems(2.875))
+            .px_3()
+            .on_close_window(cx.listener(|_, _, _, cx| {
+                cx.emit(HeaderEvent::CloseWindow);
+            }))
             .child(
                 h_flex()
                     .w_full()
                     .items_center()
                     .justify_between()
-                    .gap(spacing.md)
+                    .gap_3()
                     .child(
                         h_flex()
                             .items_center()
-                            .gap(spacing.sm)
-                            .child(Self::render_collection_menu(weak, has_active_collection)),
+                            .gap_2()
+                            .child(self.render_collection_menu(has_active_collection, cx)),
                     )
                     .child(
-                        div().w(px(260.)).child(
+                        div().w_64().child(
                             Select::new(&self.collection_select)
                                 .id("collection-picker")
                                 .placeholder("No collections")
@@ -259,10 +259,11 @@ impl Render for HeaderBarView {
                         ),
                     )
                     .child(
-                        h_flex().items_center().gap(spacing.sm).child(
+                        h_flex().items_center().gap_2().child(
                             Button::new("layout-toggle")
                                 .ghost()
                                 .selected(side_by_side)
+                                .toggled(side_by_side)
                                 .icon(layout_icon)
                                 .tooltip(layout_tooltip)
                                 .accessibility_label(layout_tooltip)

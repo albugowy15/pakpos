@@ -95,6 +95,7 @@ pub enum PendingTransition {
     CreateCollection,
     LoadCollection(CollectionSummary),
     LoadRequest(Uuid),
+    SelectRequest(Uuid),
     SwitchBodyMode(BodyMode),
     SendRequest(Request),
     ImportCollection(ImportCollectionRequest),
@@ -102,10 +103,21 @@ pub enum PendingTransition {
     CloseWindow,
 }
 
+const BUSY_COLLECTION_OP_MESSAGE: &str = "Wait for the current collection operation to finish.";
+
 struct InFlightRequest {
+    generation: u64,
     request_id: Uuid,
     cancel_tx: Option<oneshot::Sender<()>>,
     _task: Task<()>,
+}
+
+impl Drop for InFlightRequest {
+    fn drop(&mut self) {
+        if let Some(tx) = self.cancel_tx.take() {
+            let _ = tx.send(());
+        }
+    }
 }
 
 struct CollectionListData {
@@ -131,8 +143,10 @@ pub struct WorkspaceStore {
     target: StoreTarget,
     collections: Vec<CollectionSummary>,
     session: Option<CollectionSession>,
+    session_revision: u64,
     active_response: Option<(Uuid, ResponseData)>,
     side_by_side: bool,
+    request_generation: u64,
     in_flight: Option<InFlightRequest>,
     collection_op: Option<Task<()>>,
     autosave_pending: bool,
@@ -147,13 +161,23 @@ impl WorkspaceStore {
             target,
             collections: Vec::new(),
             session: None,
+            session_revision: 0,
             active_response: None,
             side_by_side: false,
+            request_generation: 0,
             in_flight: None,
             collection_op: None,
             autosave_pending: false,
             pending_transition: None,
         }
+    }
+
+    const fn bump_session_revision(&mut self) {
+        self.session_revision = self.session_revision.wrapping_add(1);
+    }
+
+    pub const fn session_revision(&self) -> u64 {
+        self.session_revision
     }
 
     pub const fn collections(&self) -> &[CollectionSummary] {
@@ -162,6 +186,10 @@ impl WorkspaceStore {
 
     pub const fn session(&self) -> Option<&CollectionSession> {
         self.session.as_ref()
+    }
+
+    pub const fn is_loading_collections(&self) -> bool {
+        self.session.is_none() && self.collection_op.is_some()
     }
 
     pub const fn is_side_by_side(&self) -> bool {
@@ -268,6 +296,7 @@ impl WorkspaceStore {
         if self.collection_op.is_some() {
             return;
         }
+        cx.notify();
         self.run_collection_op(
             cx,
             |target| {
@@ -311,10 +340,21 @@ impl WorkspaceStore {
 
     /// Captures the active editor snapshot into the open [`CollectionSession`].
     pub fn capture_active(&mut self, request: Request, cx: &mut Context<Self>) {
-        if let Some(session) = self.session.as_mut() {
-            session.capture_active(request);
-            cx.notify();
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        let active_id = session.active_request();
+        let method_changed = active_id.is_some_and(|id| {
+            session
+                .request_items()
+                .find(|item| item.id == id)
+                .is_some_and(|item| *item.method != request.method)
+        });
+        session.capture_active(request);
+        if method_changed {
+            self.bump_session_revision();
         }
+        cx.notify();
     }
 
     /// Captures the active editor snapshot and requests an immediate autosave.
@@ -350,11 +390,7 @@ impl WorkspaceStore {
             if is_close {
                 self.pending_transition = Some(transition);
             } else {
-                Self::emit_toast(
-                    "Please wait for the current collection operation.",
-                    true,
-                    cx,
-                );
+                Self::emit_toast(BUSY_COLLECTION_OP_MESSAGE, true, cx);
                 if is_body_switch {
                     let current = self.active_request_id().and_then(|id| {
                         self.session
@@ -385,6 +421,9 @@ impl WorkspaceStore {
             }
             PendingTransition::LoadRequest(request_id) => {
                 self.load_request_and_response(request_id, cx);
+            }
+            PendingTransition::SelectRequest(request_id) => {
+                self.select_request(request_id, None, cx);
             }
             PendingTransition::SwitchBodyMode(mode) => {
                 self.switch_body_mode(mode, cx);
@@ -499,6 +538,7 @@ impl WorkspaceStore {
             move |this, result, cx| match result {
                 Ok(()) => {
                     this.session = Some(CollectionSession::empty(collection));
+                    this.bump_session_revision();
                     this.set_active_response(None, cx);
                     cx.emit(WorkspaceEvent::CollectionOpened);
                     cx.emit(WorkspaceEvent::RequestActivated(None));
@@ -538,6 +578,7 @@ impl WorkspaceStore {
                     let session = CollectionSession::from_requests(collection, summaries);
                     let first_request = session.first_request();
                     this.session = Some(session);
+                    this.bump_session_revision();
                     this.set_active_response(None, cx);
                     cx.emit(WorkspaceEvent::CollectionOpened);
                     if let Some(request_id) = first_request {
@@ -564,13 +605,19 @@ impl WorkspaceStore {
         active_editor_request: Option<Request>,
         cx: &mut Context<Self>,
     ) {
-        if self.collection_op.is_some() {
-            cx.notify();
-            return;
-        }
         let already_active = self.active_request_id() == Some(request_id);
         if !already_active && let Some(request) = active_editor_request {
             self.capture_active(request, cx);
+        }
+        if self.collection_op.is_some() {
+            if !matches!(
+                self.pending_transition,
+                Some(PendingTransition::CloseWindow)
+            ) {
+                self.pending_transition = Some(PendingTransition::SelectRequest(request_id));
+            }
+            cx.notify();
+            return;
         }
         let Some(loaded) = self
             .session
@@ -579,6 +626,7 @@ impl WorkspaceStore {
         else {
             return;
         };
+        self.bump_session_revision();
         self.set_active_response(None, cx);
         cx.notify();
 
@@ -746,11 +794,7 @@ impl WorkspaceStore {
             return;
         }
         if self.collection_op.is_some() {
-            Self::emit_toast(
-                "Please wait for the current collection operation.",
-                true,
-                cx,
-            );
+            Self::emit_toast(BUSY_COLLECTION_OP_MESSAGE, true, cx);
             return;
         }
         cx.notify();
@@ -784,6 +828,7 @@ impl WorkspaceStore {
         };
         let request_id = session.add_request();
         let request = session.shared_request(request_id);
+        self.bump_session_revision();
         self.set_active_response(None, cx);
         cx.emit(WorkspaceEvent::RequestActivated(request));
         cx.notify();
@@ -806,6 +851,7 @@ impl WorkspaceStore {
                 };
                 let request_id = session.duplicate_request(&summary, request);
                 let shared = session.shared_request(request_id);
+                this.bump_session_revision();
                 this.set_active_response(None, cx);
                 cx.emit(WorkspaceEvent::RequestActivated(shared));
                 cx.notify();
@@ -824,6 +870,7 @@ impl WorkspaceStore {
             .as_mut()
             .is_some_and(|session| session.rename_request(request_id, trimmed.to_owned()));
         if changed {
+            self.bump_session_revision();
             cx.notify();
             self.request_autosave(cx);
         }
@@ -845,6 +892,7 @@ impl WorkspaceStore {
         else {
             return;
         };
+        self.bump_session_revision();
         if removal.removed_active {
             self.set_active_response(None, cx);
             let next_active = self.active_request_id();
@@ -872,11 +920,7 @@ impl WorkspaceStore {
             return;
         }
         if self.collection_op.is_some() {
-            Self::emit_toast(
-                "Please wait for the current collection operation.",
-                true,
-                cx,
-            );
+            Self::emit_toast(BUSY_COLLECTION_OP_MESSAGE, true, cx);
             return;
         }
         let request_added = {
@@ -899,6 +943,7 @@ impl WorkspaceStore {
                 }
             }
         };
+        self.bump_session_revision();
 
         self.set_active_response(None, cx);
 
@@ -950,11 +995,21 @@ impl WorkspaceStore {
             return;
         }
 
+        self.request_generation = self.request_generation.wrapping_add(1);
+        let generation = self.request_generation;
+
         let task = cx.spawn(async move |this, cx| {
             let Ok((result, response_storage_error)) = done_rx.await else {
                 return;
             };
             let _ = this.update(cx, |this, cx| {
+                if this
+                    .in_flight
+                    .as_ref()
+                    .is_none_or(|flight| flight.generation != generation)
+                {
+                    return;
+                }
                 this.in_flight = None;
                 let is_selected = this.active_request_id() == Some(request_id);
                 match result {
@@ -982,6 +1037,7 @@ impl WorkspaceStore {
         });
 
         self.in_flight = Some(InFlightRequest {
+            generation,
             request_id,
             cancel_tx: Some(cancel_tx),
             _task: task,
@@ -1056,6 +1112,7 @@ impl WorkspaceStore {
         };
         let request_id = session.add_request_with(imported.request);
         let shared = session.shared_request(request_id);
+        self.bump_session_revision();
         self.set_active_response(None, cx);
         cx.emit(WorkspaceEvent::RequestActivated(shared));
         let message = if imported.warnings.is_empty() {
@@ -1108,6 +1165,7 @@ impl WorkspaceStore {
                     let shared_first =
                         first_id.and_then(|request_id| session.shared_request(request_id));
                     this.session = Some(session);
+                    this.bump_session_revision();
                     this.set_active_response(None, cx);
                     Self::emit_toast(toast, false, cx);
                     cx.emit(WorkspaceEvent::CollectionOpened);
@@ -1425,10 +1483,7 @@ mod tests {
 
         assert_eq!(
             toasts.borrow().as_slice(),
-            &[(
-                "Please wait for the current collection operation.".to_owned(),
-                true
-            )]
+            &[(BUSY_COLLECTION_OP_MESSAGE.to_owned(), true)]
         );
 
         cx.run_until_parked();
@@ -1462,6 +1517,57 @@ mod tests {
                 .expect("list persisted requests")
                 .len(),
             1
+        );
+    }
+
+    #[gpui_kit::test]
+    fn select_request_defers_while_collection_op_is_busy_and_completes_after(
+        cx: &mut TestAppContext,
+    ) {
+        cx.background_executor.allow_parking();
+        let dir = TempDir::new("pakpos-store-deferred-select");
+        let db_path = dir.path().join("pakpos.sqlite3");
+        let collection = CollectionSummary::new("Personal");
+        let first = CollectionRequest::new(collection.id, "First", 0, Request::default());
+        let second = CollectionRequest::new(collection.id, "Second", 1, Request::default());
+        let (first_id, second_id) = (first.summary.id, second.summary.id);
+        {
+            let mut db = CollectionStore::open(&db_path).expect("seed test sqlite db");
+            db.save_collection(
+                &collection,
+                &[first.summary.clone(), second.summary.clone()],
+                &[first, second],
+                &[],
+            )
+            .expect("save seeded requests");
+        }
+
+        let store = cx.update(|cx| {
+            let store = cx.new(|_| WorkspaceStore::new(StoreTarget::Path(db_path)));
+            store.update(cx, WorkspaceStore::refresh_collections);
+            store
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            store.read_with(cx, |store, _| store.active_request_id()),
+            Some(first_id)
+        );
+
+        // Start a save on the first request and immediately select the second while busy.
+        cx.update(|cx| {
+            store.update(cx, |store, cx| {
+                store.rename_request(first_id, "First Renamed", cx);
+                assert!(store.is_collection_busy());
+                store.select_request(second_id, None, cx);
+            });
+        });
+        cx.run_until_parked();
+
+        assert!(!store.read_with(cx, |store, _| store.is_collection_busy()));
+        assert!(!store.read_with(cx, |store, _| store.is_dirty()));
+        assert_eq!(
+            store.read_with(cx, |store, _| store.active_request_id()),
+            Some(second_id)
         );
     }
 }

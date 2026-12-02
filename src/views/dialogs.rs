@@ -5,22 +5,23 @@ use std::{cell::Cell, path::PathBuf, rc::Rc, sync::Arc};
 
 use gpui_kit::{
     App, AppContext as _, Context, Entity, Focusable as _, ParentElement as _, PathPromptOptions,
-    Styled as _, Window,
+    SharedString, Window,
     component::{
         Disableable as _, WindowExt as _,
         button::{Button, ButtonVariant, ButtonVariants as _},
         dialog::DialogFooter,
+        form::{Field, Form},
         input::{Input, InputEvent, InputState},
-        label::Label,
-        v_flex,
     },
-    px,
 };
 use pakpos::interchange::{ExportFormat, ImportOptions, ParsedSpec, TextEncoding};
 
 use crate::views::{
     export_dialog::ExportCollectionDialogView, import_dialog::ImportCollectionDialogView,
 };
+
+const IMPORT_DIALOG_WIDTH_REMS: f32 = 35.0;
+const EXPORT_DIALOG_WIDTH_REMS: f32 = 28.75;
 
 type DialogSubmit = Rc<dyn Fn(&mut Window, &mut App)>;
 
@@ -81,10 +82,12 @@ fn open_name_dialog(
         dialog
             .title(spec.title)
             .child(
-                v_flex().gap_2().child(Label::new(spec.label)).child(
-                    Input::new(&name_input)
-                        .id(spec.input_id)
-                        .aria_label(spec.label),
+                Form::new().child(
+                    Field::new().label(spec.label).child(
+                        Input::new(&name_input)
+                            .id(spec.input_id)
+                            .aria_label(spec.label),
+                    ),
                 ),
             )
             .footer(
@@ -120,7 +123,7 @@ pub(crate) fn open_create_collection_dialog(
         input_id: "create-collection-name",
         cancel_id: "cancel-create-collection",
         confirm_id: "confirm-create-collection",
-        confirm_label: "Create Collection",
+        confirm_label: "Create",
     };
     open_name_dialog(&SPEC, None, window, cx, on_create);
 }
@@ -139,24 +142,25 @@ pub(crate) fn open_rename_request_dialog(
         input_id: "rename-request-name",
         cancel_id: "cancel-rename-request",
         confirm_id: "confirm-rename-request",
-        confirm_label: "Done",
+        confirm_label: "Rename",
     };
     open_name_dialog(&SPEC, Some(current_name), window, cx, on_rename);
 }
 
 /// Opens the delete-request confirmation alert dialog.
 pub(crate) fn open_delete_request_dialog(
-    request_name: String,
+    request_name: &str,
     window: &mut Window,
     cx: &mut App,
     on_confirm: impl Fn(&mut Window, &mut App) + 'static,
 ) {
+    let title: SharedString = format!("Delete “{request_name}”?").into();
     let on_confirm = Rc::new(on_confirm);
     window.open_alert_dialog(cx, move |alert, _, _| {
         let on_confirm = Rc::clone(&on_confirm);
         alert
             .confirm()
-            .title(format!("Delete ‘{request_name}’?"))
+            .title(title.clone())
             .description("This request will be permanently deleted.")
             .ok_text("Delete")
             .ok_variant(ButtonVariant::Danger)
@@ -208,18 +212,17 @@ pub(crate) fn open_import_collection_dialog(
     let view = cx.new(|cx| ImportCollectionDialogView::new(window, cx));
     let on_import = Rc::new(on_import);
     let view_for_dialog = view.clone();
-    let view_for_close = view.clone();
 
-    window.open_dialog(cx, move |dialog, _, cx| {
-        let can_import = view_for_dialog.read(cx).can_import(cx);
+    window.open_dialog(cx, move |dialog, window, cx| {
+        let is_ready = view_for_dialog.read(cx).is_import_ready(cx);
         let view_for_confirm = view_for_dialog.clone();
         let on_import = Rc::clone(&on_import);
-        let view_for_cancel = view_for_close.clone();
-        let view_for_on_close = view_for_close.clone();
+        let view_for_cancel = view_for_dialog.clone();
+        let view_for_on_close = view_for_dialog.clone();
 
         dialog
             .title("Import collection")
-            .w(px(560.))
+            .w(window.rem_size() * IMPORT_DIALOG_WIDTH_REMS)
             .on_close(move |_, _, cx| {
                 view_for_on_close.update(cx, ImportCollectionDialogView::cancel_active_op);
             })
@@ -239,7 +242,7 @@ pub(crate) fn open_import_collection_dialog(
                         Button::new("confirm-import-collection")
                             .primary()
                             .label("Import")
-                            .disabled(!can_import)
+                            .disabled(!is_ready)
                             .on_click(move |_, window, cx| {
                                 let Some((spec, options)) =
                                     view_for_confirm.read(cx).build_submission(cx)
@@ -268,13 +271,13 @@ pub(crate) fn open_export_collection_dialog(
     let on_export = Rc::new(on_export);
     let view_for_dialog = view.clone();
 
-    window.open_dialog(cx, move |dialog, _, _| {
+    window.open_dialog(cx, move |dialog, window, _| {
         let view_for_confirm = view_for_dialog.clone();
         let on_export = Rc::clone(&on_export);
 
         dialog
             .title("Export collection")
-            .w(px(460.))
+            .w(window.rem_size() * EXPORT_DIALOG_WIDTH_REMS)
             .child(view_for_dialog.clone())
             .footer(
                 DialogFooter::new()

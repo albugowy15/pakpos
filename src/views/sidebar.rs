@@ -1,28 +1,34 @@
 //! Collection sidebar: request-name search (Enter/blur), quick new-request
-//! action, and flat request list with right-click context menus.
+//! action, and virtualized keyboard-navigable request list with context menus.
 
 use gpui_kit::{
-    AppContext as _, Context, Entity, EventEmitter, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, SharedString, Styled as _, Subscription, Window,
+    App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, InteractiveElement as _,
+    IntoElement, ParentElement as _, Render, RenderOnce, SharedString, Styled as _, Subscription,
+    WeakEntity, Window,
     assets::IconName as LucideIcon,
+    base::StyledExt as _,
     component::{
-        ActiveTheme as _, IconName, StyledExt as _,
+        ActiveTheme as _, Icon, IconName, IndexPath, Selectable, Sizable as _, WindowExt as _,
         button::Button,
         h_flex,
         input::{Input, InputEvent, InputState},
-        list::ListItem,
+        list::{List, ListDelegate, ListEvent, ListItem, ListState},
         menu::{ContextMenuExt as _, PopupMenuItem},
-        scroll::ScrollableElement as _,
+        spinner::Spinner,
         v_flex,
     },
-    div, px,
+    div, rems,
 };
 use pakpos::models::Method;
 use uuid::Uuid;
 
 use crate::{
     store::{WorkspaceEvent, WorkspaceStore},
-    views::{matches_request_search, method_shared_label},
+    views::{
+        DeleteSelectedRequest, DuplicateSelectedRequest, NewRequest, RenameSelectedRequest,
+        SIDEBAR_LIST_KEY_CONTEXT, WORKSPACE_KEY_CONTEXT, matches_request_search,
+        method_shared_label,
+    },
 };
 
 #[derive(Debug, Clone)]
@@ -35,71 +41,28 @@ pub(crate) enum SidebarEvent {
     DeleteRequest(Uuid),
 }
 
-pub(crate) struct SidebarView {
-    store: Entity<WorkspaceStore>,
-    search_input: Entity<InputState>,
-    applied_search: String,
-    _subscriptions: Vec<Subscription>,
+/// Stable element ID tuple for a sidebar request row.
+pub(crate) const fn request_row_id(request_id: Uuid) -> (&'static str, usize) {
+    ("request-row", request_id.as_u128() as usize)
 }
 
-impl EventEmitter<SidebarEvent> for SidebarView {}
-
-impl SidebarView {
-    pub(crate) fn new(
-        store: Entity<WorkspaceStore>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search requests"));
-
-        let search_sub = cx.subscribe_in(
-            &search_input,
-            window,
-            |this, _, event: &InputEvent, _, cx| {
-                if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
-                    this.apply_search(cx);
-                }
-            },
-        );
-
-        let store_observe = cx.observe(&store, |_, _, cx| cx.notify());
-        let store_events = cx.subscribe_in(
-            &store,
-            window,
-            |this, _, event: &WorkspaceEvent, window, cx| {
-                if matches!(event, WorkspaceEvent::CollectionOpened) {
-                    this.applied_search.clear();
-                    this.search_input.update(cx, |input, cx| {
-                        input.set_value("", window, cx);
-                    });
-                    cx.notify();
-                }
-            },
-        );
-
-        Self {
-            store,
-            search_input,
-            applied_search: String::new(),
-            _subscriptions: vec![search_sub, store_observe, store_events],
-        }
-    }
-
-    fn apply_search(&mut self, cx: &mut Context<Self>) {
-        let next = self.search_input.read(cx).value().trim().to_lowercase();
-        if self.applied_search != next {
-            self.applied_search = next;
-            cx.notify();
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) const fn search_input(&self) -> &Entity<InputState> {
-        &self.search_input
-    }
+#[derive(Clone)]
+struct SidebarRow {
+    id: Uuid,
+    position: u32,
+    method: Method,
+    name: SharedString,
+    accessible_name: SharedString,
 }
 
-fn method_badge_color(method: &Method, cx: &gpui_kit::App) -> gpui_kit::Hsla {
+struct VisibleRows {
+    loading: bool,
+    empty_message: &'static str,
+    active_request: Option<Uuid>,
+    rows: Vec<SidebarRow>,
+}
+
+fn method_badge_color(method: &Method, cx: &App) -> gpui_kit::Hsla {
     let theme = cx.theme();
     match method.as_str() {
         "GET" => theme.success,
@@ -110,50 +73,93 @@ fn method_badge_color(method: &Method, cx: &gpui_kit::App) -> gpui_kit::Hsla {
     }
 }
 
-struct SidebarRow {
-    id: Uuid,
-    position: u32,
+/// Presentational HTTP method column badge with a fixed rem-scaled lane width.
+#[derive(IntoElement)]
+struct MethodBadge {
     method: Method,
-    name: SharedString,
 }
 
-impl SidebarView {
-    fn render_request_row(
-        row: SidebarRow,
-        is_active: bool,
-        weak: &gpui_kit::WeakEntity<Self>,
-        cx: &Context<Self>,
-    ) -> gpui_kit::AnyElement {
-        let fg = cx.theme().foreground;
+impl MethodBadge {
+    const fn new(method: Method) -> Self {
+        Self { method }
+    }
+}
+
+impl RenderOnce for MethodBadge {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let mono_font = cx.theme().mono_font_family.clone();
-        let radius = cx.theme().radius;
-        let spacing = cx.theme().spacing_tokens();
+        let badge_color = method_badge_color(&self.method, cx);
+        let label = method_shared_label(&self.method);
 
-        let request_id = row.id;
-        let badge_color = method_badge_color(&row.method, cx);
-        let method_label = method_shared_label(&row.method);
-        let accessible_name: SharedString = format!("{} {}", row.method.as_str(), row.name).into();
-        let name = row.name;
-        let row_weak = weak.clone();
-        let menu_weak = weak.clone();
+        div()
+            .w(rems(3.25))
+            .flex_shrink_0()
+            .font_family(mono_font)
+            .text_xs()
+            .font_semibold()
+            .text_color(badge_color)
+            .child(label)
+    }
+}
 
-        ListItem::new(("request-row", request_id.as_u128() as usize))
-            .selected(is_active)
-            .accessibility_label(accessible_name)
+/// Virtualized sidebar request row wrapping [`ListItem`] with per-row context
+/// actions while keeping [`Selectable`] compatibility for [`ListDelegate`].
+#[derive(IntoElement)]
+pub(crate) struct SidebarListItem {
+    row: SidebarRow,
+    selected: bool,
+    secondary_selected: bool,
+    weak_sidebar: WeakEntity<SidebarView>,
+}
+
+impl SidebarListItem {
+    const fn new(row: SidebarRow, weak_sidebar: WeakEntity<SidebarView>) -> Self {
+        Self {
+            row,
+            selected: false,
+            secondary_selected: false,
+            weak_sidebar,
+        }
+    }
+}
+
+impl Selectable for SidebarListItem {
+    fn selected(mut self, selected: bool) -> Self {
+        self.selected = selected;
+        self
+    }
+
+    fn is_selected(&self) -> bool {
+        self.selected
+    }
+
+    fn secondary_selected(mut self, selected: bool) -> Self {
+        self.secondary_selected = selected;
+        self
+    }
+}
+
+impl RenderOnce for SidebarListItem {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let theme = cx.theme();
+        let fg = theme.foreground;
+        let radius = theme.radius;
+        let request_id = self.row.id;
+        let menu_weak = self.weak_sidebar;
+
+        ListItem::new(request_row_id(request_id))
+            .selected(self.selected)
+            .secondary_selected(self.secondary_selected)
+            .accessibility_label(self.row.accessible_name)
             .rounded(radius)
-            .cursor_pointer()
-            .on_click(move |_, _, cx| {
-                let _ = row_weak.update(cx, |_, cx| {
-                    cx.emit(SidebarEvent::SelectRequest(request_id));
-                });
-            })
-            .context_menu(move |menu, _, _| {
+            .context_menu(move |menu, _, cx| {
+                let danger = cx.theme().danger;
                 let w_rename = menu_weak.clone();
                 let w_dup = menu_weak.clone();
                 let w_curl = menu_weak.clone();
                 let w_del = menu_weak.clone();
                 menu.item(
-                    PopupMenuItem::new("Rename")
+                    PopupMenuItem::new("Rename…")
                         .icon(LucideIcon::Pencil)
                         .on_click(move |_, _, cx| {
                             let _ = w_rename.update(cx, |_, cx| {
@@ -184,7 +190,7 @@ impl SidebarView {
                     PopupMenuItem::element(move |_, cx| {
                         div().text_color(cx.theme().danger).child("Delete")
                     })
-                    .icon(LucideIcon::Trash)
+                    .icon(Icon::new(LucideIcon::Trash).text_color(danger))
                     .on_click(move |_, _, cx| {
                         let _ = w_del.update(cx, |_, cx| {
                             cx.emit(SidebarEvent::DeleteRequest(request_id));
@@ -196,17 +202,8 @@ impl SidebarView {
                 h_flex()
                     .w_full()
                     .items_center()
-                    .gap(spacing.sm)
-                    .child(
-                        div()
-                            .w(px(52.))
-                            .flex_shrink_0()
-                            .font_family(mono_font)
-                            .text_xs()
-                            .font_semibold()
-                            .text_color(badge_color)
-                            .child(method_label),
-                    )
+                    .gap_2()
+                    .child(MethodBadge::new(self.row.method))
                     .child(
                         div()
                             .flex_1()
@@ -214,65 +211,339 @@ impl SidebarView {
                             .truncate()
                             .text_sm()
                             .text_color(fg)
-                            .child(name),
+                            .child(self.row.name),
                     ),
             )
-            .into_any_element()
     }
-    fn collect_visible_rows(
-        &self,
-        cx: &Context<Self>,
-    ) -> (Option<&'static str>, Option<Uuid>, Vec<SidebarRow>) {
-        match self.store.read(cx).session() {
-            None => (
-                Some("Select a collection to view requests."),
-                None,
-                Vec::new(),
-            ),
-            Some(session) => {
-                let mut items: Vec<SidebarRow> = session
-                    .request_items()
-                    .filter(|item| matches_request_search(item.name, &self.applied_search))
-                    .map(|item| SidebarRow {
-                        id: item.id,
-                        position: item.position,
-                        method: item.method.clone(),
-                        name: SharedString::from(item.name.to_owned()),
-                    })
-                    .collect();
-                items.sort_by_key(|row| row.position);
-                let empty = items
-                    .is_empty()
-                    .then_some(if self.applied_search.is_empty() {
-                        "No requests yet. Use + to create an HTTP request."
-                    } else {
-                        "No requests match this search."
-                    });
-                (empty, session.active_request(), items)
-            }
+}
+
+/// Snapshot-backed [`ListDelegate`] powering the virtualized sidebar list.
+///
+/// Holds pre-filtered, pre-sorted [`SidebarRow`] snapshots so `render_item`
+/// never reads external entities or clones/sorts the collection on paint frames.
+pub(crate) struct RequestListDelegate {
+    rows: Vec<SidebarRow>,
+    empty_message: &'static str,
+    loading: bool,
+    weak_sidebar: WeakEntity<SidebarView>,
+}
+
+impl RequestListDelegate {
+    const fn new(weak_sidebar: WeakEntity<SidebarView>) -> Self {
+        Self {
+            rows: Vec::new(),
+            empty_message: "Select a collection to view requests.",
+            loading: false,
+            weak_sidebar,
         }
+    }
+
+    fn row_id_at(&self, ix: IndexPath) -> Option<Uuid> {
+        self.rows.get(ix.row).map(|row| row.id)
+    }
+
+    fn index_of(&self, request_id: Uuid) -> Option<IndexPath> {
+        self.rows
+            .iter()
+            .position(|row| row.id == request_id)
+            .map(IndexPath::new)
+    }
+}
+
+impl ListDelegate for RequestListDelegate {
+    type Item = SidebarListItem;
+
+    fn items_count(&self, _section: usize, _cx: &App) -> usize {
+        self.rows.len()
+    }
+
+    fn render_item(
+        &mut self,
+        ix: IndexPath,
+        _window: &mut Window,
+        _cx: &mut Context<ListState<Self>>,
+    ) -> Option<Self::Item> {
+        let row = self.rows.get(ix.row)?.clone();
+        Some(SidebarListItem::new(row, self.weak_sidebar.clone()))
+    }
+
+    fn loading(&self, _cx: &App) -> bool {
+        self.loading
+    }
+
+    fn render_loading(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut Context<ListState<Self>>,
+    ) -> impl IntoElement {
+        h_flex()
+            .w_full()
+            .items_center()
+            .gap_2()
+            .px_3()
+            .py_4()
+            .text_xs()
+            .text_color(cx.theme().muted_foreground)
+            .child(Spinner::new().small())
+            .child("Loading collection…")
+    }
+
+    fn render_empty(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut Context<ListState<Self>>,
+    ) -> impl IntoElement {
+        div()
+            .w_full()
+            .px_3()
+            .py_4()
+            .text_xs()
+            .text_color(cx.theme().muted_foreground)
+            .child(self.empty_message)
+    }
+
+    fn set_selected_index(
+        &mut self,
+        _ix: Option<IndexPath>,
+        _window: &mut Window,
+        _cx: &mut Context<ListState<Self>>,
+    ) {
+    }
+}
+
+pub(crate) struct SidebarView {
+    store: Entity<WorkspaceStore>,
+    workspace_focus: FocusHandle,
+    search_input: Entity<InputState>,
+    list_state: Entity<ListState<RequestListDelegate>>,
+    applied_search: String,
+    last_session_revision: u64,
+    last_loading: bool,
+    last_active_request: Option<Uuid>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl EventEmitter<SidebarEvent> for SidebarView {}
+
+impl SidebarView {
+    pub(crate) fn new(
+        store: Entity<WorkspaceStore>,
+        workspace_focus: FocusHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search requests"));
+        let weak_self = cx.entity().downgrade();
+        let list_state = cx.new(|cx| {
+            ListState::new(RequestListDelegate::new(weak_self), window, cx).searchable(false)
+        });
+
+        let search_sub = cx.subscribe_in(
+            &search_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                    this.apply_search(window, cx);
+                }
+            },
+        );
+
+        let list_sub = cx.subscribe_in(
+            &list_state,
+            window,
+            |this, state, event: &ListEvent, window, cx| match event {
+                ListEvent::Confirm(ix) => {
+                    let row_id = state.read(cx).delegate().row_id_at(*ix);
+                    state.update(cx, |list, cx| list.focus(window, cx));
+                    if let Some(id) = row_id {
+                        cx.emit(SidebarEvent::SelectRequest(id));
+                    }
+                }
+                ListEvent::Cancel => {
+                    this.sync_selected_row(window, cx);
+                }
+                ListEvent::Select(_) => {}
+            },
+        );
+
+        let store_observe = cx.observe_in(&store, window, |this, store, window, cx| {
+            let (revision, loading) = {
+                let s = store.read(cx);
+                (s.session_revision(), s.is_loading_collections())
+            };
+            if revision != this.last_session_revision || loading != this.last_loading {
+                this.last_session_revision = revision;
+                this.last_loading = loading;
+                this.sync_list(window, cx);
+            }
+        });
+
+        let store_events = cx.subscribe_in(
+            &store,
+            window,
+            |this, _, event: &WorkspaceEvent, window, cx| {
+                if matches!(event, WorkspaceEvent::CollectionOpened) {
+                    this.applied_search.clear();
+                    this.search_input.update(cx, |input, cx| {
+                        input.set_value("", window, cx);
+                    });
+                    this.sync_list(window, cx);
+                }
+            },
+        );
+
+        let (initial_revision, initial_loading) = {
+            let s = store.read(cx);
+            (s.session_revision(), s.is_loading_collections())
+        };
+
+        let mut view = Self {
+            store,
+            workspace_focus,
+            search_input,
+            list_state,
+            applied_search: String::new(),
+            last_session_revision: initial_revision,
+            last_loading: initial_loading,
+            last_active_request: None,
+            _subscriptions: vec![search_sub, list_sub, store_observe, store_events],
+        };
+        view.sync_list(window, cx);
+        view
+    }
+
+    fn apply_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let next = self.search_input.read(cx).value().trim().to_lowercase();
+        if self.applied_search != next {
+            self.applied_search = next;
+            self.sync_list(window, cx);
+        }
+    }
+
+    fn sync_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (revision, visible) = {
+            let store = self.store.read(cx);
+            (store.session_revision(), self.collect_visible_rows(store))
+        };
+        self.last_session_revision = revision;
+        self.last_loading = visible.loading;
+        let active_changed = visible.active_request != self.last_active_request;
+        self.last_active_request = visible.active_request;
+        self.list_state.update(cx, |list, cx| {
+            let current_selected = list.selected_index();
+            let active_ix = {
+                let delegate = list.delegate_mut();
+                delegate.loading = visible.loading;
+                delegate.empty_message = visible.empty_message;
+                delegate.rows = visible.rows;
+                let current_valid =
+                    current_selected.is_some_and(|ix| delegate.row_id_at(ix).is_some());
+                (active_changed || !current_valid)
+                    .then(|| visible.active_request.and_then(|id| delegate.index_of(id)))
+            };
+            if let Some(ix) = active_ix {
+                list.set_selected_index(ix, window, cx);
+            }
+            cx.notify();
+        });
+    }
+
+    fn sync_selected_row(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let active_request = self.store.read(cx).active_request_id();
+        self.list_state.update(cx, |list, cx| {
+            let active_ix = active_request.and_then(|id| list.delegate().index_of(id));
+            list.set_selected_index(active_ix, window, cx);
+            cx.notify();
+        });
+    }
+
+    fn selected_request_id(&self, cx: &App) -> Option<Uuid> {
+        let list = self.list_state.read(cx);
+        list.selected_index()
+            .and_then(|ix| list.delegate().row_id_at(ix))
+            .or_else(|| self.store.read(cx).active_request_id())
+    }
+
+    fn emit_for_selected(
+        &self,
+        event: fn(Uuid) -> SidebarEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !window.has_active_dialog(cx)
+            && let Some(id) = self.selected_request_id(cx)
+        {
+            cx.emit(event(id));
+        }
+    }
+
+    fn collect_visible_rows(&self, store: &WorkspaceStore) -> VisibleRows {
+        if store.is_loading_collections() {
+            return VisibleRows {
+                loading: true,
+                empty_message: "Loading collection…",
+                active_request: None,
+                rows: Vec::new(),
+            };
+        }
+        let Some(session) = store.session() else {
+            return VisibleRows {
+                loading: false,
+                empty_message: "Select a collection to view requests.",
+                active_request: None,
+                rows: Vec::new(),
+            };
+        };
+        let mut rows: Vec<SidebarRow> = session
+            .request_items()
+            .filter(|item| matches_request_search(item.name, &self.applied_search))
+            .map(|item| SidebarRow {
+                id: item.id,
+                position: item.position,
+                accessible_name: format!("{} {}", item.method.as_str(), item.name).into(),
+                method: item.method.clone(),
+                name: SharedString::from(item.name.to_owned()),
+            })
+            .collect();
+        rows.sort_unstable_by_key(|row| row.position);
+        let empty_message = if self.applied_search.is_empty() {
+            "No requests yet. Use + to create an HTTP request."
+        } else {
+            "No requests match this search."
+        };
+        VisibleRows {
+            loading: false,
+            empty_message,
+            active_request: session.active_request(),
+            rows,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn search_input(&self) -> &Entity<InputState> {
+        &self.search_input
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn list_state(&self) -> &Entity<ListState<RequestListDelegate>> {
+        &self.list_state
     }
 }
 
 impl Render for SidebarView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let weak = cx.entity().downgrade();
-        let (empty_message, active_request, items) = self.collect_visible_rows(cx);
-
         let bg = cx.theme().sidebar;
-        let muted_fg = cx.theme().muted_foreground;
-        let spacing = cx.theme().spacing_tokens();
+        let workspace_focus = self.workspace_focus.clone();
 
         v_flex()
             .size_full()
             .bg(bg)
-            .p(spacing.md)
-            .gap(spacing.md)
             .child(
                 h_flex()
                     .w_full()
                     .items_center()
-                    .gap(spacing.sm)
+                    .gap_2()
+                    .p_3()
                     .child(
                         div().flex_1().min_w_0().child(
                             Input::new(&self.search_input)
@@ -284,7 +555,11 @@ impl Render for SidebarView {
                         Button::new("new-request-button")
                             .outline()
                             .icon(IconName::Plus)
-                            .tooltip("Create HTTP request (Ctrl+Shift+N)")
+                            .tooltip_with_action(
+                                "Create HTTP request",
+                                &NewRequest,
+                                Some(WORKSPACE_KEY_CONTEXT),
+                            )
                             .accessibility_label("Create HTTP request")
                             .on_click(cx.listener(|_, _, _, cx| {
                                 cx.emit(SidebarEvent::NewRequest);
@@ -294,46 +569,29 @@ impl Render for SidebarView {
             .child(
                 div()
                     .id("sidebar-request-list")
+                    .key_context(SIDEBAR_LIST_KEY_CONTEXT)
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .overflow_y_scrollbar()
-                    .context_menu({
-                        let weak = weak.clone();
-                        move |menu, _, _| {
-                            let weak = weak.clone();
-                            menu.item(
-                                PopupMenuItem::new("New HTTP Request")
-                                    .icon(IconName::Plus)
-                                    .on_click(move |_, _, cx| {
-                                        let _ = weak.update(cx, |_, cx| {
-                                            cx.emit(SidebarEvent::NewRequest);
-                                        });
-                                    }),
-                            )
-                        }
+                    .on_action(cx.listener(|this, _: &RenameSelectedRequest, window, cx| {
+                        this.emit_for_selected(SidebarEvent::RenameRequest, window, cx);
+                    }))
+                    .on_action(
+                        cx.listener(|this, _: &DuplicateSelectedRequest, window, cx| {
+                            this.emit_for_selected(SidebarEvent::DuplicateRequest, window, cx);
+                        }),
+                    )
+                    .on_action(cx.listener(|this, _: &DeleteSelectedRequest, window, cx| {
+                        this.emit_for_selected(SidebarEvent::DeleteRequest, window, cx);
+                    }))
+                    .context_menu(move |menu, _, _| {
+                        menu.action_context(workspace_focus.clone()).item(
+                            PopupMenuItem::new("New HTTP request")
+                                .icon(IconName::Plus)
+                                .action(Box::new(NewRequest)),
+                        )
                     })
-                    .child(v_flex().w_full().gap(spacing.xs).children(
-                        if let Some(msg) = empty_message {
-                            vec![
-                                div()
-                                    .px(spacing.md)
-                                    .py(spacing.lg)
-                                    .text_xs()
-                                    .text_color(muted_fg)
-                                    .child(msg)
-                                    .into_any_element(),
-                            ]
-                        } else {
-                            items
-                                .into_iter()
-                                .map(|row| {
-                                    let is_active = active_request == Some(row.id);
-                                    Self::render_request_row(row, is_active, &weak, cx)
-                                })
-                                .collect()
-                        },
-                    )),
+                    .child(List::new(&self.list_state).px_3().pb_3().size_full()),
             )
     }
 }
@@ -343,7 +601,7 @@ mod tests {
     use std::{fs, path::PathBuf, time::Duration};
 
     use gpui_kit::{
-        Bounds, TestAppContext, WindowBounds, WindowOptions, size,
+        Bounds, ScrollDelta, TestAppContext, WindowBounds, WindowOptions, point, px, size,
         test::{TestAppContextExt as _, TestWindowExt as _},
     };
     use pakpos::{
@@ -371,57 +629,48 @@ mod tests {
         }
     }
 
-    fn assert_no_footer_clipping(window: &mut Window, cx: &mut gpui_kit::App, ids: &[Uuid]) {
+    fn assert_virtualized_list_fills_bottom(window: &mut Window, cx: &mut App, ids: &[Uuid]) {
         window.render_frame(cx);
         assert!(window.try_find("sidebar-search").is_some());
         assert!(window.try_find("new-request-button").is_some());
 
-        let bottom_padding = cx.theme().spacing_tokens().md;
-        let expected_list_bottom = window.viewport_size().height - bottom_padding;
-
+        let viewport_bottom = window.viewport_size().height;
+        let mut mounted_count = 0usize;
         let mut visible_in_bottom_band = false;
-        let mut clipped_below_bottom = false;
         for &id in ids {
-            let row = window.find(("request-row", id.as_u128() as usize));
-            let bounds = row.bounds();
-            if bounds.top() < expected_list_bottom - px(1.) {
-                assert!(
-                    row.visible(),
-                    "row {id} at {bounds:?} should remain visible up to sidebar bottom padding {expected_list_bottom:?}"
-                );
-                if bounds.bottom() > expected_list_bottom - px(24.) {
+            if let Some(row) = window.try_find(request_row_id(id)) {
+                mounted_count += 1;
+                let bounds = row.bounds();
+                if row.visible() && bounds.bottom() > viewport_bottom - px(32.) {
                     visible_in_bottom_band = true;
                 }
-            } else if bounds.top() >= expected_list_bottom {
-                assert!(
-                    !row.visible(),
-                    "overflow row {id} at {bounds:?} should be clipped below {expected_list_bottom:?}"
-                );
-                clipped_below_bottom = true;
             }
         }
         assert!(
-            visible_in_bottom_band,
-            "expected a visible request row in the bottom area formerly occupied by the status footer"
+            mounted_count < ids.len(),
+            "virtualized sidebar should not mount all {} rows in a short viewport (mounted {mounted_count})",
+            ids.len()
         );
         assert!(
-            clipped_below_bottom,
-            "expected overflow rows below the sidebar viewport to confirm clipping bounds"
+            visible_in_bottom_band,
+            "expected a visible request row near the bottom edge {viewport_bottom:?} without a status footer"
         );
     }
 
     #[gpui_kit::test]
-    async fn sidebar_request_list_fills_bottom_without_status_footer(cx: &mut TestAppContext) {
+    async fn sidebar_request_list_virtualizes_and_fills_bottom_without_status_footer(
+        cx: &mut TestAppContext,
+    ) {
         cx.background_executor.allow_parking();
         let dir = TempDir::new();
         let db_path = dir.0.join("pakpos.sqlite3");
         let collection = CollectionSummary::new("Personal");
-        let seeded_requests: Vec<CollectionRequest> = (0..15u32)
-            .map(|idx| {
+        let seeded_requests: Vec<CollectionRequest> = (0..30u32)
+            .map(|ix| {
                 CollectionRequest::new(
                     collection.id,
-                    format!("Request {idx:02}"),
-                    idx,
+                    format!("Request {ix:02}"),
+                    ix,
                     Request::default(),
                 )
             })
@@ -449,7 +698,8 @@ mod tests {
             let store_for_view = store.clone();
             let (window, _sidebar) = gpui_kit::open_window(options, cx, |window, cx| {
                 window.activate_window();
-                cx.new(|cx| SidebarView::new(store_for_view, window, cx))
+                let focus = cx.focus_handle();
+                cx.new(|cx| SidebarView::new(store_for_view, focus, window, cx))
             })
             .expect("open headless sidebar window");
             store.update(cx, WorkspaceStore::refresh_collections);
@@ -466,11 +716,11 @@ mod tests {
         .await;
 
         cx.update_window(window, |_, window, cx| {
-            assert_no_footer_clipping(window, cx, &seeded_ids);
+            assert_virtualized_list_fills_bottom(window, cx, &seeded_ids);
         })
-        .expect("inspect initial sidebar layout");
+        .expect("inspect initial virtualized sidebar layout");
 
-        // Create and autosave a new request, then confirm no status footer steals bottom height.
+        // Create and autosave a new request, then confirm scrolling reveals it at the bottom.
         cx.update(|cx| {
             store.update(cx, |store, cx| store.add_request(None, cx));
         });
@@ -481,7 +731,7 @@ mod tests {
                 !s.is_collection_busy()
                     && !s.is_dirty()
                     && s.session()
-                        .is_some_and(|session| session.request_items().count() == 16)
+                        .is_some_and(|session| session.request_items().count() == 31)
             }
         })
         .await;
@@ -493,8 +743,19 @@ mod tests {
         all_ids.push(new_id);
 
         cx.update_window(window, |_, window, cx| {
-            assert_no_footer_clipping(window, cx, &all_ids);
+            assert_virtualized_list_fills_bottom(window, cx, &all_ids);
+            window.scroll(
+                request_row_id(all_ids[0]),
+                ScrollDelta::Pixels(point(px(0.), px(-2400.))),
+                cx,
+            );
+            window.render_frame(cx);
+            let last_row = window.find(request_row_id(new_id));
+            assert!(
+                last_row.visible(),
+                "scrolling to the end should render and show the newly created row"
+            );
         })
-        .expect("inspect sidebar layout after autosave");
+        .expect("inspect virtualized sidebar layout after autosave and scroll");
     }
 }

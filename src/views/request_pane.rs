@@ -13,6 +13,7 @@ use gpui_kit::{
         ActiveTheme as _, Disableable as _, IconName, Sizable as _,
         button::{Button, ButtonVariants as _, DropdownButton},
         checkbox::Checkbox,
+        collapsible::Collapsible,
         h_flex,
         input::{Editor, EditorState, Input, InputEvent, InputState, TabSize},
         menu::PopupMenuItem,
@@ -23,7 +24,7 @@ use gpui_kit::{
     },
     div,
     prelude::FluentBuilder as _,
-    px,
+    rems,
 };
 use pakpos::{
     body_format::{BodyFormat, format_body},
@@ -37,6 +38,7 @@ use pakpos::{
 use crate::{
     store::{WorkspaceEvent, WorkspaceStore},
     views::{
+        SendRequest, WORKSPACE_KEY_CONTEXT,
         dialogs::prompt_single_file,
         folding::{
             EditorMenuOptions, FoldSync, attach_fold_actions, build_editor_context_menu,
@@ -165,7 +167,12 @@ impl KeyValueRow {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ListTopPadding {
+    Standard,
+    Compact,
+}
+
 struct KeyValueListSpec {
     scroll_id: &'static str,
     row_prefix: &'static str,
@@ -178,6 +185,7 @@ struct KeyValueListSpec {
     value_aria: &'static str,
     enabled_label: &'static str,
     remove_label: &'static str,
+    top_padding: ListTopPadding,
 }
 
 const PARAMS_SPEC: KeyValueListSpec = KeyValueListSpec {
@@ -192,6 +200,7 @@ const PARAMS_SPEC: KeyValueListSpec = KeyValueListSpec {
     value_aria: "Query parameter value",
     enabled_label: "Send this query parameter",
     remove_label: "Remove query parameter",
+    top_padding: ListTopPadding::Standard,
 };
 
 const HEADERS_SPEC: KeyValueListSpec = KeyValueListSpec {
@@ -206,6 +215,7 @@ const HEADERS_SPEC: KeyValueListSpec = KeyValueListSpec {
     value_aria: "Header value",
     enabled_label: "Send this header",
     remove_label: "Remove header",
+    top_padding: ListTopPadding::Standard,
 };
 
 const FORM_SPEC: KeyValueListSpec = KeyValueListSpec {
@@ -220,15 +230,16 @@ const FORM_SPEC: KeyValueListSpec = KeyValueListSpec {
     value_aria: "Form field value",
     enabled_label: "Send this form field",
     remove_label: "Remove form field",
+    top_padding: ListTopPadding::Compact,
 };
 
 struct KeyValueList {
-    spec: KeyValueListSpec,
+    spec: &'static KeyValueListSpec,
     rows: Vec<KeyValueRow>,
 }
 
 impl KeyValueList {
-    const fn new(spec: KeyValueListSpec) -> Self {
+    const fn new(spec: &'static KeyValueListSpec) -> Self {
         Self {
             spec,
             rows: Vec::new(),
@@ -293,6 +304,8 @@ pub(crate) enum RequestPaneEvent {
 
 pub(crate) struct RequestPaneView {
     store: Entity<WorkspaceStore>,
+    last_is_running: bool,
+    last_is_collection_busy: bool,
     method_select: Entity<SelectState<SearchableVec<MethodChoice>>>,
     url_input: Entity<InputState>,
     active_tab: RequestTab,
@@ -318,7 +331,7 @@ enum TextBodyMode {
     Text,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 struct TextBodyConfig {
     language: &'static str,
     format: BodyFormat,
@@ -336,26 +349,29 @@ impl TextBodyMode {
         }
     }
 
-    const fn config(self) -> TextBodyConfig {
+    const fn config(self) -> &'static TextBodyConfig {
+        const JSON: TextBodyConfig = TextBodyConfig {
+            language: "json",
+            format: BodyFormat::Json,
+            aria_label: "JSON request body",
+            format_label: "Format JSON",
+        };
+        const XML: TextBodyConfig = TextBodyConfig {
+            language: "xml",
+            format: BodyFormat::Xml,
+            aria_label: "XML request body",
+            format_label: "Format XML",
+        };
+        const TEXT: TextBodyConfig = TextBodyConfig {
+            language: "text",
+            format: BodyFormat::Auto,
+            aria_label: "Text request body",
+            format_label: "Format body (JSON or XML)",
+        };
         match self {
-            Self::Json => TextBodyConfig {
-                language: "json",
-                format: BodyFormat::Json,
-                aria_label: "JSON request body",
-                format_label: "Format JSON",
-            },
-            Self::Xml => TextBodyConfig {
-                language: "xml",
-                format: BodyFormat::Xml,
-                aria_label: "XML request body",
-                format_label: "Format XML",
-            },
-            Self::Text => TextBodyConfig {
-                language: "text",
-                format: BodyFormat::Auto,
-                aria_label: "Text request body",
-                format_label: "Format body (JSON or XML)",
-            },
+            Self::Json => &JSON,
+            Self::Xml => &XML,
+            Self::Text => &TEXT,
         }
     }
 }
@@ -407,20 +423,27 @@ impl RequestPaneView {
             cx,
         );
 
+        let (initial_is_running, initial_is_collection_busy) = {
+            let s = store.read(cx);
+            (s.is_request_running(), s.is_collection_busy())
+        };
+
         let mut view = Self {
             store,
+            last_is_running: initial_is_running,
+            last_is_collection_busy: initial_is_collection_busy,
             method_select,
             url_input,
             active_tab: RequestTab::Params,
             next_row_id: 1,
-            params: KeyValueList::new(PARAMS_SPEC),
-            headers: KeyValueList::new(HEADERS_SPEC),
+            params: KeyValueList::new(&PARAMS_SPEC),
+            headers: KeyValueList::new(&HEADERS_SPEC),
             default_headers_expanded: true,
             body_mode_select,
             body_mode: BodyMode::None,
             body_editor,
             body_folds,
-            form_rows: KeyValueList::new(FORM_SPEC),
+            form_rows: KeyValueList::new(&FORM_SPEC),
             multipart_rows: Vec::new(),
             _subscriptions: subscriptions,
         };
@@ -819,7 +842,17 @@ impl RequestPaneView {
         cx: &mut Context<Self>,
     ) -> Vec<Subscription> {
         vec![
-            cx.observe(store, |_, _, cx| cx.notify()),
+            cx.observe(store, |this, store, cx| {
+                let (is_running, is_busy) = {
+                    let s = store.read(cx);
+                    (s.is_request_running(), s.is_collection_busy())
+                };
+                if is_running != this.last_is_running || is_busy != this.last_is_collection_busy {
+                    this.last_is_running = is_running;
+                    this.last_is_collection_busy = is_busy;
+                    cx.notify();
+                }
+            }),
             cx.subscribe_in(
                 store,
                 window,
@@ -892,7 +925,7 @@ impl RequestPaneView {
         let mono_font = cx.theme().mono_font_family.clone();
         render_key_value_list(
             spec.scroll_id,
-            !list.rows.is_empty(),
+            spec.top_padding,
             header,
             list.rows.iter().map(|row| {
                 let row_id = row.id;
@@ -907,7 +940,7 @@ impl RequestPaneView {
                             .checked(enabled)
                             .tooltip(spec.enabled_label)
                             .accessibility_label(spec.enabled_label)
-                            .on_click(cx.listener(move |this, checked, _, cx| {
+                            .on_change(cx.listener(move |this, checked, _, cx| {
                                 if let Some(item) =
                                     get_list(this).rows.iter_mut().find(|r| r.id == row_id)
                                 {
@@ -968,8 +1001,8 @@ impl RequestPaneView {
         let mono_font = theme.mono_font_family.clone();
         let expanded = self.default_headers_expanded;
 
-        v_flex()
-            .id("default-headers-section")
+        Collapsible::new()
+            .open(expanded)
             .w_full()
             .pb_2()
             .mb_1()
@@ -981,6 +1014,7 @@ impl RequestPaneView {
                     Button::new("default-headers-toggle")
                         .ghost()
                         .xsmall()
+                        .aria_expanded(expanded)
                         .icon(if expanded {
                             IconName::ChevronDown
                         } else {
@@ -994,187 +1028,198 @@ impl RequestPaneView {
                         })),
                 ),
             )
-            .when(expanded, |this| {
-                this.child(
-                    v_flex()
-                        .id("default-headers-list")
-                        .w_full()
-                        .gap_1()
-                        .children(defaults.into_iter().enumerate().map(|(index, header)| {
-                            let overridden = header.overridden;
-                            h_flex()
-                                .id(("default-header-row", index))
-                                .w_full()
-                                .items_center()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .px_2()
-                                        .py_1()
-                                        .rounded(radius)
-                                        .bg(secondary_bg)
-                                        .border_1()
-                                        .border_color(border)
-                                        .font_family(mono_font.clone())
-                                        .text_xs()
-                                        .text_color(muted_fg)
-                                        .truncate()
-                                        .when(overridden, |el| el.line_through().opacity(0.6))
-                                        .child(header.name),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .px_2()
-                                        .py_1()
-                                        .rounded(radius)
-                                        .bg(secondary_bg)
-                                        .border_1()
-                                        .border_color(border)
-                                        .font_family(mono_font.clone())
-                                        .text_xs()
-                                        .text_color(muted_fg)
-                                        .truncate()
-                                        .when(overridden, |el| el.line_through().opacity(0.6))
-                                        .child(header.value),
-                                )
-                        })),
-                )
-            })
+            .content(
+                v_flex()
+                    .id("default-headers-list")
+                    .w_full()
+                    .gap_1()
+                    .children(defaults.into_iter().enumerate().map(|(ix, header)| {
+                        let overridden = header.overridden;
+                        h_flex()
+                            .id(("default-header-row", ix))
+                            .w_full()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded(radius)
+                                    .bg(secondary_bg)
+                                    .border_1()
+                                    .border_color(border)
+                                    .font_family(mono_font.clone())
+                                    .text_xs()
+                                    .text_color(muted_fg)
+                                    .truncate()
+                                    .when(overridden, |el| el.line_through().opacity(0.6))
+                                    .child(header.name),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded(radius)
+                                    .bg(secondary_bg)
+                                    .border_1()
+                                    .border_color(border)
+                                    .font_family(mono_font.clone())
+                                    .text_xs()
+                                    .text_color(muted_fg)
+                                    .truncate()
+                                    .when(overridden, |el| el.line_through().opacity(0.6))
+                                    .child(header.value),
+                            )
+                    })),
+            )
             .into_any_element()
     }
 
-    fn render_body_editor(
-        &self,
-        aria_label: &'static str,
-        format_label: &'static str,
+    fn render_body_editor(&self, text_mode: TextBodyMode, cx: &Context<Self>) -> impl IntoElement {
+        let config = text_mode.config();
+        let is_empty = self.body_editor.read(cx).value().is_empty();
+        let menu_editor = self.body_editor.clone();
+        div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .px_3()
+            .pb_3()
+            .pt_1()
+            .child(
+                attach_fold_actions(div().relative().size_full(), &self.body_editor)
+                    .child(
+                        Editor::new(&self.body_editor)
+                            .h_full()
+                            .aria_label(config.aria_label)
+                            .context_menu(move |_, _, cx| {
+                                build_editor_context_menu(
+                                    &menu_editor,
+                                    EditorMenuOptions::REQUEST_BODY,
+                                    cx,
+                                )
+                            }),
+                    )
+                    .child(
+                        div().absolute().bottom_3().right_4().child(
+                            Button::new("format-body-button")
+                                .outline()
+                                .icon(IconName::FileText)
+                                .label("Format")
+                                .tooltip(config.format_label)
+                                .accessibility_label(config.format_label)
+                                .disabled(is_empty)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.format_active_body(window, cx);
+                                })),
+                        ),
+                    ),
+            )
+    }
+
+    fn render_multipart_row(
+        item: &MultipartRow,
+        mono_font: &SharedString,
         cx: &Context<Self>,
     ) -> impl IntoElement {
-        let is_empty = self.body_editor.read(cx).value().is_empty();
-        let spacing = cx.theme().spacing_tokens();
-        let menu_editor = self.body_editor.clone();
-        attach_fold_actions(
-            div().relative().flex_1().min_h_0().w_full(),
-            &self.body_editor,
-        )
-        .child(
-            Editor::new(&self.body_editor)
-                .h_full()
-                .aria_label(aria_label)
-                .context_menu(move |_, _, cx| {
-                    build_editor_context_menu(&menu_editor, EditorMenuOptions::REQUEST_BODY, cx)
-                }),
-        )
-        .child(
-            div().absolute().bottom(spacing.md).right(spacing.lg).child(
-                Button::new("format-body-button")
-                    .outline()
-                    .icon(IconName::FileText)
-                    .label("Format")
-                    .tooltip(format_label)
-                    .accessibility_label(format_label)
-                    .disabled(is_empty)
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.format_active_body(window, cx);
+        let row_id = item.row.id;
+        let enabled = item.row.enabled;
+        let is_file = item.kind(cx) == MultipartKind::File;
+        let value_input = item.row.value.clone();
+        h_flex()
+            .id(("multipart-row", row_id))
+            .w_full()
+            .items_center()
+            .gap_2()
+            .child(
+                Checkbox::new(("multipart-enabled", row_id))
+                    .checked(enabled)
+                    .tooltip("Send this multipart field")
+                    .accessibility_label("Send this multipart field")
+                    .on_change(cx.listener(move |this, checked, _, cx| {
+                        if let Some(entry) =
+                            this.multipart_rows.iter_mut().find(|r| r.row.id == row_id)
+                        {
+                            entry.row.enabled = *checked;
+                            cx.emit(RequestPaneEvent::AutosaveRequested);
+                            cx.notify();
+                        }
                     })),
-            ),
-        )
+            )
+            .child(
+                div().flex_1().min_w_0().child(
+                    Input::new(&item.row.name)
+                        .font_family(mono_font.clone())
+                        .aria_label("Multipart field name"),
+                ),
+            )
+            .child(
+                div().w_24().flex_shrink_0().child(
+                    Select::new(&item.kind_select)
+                        .id(("multipart-kind", row_id))
+                        .accessibility_label("Multipart field type"),
+                ),
+            )
+            .child(
+                div().flex_1().min_w_0().child(
+                    Input::new(&item.row.value)
+                        .font_family(mono_font.clone())
+                        .aria_label("Multipart field value"),
+                ),
+            )
+            .when(is_file, |this| {
+                this.child(
+                    Button::new(("multipart-choose", row_id))
+                        .outline()
+                        .label("Choose…")
+                        .accessibility_label("Choose multipart file")
+                        .on_click(cx.listener(move |_, _, window, cx| {
+                            let value_input = value_input.clone();
+                            prompt_single_file(
+                                "Choose multipart file",
+                                window,
+                                cx,
+                                move |_, path, window, cx| {
+                                    value_input.update(cx, |input, cx| {
+                                        input.set_value(
+                                            path.to_string_lossy().into_owned(),
+                                            window,
+                                            cx,
+                                        );
+                                    });
+                                    cx.emit(RequestPaneEvent::AutosaveRequested);
+                                },
+                            );
+                        })),
+                )
+            })
+            .child(
+                Button::new(("multipart-remove", row_id))
+                    .ghost()
+                    .icon(LucideIcon::Trash)
+                    .tooltip("Remove multipart field")
+                    .accessibility_label("Remove multipart field")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.multipart_rows.retain(|r| r.row.id != row_id);
+                        cx.emit(RequestPaneEvent::AutosaveRequested);
+                        cx.notify();
+                    })),
+            )
     }
 
     fn render_multipart_tab(&self, cx: &Context<Self>) -> impl IntoElement {
         let mono_font = cx.theme().mono_font_family.clone();
         render_key_value_list(
             "multipart-rows-scroll",
-            !self.multipart_rows.is_empty(),
+            ListTopPadding::Compact,
             None,
-            self.multipart_rows.iter().map(|item| {
-                let row_id = item.row.id;
-                let enabled = item.row.enabled;
-                let is_file = item.kind(cx) == MultipartKind::File;
-                let value_input = item.row.value.clone();
-                h_flex()
-                    .id(("multipart-row", row_id))
-                    .w_full()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        Checkbox::new(("multipart-enabled", row_id))
-                            .checked(enabled)
-                            .tooltip("Send this multipart field")
-                            .accessibility_label("Send this multipart field")
-                            .on_click(cx.listener(move |this, checked, _, cx| {
-                                if let Some(entry) =
-                                    this.multipart_rows.iter_mut().find(|r| r.row.id == row_id)
-                                {
-                                    entry.row.enabled = *checked;
-                                    cx.emit(RequestPaneEvent::AutosaveRequested);
-                                    cx.notify();
-                                }
-                            })),
-                    )
-                    .child(
-                        div().flex_1().min_w_0().child(
-                            Input::new(&item.row.name)
-                                .font_family(mono_font.clone())
-                                .aria_label("Multipart field name"),
-                        ),
-                    )
-                    .child(
-                        div().w(px(96.)).flex_shrink_0().child(
-                            Select::new(&item.kind_select)
-                                .id(("multipart-kind", row_id))
-                                .accessibility_label("Multipart field type"),
-                        ),
-                    )
-                    .child(
-                        div().flex_1().min_w_0().child(
-                            Input::new(&item.row.value)
-                                .font_family(mono_font.clone())
-                                .aria_label("Multipart field value"),
-                        ),
-                    )
-                    .when(is_file, |this| {
-                        this.child(
-                            Button::new(("multipart-choose", row_id))
-                                .outline()
-                                .label("Choose…")
-                                .accessibility_label("Choose multipart file")
-                                .on_click(cx.listener(move |_, _, window, cx| {
-                                    let value_input = value_input.clone();
-                                    prompt_single_file(
-                                        "Choose multipart file",
-                                        window,
-                                        cx,
-                                        move |_, path, window, cx| {
-                                            value_input.update(cx, |input, cx| {
-                                                input.set_value(
-                                                    path.to_string_lossy().into_owned(),
-                                                    window,
-                                                    cx,
-                                                );
-                                            });
-                                            cx.emit(RequestPaneEvent::AutosaveRequested);
-                                        },
-                                    );
-                                })),
-                        )
-                    })
-                    .child(
-                        Button::new(("multipart-remove", row_id))
-                            .ghost()
-                            .icon(LucideIcon::Trash)
-                            .tooltip("Remove multipart field")
-                            .accessibility_label("Remove multipart field")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.multipart_rows.retain(|r| r.row.id != row_id);
-                                cx.emit(RequestPaneEvent::AutosaveRequested);
-                                cx.notify();
-                            })),
-                    )
-            }),
+            self.multipart_rows
+                .iter()
+                .map(|item| Self::render_multipart_row(item, &mono_font, cx)),
             Button::new("add-multipart-field")
                 .outline()
                 .icon(IconName::Plus)
@@ -1191,11 +1236,10 @@ impl RequestPaneView {
         let muted_fg = cx.theme().muted_foreground;
         v_flex()
             .size_full()
-            .p_3()
-            .gap_3()
+            .min_h_0()
             .child(
-                h_flex().items_center().child(
-                    div().w(px(210.)).child(
+                h_flex().items_center().px_3().pt_3().pb_2().child(
+                    div().w(rems(13.25)).child(
                         Select::new(&self.body_mode_select)
                             .id("body-mode-select")
                             .accessibility_label("Request body type"),
@@ -1205,27 +1249,21 @@ impl RequestPaneView {
             .child(match self.body_mode {
                 BodyMode::None => div()
                     .flex_1()
-                    .px_1()
+                    .px_4()
                     .py_2()
                     .text_sm()
                     .text_color(muted_fg)
                     .child("This request has no body.")
                     .into_any_element(),
-                BodyMode::Json => {
-                    let config = TextBodyMode::Json.config();
-                    self.render_body_editor(config.aria_label, config.format_label, cx)
-                        .into_any_element()
-                }
-                BodyMode::Xml => {
-                    let config = TextBodyMode::Xml.config();
-                    self.render_body_editor(config.aria_label, config.format_label, cx)
-                        .into_any_element()
-                }
-                BodyMode::Text => {
-                    let config = TextBodyMode::Text.config();
-                    self.render_body_editor(config.aria_label, config.format_label, cx)
-                        .into_any_element()
-                }
+                BodyMode::Json => self
+                    .render_body_editor(TextBodyMode::Json, cx)
+                    .into_any_element(),
+                BodyMode::Xml => self
+                    .render_body_editor(TextBodyMode::Xml, cx)
+                    .into_any_element(),
+                BodyMode::Text => self
+                    .render_body_editor(TextBodyMode::Text, cx)
+                    .into_any_element(),
                 BodyMode::FormUrlEncoded => {
                     Self::render_key_value_tab(Self::form_rows_mut, &self.form_rows, None, cx)
                         .into_any_element()
@@ -1237,7 +1275,7 @@ impl RequestPaneView {
 
 fn render_key_value_list<R>(
     scroll_id: &'static str,
-    has_rows: bool,
+    top_padding: ListTopPadding,
     header: Option<AnyElement>,
     rows: impl IntoIterator<Item = R>,
     add_button: Button,
@@ -1245,6 +1283,8 @@ fn render_key_value_list<R>(
 where
     R: IntoElement,
 {
+    let mut rows = rows.into_iter().peekable();
+    let has_rows = rows.peek().is_some();
     div()
         .flex_1()
         .min_h_0()
@@ -1252,18 +1292,24 @@ where
         .overflow_y_scrollbar()
         .id(scroll_id)
         .child(
-            v_flex()
-                .w_full()
-                .pr(Scrollbar::width())
-                .gap_2()
-                .pb_1()
-                .children(header)
-                .children(rows)
-                .child(
-                    h_flex()
-                        .when(has_rows, gpui_kit::Styled::pt_1)
-                        .child(add_button),
-                ),
+            div().w_full().pr(Scrollbar::width()).child(
+                v_flex()
+                    .w_full()
+                    .px_3()
+                    .pb_3()
+                    .map(|el| match top_padding {
+                        ListTopPadding::Standard => el.pt_3(),
+                        ListTopPadding::Compact => el.pt_1(),
+                    })
+                    .gap_2()
+                    .children(header)
+                    .children(rows)
+                    .child(
+                        h_flex()
+                            .when(has_rows, gpui_kit::Styled::pt_1)
+                            .child(add_button),
+                    ),
+            ),
         )
 }
 
@@ -1290,7 +1336,10 @@ fn build_body_editor(
 
 impl RequestPaneView {
     fn render_url_bar(&self, cx: &Context<Self>) -> impl IntoElement {
-        let is_running = self.store.read(cx).is_request_running();
+        let (is_running, is_collection_busy) = {
+            let store = self.store.read(cx);
+            (store.is_request_running(), store.is_collection_busy())
+        };
         let weak = cx.entity().downgrade();
         let mono_font = cx.theme().mono_font_family.clone();
 
@@ -1302,7 +1351,7 @@ impl RequestPaneView {
             .gap_2()
             .items_center()
             .child(
-                div().w(px(116.)).flex_shrink_0().child(
+                div().w(rems(7.25)).flex_shrink_0().child(
                     Select::new(&self.method_select)
                         .id("method-select")
                         .accessibility_label("HTTP request method"),
@@ -1332,7 +1381,12 @@ impl RequestPaneView {
                     .button(
                         Button::new("send-request")
                             .label("Send")
-                            .tooltip("Send request (Ctrl+Enter)")
+                            .disabled(is_collection_busy)
+                            .tooltip_with_action(
+                                "Send request",
+                                &SendRequest,
+                                Some(WORKSPACE_KEY_CONTEXT),
+                            )
                             .on_click(cx.listener(|_, _, _, cx| {
                                 cx.emit(RequestPaneEvent::SendRequested);
                             })),
@@ -1407,31 +1461,22 @@ impl Render for RequestPaneView {
                     ),
             )
             .child(
-                div()
+                v_flex()
                     .flex_1()
                     .min_h_0()
                     .w_full()
                     .child(match self.active_tab {
-                        RequestTab::Params => v_flex()
-                            .size_full()
-                            .p_3()
-                            .child(Self::render_key_value_tab(
-                                Self::params_mut,
-                                &self.params,
-                                None,
-                                cx,
-                            ))
-                            .into_any_element(),
-                        RequestTab::Headers => v_flex()
-                            .size_full()
-                            .p_3()
-                            .child(Self::render_key_value_tab(
-                                Self::headers_mut,
-                                &self.headers,
-                                Some(self.render_default_headers_section(cx)),
-                                cx,
-                            ))
-                            .into_any_element(),
+                        RequestTab::Params => {
+                            Self::render_key_value_tab(Self::params_mut, &self.params, None, cx)
+                                .into_any_element()
+                        }
+                        RequestTab::Headers => Self::render_key_value_tab(
+                            Self::headers_mut,
+                            &self.headers,
+                            Some(self.render_default_headers_section(cx)),
+                            cx,
+                        )
+                        .into_any_element(),
                         RequestTab::Body => self.render_body_tab(cx).into_any_element(),
                     }),
             )
@@ -1442,7 +1487,7 @@ impl Render for RequestPaneView {
 mod tests {
     use gpui_kit::{
         AnyWindowHandle, Bounds, ElementId, ScrollDelta, TestAppContext, WindowBounds,
-        WindowOptions, point, size, test::TestWindowExt as _,
+        WindowOptions, point, px, size, test::TestWindowExt as _,
     };
 
     use super::*;

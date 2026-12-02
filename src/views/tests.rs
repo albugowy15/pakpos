@@ -8,7 +8,11 @@ use std::{
     os::unix::fs::PermissionsExt as _,
     path::{Path, PathBuf},
     rc::Rc,
-    sync::mpsc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread,
     time::Duration,
 };
@@ -17,7 +21,7 @@ use gpui_kit::{
     AnyWindowHandle, AppContext as _, Bounds, Entity, Focusable as _, Role, TestAppContext,
     WindowBounds, WindowOptions,
     component::{
-        WindowExt as _,
+        Theme, WindowExt as _,
         input::{EditorState, FoldRange, Position, Redo, RopeExt as _, Search, Undo},
     },
     px, size,
@@ -39,6 +43,7 @@ use super::{
     request_pane::{RequestPaneEvent, RequestPaneView},
     response_language_for_content_type, response_mime_type,
     response_pane::ResponsePaneView,
+    sidebar::request_row_id,
 };
 use crate::store::{
     ExportCollectionRequest, ImportCollectionRequest, PendingTransition, StoreTarget,
@@ -1035,7 +1040,7 @@ async fn response_viewer_supports_folding_and_ctrl_f_search_with_auto_unfold_and
         );
         assert!(
             !body_editor.read(cx).is_replaceable(),
-            "read-only response editor must not allow search replace"
+            "readonly response editor must not allow search replace"
         );
 
         // Collapse every JSON block.
@@ -1389,14 +1394,12 @@ async fn sidebar_search_filters_on_enter_and_blur_and_resets_on_collection_switc
     })
     .await;
 
-    let row_id = |id: Uuid| ("request-row", id.as_u128() as usize);
-
     // 1. Typing without Enter or blur must NOT filter the request list yet.
     cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
-        assert!(window.try_find(row_id(id_list)).is_some());
-        assert!(window.try_find(row_id(id_order)).is_some());
-        assert!(window.try_find(row_id(id_delete)).is_some());
+        assert!(window.try_find(request_row_id(id_list)).is_some());
+        assert!(window.try_find(request_row_id(id_order)).is_some());
+        assert!(window.try_find(request_row_id(id_delete)).is_some());
 
         let search_input = sidebar.read(cx).search_input().clone();
         search_input.focus_handle(cx).focus(window, cx);
@@ -1404,7 +1407,7 @@ async fn sidebar_search_filters_on_enter_and_blur_and_resets_on_collection_switc
         window.input("user", cx);
         window.render_frame(cx);
         assert!(
-            window.try_find(row_id(id_order)).is_some(),
+            window.try_find(request_row_id(id_order)).is_some(),
             "typing alone should not apply filter before Enter or blur"
         );
 
@@ -1416,10 +1419,10 @@ async fn sidebar_search_filters_on_enter_and_blur_and_resets_on_collection_switc
 
     cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
-        assert!(window.try_find(row_id(id_list)).is_some());
-        assert!(window.try_find(row_id(id_delete)).is_some());
+        assert!(window.try_find(request_row_id(id_list)).is_some());
+        assert!(window.try_find(request_row_id(id_delete)).is_some());
         assert!(
-            window.try_find(row_id(id_order)).is_none(),
+            window.try_find(request_row_id(id_order)).is_none(),
             "Create Order should be filtered out after Enter"
         );
 
@@ -1446,12 +1449,12 @@ async fn sidebar_search_filters_on_enter_and_blur_and_resets_on_collection_switc
     cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
         assert!(
-            window.try_find(row_id(id_order)).is_some(),
+            window.try_find(request_row_id(id_order)).is_some(),
             "Create Order should be visible after blur; search_input={:?}",
             sidebar.read(cx).search_input().read(cx).value()
         );
-        assert!(window.try_find(row_id(id_list)).is_none());
-        assert!(window.try_find(row_id(id_delete)).is_none());
+        assert!(window.try_find(request_row_id(id_list)).is_none());
+        assert!(window.try_find(request_row_id(id_delete)).is_none());
     })
     .expect("verify blur applied search filter");
 
@@ -2797,11 +2800,15 @@ async fn workspace_export_dialog_switches_formats_encodings_and_filename_preview
             "Postman v2.1 must stay JSON even if YAML is requested"
         );
 
-        // OpenAPI 3.1 allows YAML and updates suggested filename.
-        dialog_view.update(cx, |view, cx| {
-            view.set_format(ExportFormat::OpenApi31, cx);
-            view.set_encoding(TextEncoding::Yaml, cx);
-        });
+        // OpenAPI 3.1 allows YAML and updates suggested filename (clicked via RadioGroup).
+        window.within("export-format-group").click(1usize, cx);
+        window.render_frame(cx);
+        assert_eq!(dialog_view.read(cx).format(), ExportFormat::OpenApi31);
+        assert_eq!(
+            window.within("export-format-group").find(1usize).checked(),
+            Some(true)
+        );
+        window.within("export-encoding-tabs").click(1usize, cx);
         window.render_frame(cx);
         assert_eq!(
             dialog_view.read(cx).effective_encoding(),
@@ -2813,10 +2820,10 @@ async fn workspace_export_dialog_switches_formats_encodings_and_filename_preview
         );
 
         // OpenAPI 3.0 JSON updates filename cleanly.
-        dialog_view.update(cx, |view, cx| {
-            view.set_format(ExportFormat::OpenApi30, cx);
-            view.set_encoding(TextEncoding::Json, cx);
-        });
+        window.within("export-format-group").click(2usize, cx);
+        window.render_frame(cx);
+        assert_eq!(dialog_view.read(cx).format(), ExportFormat::OpenApi30);
+        window.within("export-encoding-tabs").click(0usize, cx);
         window.render_frame(cx);
         assert_eq!(
             dialog_view.read(cx).suggested_filename(),
@@ -2824,11 +2831,11 @@ async fn workspace_export_dialog_switches_formats_encodings_and_filename_preview
         );
 
         // Switching back to Postman from OpenAPI YAML resets encoding to JSON.
-        dialog_view.update(cx, |view, cx| {
-            view.set_encoding(TextEncoding::Yaml, cx);
-            view.set_format(ExportFormat::PostmanV21, cx);
-        });
+        window.within("export-encoding-tabs").click(1usize, cx);
         window.render_frame(cx);
+        window.within("export-format-group").click(0usize, cx);
+        window.render_frame(cx);
+        assert_eq!(dialog_view.read(cx).format(), ExportFormat::PostmanV21);
         assert_eq!(
             dialog_view.read(cx).effective_encoding(),
             TextEncoding::Json
@@ -2915,7 +2922,7 @@ paths:
             });
             window.render_frame(cx);
             assert!(window.has_active_dialog(cx));
-            assert!(!view.read(cx).can_import(cx));
+            assert!(!view.read(cx).is_import_ready(cx));
 
             view.update(cx, |view, cx| {
                 view.select_tab(ImportSourceTab::Paste, window, cx);
@@ -2958,7 +2965,7 @@ paths:
             input.set_value("http://localhost:8080/v2".to_owned(), window, cx);
         });
         window.render_frame(cx);
-        assert!(dialog_view.read(cx).can_import(cx));
+        assert!(dialog_view.read(cx).is_import_ready(cx));
 
         window.click("confirm-import-collection", cx);
         window.render_frame(cx);
@@ -3144,7 +3151,7 @@ async fn workspace_import_dialog_fetches_openapi_from_url_and_handles_invalid_in
 
     cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
-        assert!(!error_dialog.read(cx).can_import(cx));
+        assert!(!error_dialog.read(cx).is_import_ready(cx));
         assert!(
             error_dialog
                 .read(cx)
@@ -3927,4 +3934,540 @@ async fn response_headers_tab_hides_empty_info_card_for_legacy_saved_responses(
         );
     })
     .expect("verify legacy response hides empty Info card");
+}
+
+#[gpui_kit::test]
+async fn workspace_scales_layout_proportionally_with_theme_rem_size(cx: &mut TestAppContext) {
+    let (_dir, _db_path, window, workspace) = open_test_workspace(cx);
+    let store = workspace.read_with(cx, |view, _| view.store().clone());
+
+    cx.wait_for(window, Duration::from_secs(5), {
+        let store = store.clone();
+        move |_, cx| {
+            let s = store.read(cx);
+            s.active_collection_name() == Some("Personal") && !s.is_collection_busy()
+        }
+    })
+    .await;
+
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.rem_size(), px(16.));
+        let header_height_16 = window.find("title-bar").bounds().size.height;
+        let selector_width_16 = window.find("collection-picker").bounds().size.width;
+
+        Theme::update(cx, |theme| {
+            theme.font_size = px(20.);
+        });
+        window.refresh();
+        window.render_frame(cx);
+        window.render_frame(cx);
+
+        assert_eq!(window.rem_size(), px(20.));
+        let header_height_20 = window.find("title-bar").bounds().size.height;
+        let selector_width_20 = window.find("collection-picker").bounds().size.width;
+        let expected_ratio = 20.0 / 16.0;
+        let header_ratio = f32::from(header_height_20) / f32::from(header_height_16);
+        let selector_ratio = f32::from(selector_width_20) / f32::from(selector_width_16);
+        assert!(
+            (header_ratio - expected_ratio).abs() < 0.05,
+            "header height should scale with rem_size (16px: {header_height_16:?}, 20px: {header_height_20:?})"
+        );
+        assert!(
+            (selector_ratio - expected_ratio).abs() < 0.05,
+            "collection selector width should scale with rem_size (16px: {selector_width_16:?}, 20px: {selector_width_20:?})"
+        );
+
+        // Open a rem-sized dialog at zoomed font_size to confirm it renders and closes cleanly.
+        workspace.update(cx, |ws, cx| {
+            let _ = ws.open_export_collection_dialog_for_test(window, cx);
+        });
+        window.render_frame(cx);
+        assert!(window.has_active_dialog(cx));
+        window.click("cancel-export-collection", cx);
+        window.render_frame(cx);
+        assert!(!window.has_active_dialog(cx));
+    })
+    .expect("verify zoom scaling with theme font_size");
+}
+
+#[gpui_kit::test]
+async fn workspace_restores_focus_when_focused_control_unmounts(cx: &mut TestAppContext) {
+    let (_dir, _db_path, window, workspace) = open_test_workspace(cx);
+    let store = workspace.read_with(cx, |view, _| view.store().clone());
+    let request_pane = workspace.read_with(cx, |view, _| view.request_pane().clone());
+
+    cx.wait_for(window, Duration::from_secs(2), {
+        let store = store.clone();
+        move |_, cx| {
+            let s = store.read(cx);
+            s.active_collection_name() == Some("Personal") && !s.is_collection_busy()
+        }
+    })
+    .await;
+
+    cx.update_window(window, |_, window, cx| {
+        window.click("new-request-button", cx);
+    })
+    .expect("create request for focus recovery test");
+
+    cx.wait_for(window, Duration::from_secs(2), {
+        let store = store.clone();
+        move |_, cx| {
+            let s = store.read(cx);
+            s.active_request_id().is_some() && !s.is_collection_busy()
+        }
+    })
+    .await;
+
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        // Focus the first query param name input so focus lives inside a removable row.
+        let (param_name_input, _) = request_pane
+            .read(cx)
+            .first_param_inputs()
+            .expect("default param row exists");
+        let row_id = request_pane
+            .read(cx)
+            .first_param_row_id()
+            .expect("default param row id exists");
+        param_name_input.read(cx).focus_handle(cx).focus(window, cx);
+        window.render_frame(cx);
+        assert!(
+            param_name_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+        );
+
+        // Remove the focused param row so its FocusHandle unmounts.
+        window.click(("param-remove", row_id), cx);
+        window.render_frame(cx);
+        window.render_frame(cx);
+
+        // Without manually refocusing, workspace-scoped shortcut Ctrl+N must still work
+        // because WorkspaceView's on_focus_lost restored focus to a live focusable target.
+        assert!(
+            window.focused(cx).is_some(),
+            "focus must be restored after focused control unmounts"
+        );
+        window.press("ctrl-n", cx);
+        window.render_frame(cx);
+    })
+    .expect("press Ctrl+N after unmounting focused input");
+
+    cx.wait_for(window, Duration::from_secs(2), |window, cx| {
+        window.has_active_dialog(cx)
+    })
+    .await;
+
+    cx.update_window(window, |_, window, cx| {
+        assert!(
+            window.try_find("confirm-create-collection").is_some(),
+            "Ctrl+N should open Create collection dialog after focus-lost recovery"
+        );
+        window.click("cancel-create-collection", cx);
+        window.render_frame(cx);
+        assert!(!window.has_active_dialog(cx));
+    })
+    .expect("dismiss Create collection dialog");
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end GPUI UI scenario test keeping virtualization and keyboard assertions inline"
+)]
+#[gpui_kit::test]
+async fn sidebar_virtualizes_large_collection_and_supports_keyboard_shortcuts(
+    cx: &mut TestAppContext,
+) {
+    let mut ids = Vec::with_capacity(120);
+    let (_dir, _db_path, window, workspace) = open_test_workspace_with_seed(cx, |disk| {
+        let collection = CollectionSummary::new("Large");
+        let mut summaries = Vec::with_capacity(120);
+        let mut requests = Vec::with_capacity(120);
+        for ix in 0..120 {
+            let req = CollectionRequest::new(
+                collection.id,
+                format!("Request {ix:03}"),
+                u32::try_from(ix).expect("small index"),
+                Request {
+                    method: Method::GET,
+                    url: format!("https://example.com/items/{ix}"),
+                    ..Request::default()
+                },
+            );
+            ids.push(req.summary.id);
+            summaries.push(req.summary.clone());
+            requests.push(req);
+        }
+        disk.save_collection(&collection, &summaries, &requests, &[])
+            .expect("seed 120 requests");
+        disk.mark_collection_opened(collection.id)
+            .expect("mark Large opened");
+    });
+
+    let store = workspace.read_with(cx, |view, _| view.store().clone());
+    let sidebar = workspace.read_with(cx, |view, _| view.sidebar().clone());
+
+    cx.wait_for(window, Duration::from_secs(5), {
+        let store = store.clone();
+        move |_, cx| {
+            let s = store.read(cx);
+            s.active_collection_name() == Some("Large")
+                && s.active_request_id().is_some()
+                && !s.is_collection_busy()
+        }
+    })
+    .await;
+
+    let first_id = ids[0];
+    let second_id = ids[1];
+    let last_id = ids[119];
+
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.render_frame(cx);
+
+        // Confirm List virtualization: the first row is mounted, while the 120th row far
+        // below the viewport is not materialized in the DOM/observation registry.
+        assert!(window.try_find(request_row_id(first_id)).is_some());
+        assert!(
+            window.try_find(request_row_id(last_id)).is_none(),
+            "off-screen 120th sidebar request should be virtualized out"
+        );
+        assert_eq!(store.read(cx).active_request_id(), Some(first_id));
+
+        // Focus the virtualized list and navigate down + Enter to activate the second request.
+        let list_focus = sidebar.read(cx).list_state().focus_handle(cx);
+        list_focus.focus(window, cx);
+        window.render_frame(cx);
+        assert!(
+            list_focus.is_focused(window),
+            "list focus handle must be focused"
+        );
+        window.press("down", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            sidebar
+                .read(cx)
+                .list_state()
+                .read(cx)
+                .selected_index()
+                .map(|ix| ix.row),
+            Some(1),
+            "Down key should advance ListState selection from row 0 to row 1"
+        );
+        window.press("enter", cx);
+        window.render_frame(cx);
+    })
+    .expect("verify virtualization and list keyboard navigation");
+
+    cx.wait_for(window, Duration::from_secs(2), {
+        let store = store.clone();
+        move |_, cx| {
+            let s = store.read(cx);
+            s.active_request_id() == Some(second_id) && !s.is_collection_busy()
+        }
+    })
+    .await;
+
+    // F2 opens the Rename request dialog for the focused sidebar item.
+    cx.update_window(window, |_, window, cx| {
+        let list_focus = sidebar.read(cx).list_state().focus_handle(cx);
+        list_focus.focus(window, cx);
+        window.render_frame(cx);
+        window.press("f2", cx);
+    })
+    .expect("press F2 on focused sidebar list");
+
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.has_active_dialog(cx));
+        assert!(window.try_find("confirm-rename-request").is_some());
+        window.click("cancel-rename-request", cx);
+        window.render_frame(cx);
+        assert!(!window.has_active_dialog(cx));
+
+        // Delete opens the destructive AlertDialog confirmation.
+        let list_focus = sidebar.read(cx).list_state().focus_handle(cx);
+        list_focus.focus(window, cx);
+        window.render_frame(cx);
+        window.press("delete", cx);
+    })
+    .expect("dismiss rename dialog and press Delete on focused sidebar list");
+
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.has_active_dialog(cx));
+        assert!(window.try_find("ok").is_some());
+        window.click("cancel", cx);
+        window.render_frame(cx);
+        assert!(!window.has_active_dialog(cx));
+
+        // Ctrl+D duplicates the selected request.
+        let list_focus = sidebar.read(cx).list_state().focus_handle(cx);
+        list_focus.focus(window, cx);
+        window.render_frame(cx);
+        window.press("ctrl-d", cx);
+        window.render_frame(cx);
+    })
+    .expect("dismiss delete dialog and press Ctrl+D on focused sidebar list");
+
+    cx.wait_for(window, Duration::from_secs(5), {
+        let store = store.clone();
+        move |_, cx| {
+            let s = store.read(cx);
+            !s.is_collection_busy()
+                && s.session()
+                    .is_some_and(|session| session.request_items().count() == 121)
+        }
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn response_headers_collapsible_sections_expose_aria_expanded_and_toggle_via_keyboard(
+    cx: &mut TestAppContext,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+    let addr = listener.local_addr().expect("listener addr");
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept request");
+        let mut buf = [0_u8; 4096];
+        let _ = stream.read(&mut buf);
+        let body = r#"{"ok":true}"#;
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Test-Header: alpha\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        stream
+            .write_all(response.as_bytes())
+            .expect("write response");
+    });
+
+    let (_dir, _db_path, window, workspace) = open_test_workspace(cx);
+    let store = workspace.read_with(cx, |view, _| view.store().clone());
+    let request_pane = workspace.read_with(cx, |view, _| view.request_pane().clone());
+    let response_pane = workspace.read_with(cx, |view, _| view.response_pane().clone());
+
+    cx.wait_for(window, Duration::from_secs(2), {
+        let store = store.clone();
+        move |_, cx| {
+            !store.read(cx).is_collection_busy()
+                && store.read(cx).active_collection_name() == Some("Personal")
+        }
+    })
+    .await;
+
+    cx.update_window(window, |_, window, cx| {
+        window.click("new-request-button", cx);
+    })
+    .expect("create request for collapsible headers test");
+
+    cx.wait_for(window, Duration::from_secs(2), {
+        let store = store.clone();
+        move |_, cx| {
+            !store.read(cx).is_collection_busy() && store.read(cx).active_request_id().is_some()
+        }
+    })
+    .await;
+
+    cx.update_window(window, |_, window, cx| {
+        let url_input = request_pane.read(cx).url_input().clone();
+        url_input.update(cx, |input, cx| {
+            input.set_value(format!("http://{addr}/inspect"), window, cx);
+        });
+        window.render_frame(cx);
+        window.click("send-request", cx);
+    })
+    .expect("send request for collapsible headers test");
+
+    wait_for_real(cx, window, Duration::from_secs(5), {
+        let store = store.clone();
+        move |_, cx| {
+            !store.read(cx).is_request_running() && store.read(cx).active_response().is_some()
+        }
+    });
+    server.join().expect("server thread exited");
+
+    cx.update_window(window, |_, window, cx| {
+        response_pane.update(cx, ResponsePaneView::show_headers_tab);
+        window.render_frame(cx);
+
+        assert_eq!(window.find("response-info-toggle").expanded(), Some(true));
+        assert!(window.try_find(("response-info-row", 0usize)).is_some());
+
+        // Click collapses Info (desktop buttons intentionally do not steal keyboard focus on click).
+        window.click("response-info-toggle", cx);
+        window.render_frame(cx);
+        assert_eq!(window.find("response-info-toggle").expanded(), Some(false));
+        assert!(window.try_find(("response-info-row", 0usize)).is_none());
+
+        // Reach the disclosure button via keyboard Tab traversal from ResponsePaneView.
+        response_pane.focus_handle(cx).focus(window, cx);
+        window.render_frame(cx);
+        for _ in 0..20 {
+            if window.find("response-info-toggle").focused() == Some(true) {
+                break;
+            }
+            window.press("tab", cx);
+            window.render_frame(cx);
+        }
+        assert_eq!(
+            window.find("response-info-toggle").focused(),
+            Some(true),
+            "response-info-toggle must be reachable via keyboard Tab traversal"
+        );
+
+        // Pressing Enter re-expands the focused disclosure button.
+        window.press("enter", cx);
+        window.render_frame(cx);
+        assert_eq!(window.find("response-info-toggle").expanded(), Some(true));
+        assert!(window.try_find(("response-info-row", 0usize)).is_some());
+
+        // Pressing Space collapses it again.
+        window.press("space", cx);
+        window.render_frame(cx);
+        assert_eq!(window.find("response-info-toggle").expanded(), Some(false));
+        assert!(window.try_find(("response-info-row", 0usize)).is_none());
+    })
+    .expect("verify CollapsibleSection aria_expanded and keyboard toggling");
+}
+
+#[gpui_kit::test]
+async fn response_pane_shows_loading_state_and_disables_actions_while_in_flight(
+    cx: &mut TestAppContext,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+    let addr = listener.local_addr().expect("listener addr");
+    let accepted = Arc::new(AtomicBool::new(false));
+    let accepted_server = Arc::clone(&accepted);
+    let (release_tx, release_rx) = mpsc::channel();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept request");
+        let mut buf = [0_u8; 4096];
+        let _ = stream.read(&mut buf);
+        accepted_server.store(true, Ordering::Release);
+        let _ = release_rx.recv();
+        let body = r#"{"status":"ready"}"#;
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let _ = stream.write_all(response.as_bytes());
+    });
+
+    let (_dir, _db_path, window, workspace) = open_test_workspace(cx);
+    let store = workspace.read_with(cx, |view, _| view.store().clone());
+    let request_pane = workspace.read_with(cx, |view, _| view.request_pane().clone());
+
+    cx.wait_for(window, Duration::from_secs(2), {
+        let store = store.clone();
+        move |_, cx| {
+            !store.read(cx).is_collection_busy()
+                && store.read(cx).active_collection_name() == Some("Personal")
+        }
+    })
+    .await;
+
+    cx.update_window(window, |_, window, cx| {
+        window.click("new-request-button", cx);
+    })
+    .expect("create request for loading state test");
+
+    cx.wait_for(window, Duration::from_secs(2), {
+        let store = store.clone();
+        move |_, cx| {
+            !store.read(cx).is_collection_busy() && store.read(cx).active_request_id().is_some()
+        }
+    })
+    .await;
+
+    cx.update_window(window, |_, window, cx| {
+        let url_input = request_pane.read(cx).url_input().clone();
+        url_input.update(cx, |input, cx| {
+            input.set_value(format!("http://{addr}/slow"), window, cx);
+        });
+        window.render_frame(cx);
+        window.click("send-request", cx);
+    })
+    .expect("start slow request");
+
+    wait_for_real(cx, window, Duration::from_secs(5), {
+        let store = store.clone();
+        let accepted = Arc::clone(&accepted);
+        move |_, cx| accepted.load(Ordering::Acquire) && store.read(cx).is_request_running()
+    });
+
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("response-loading").is_some(),
+            "response pane must show explicit loading state while active request is in flight"
+        );
+        assert_eq!(window.find("find-response-button").disabled(), Some(true));
+        assert_eq!(window.find("copy-response-button").disabled(), Some(true));
+    })
+    .expect("verify in-flight loading state");
+
+    release_tx.send(()).expect("release server response");
+
+    wait_for_real(cx, window, Duration::from_secs(5), {
+        let store = store.clone();
+        move |_, cx| {
+            !store.read(cx).is_request_running() && store.read(cx).active_response().is_some()
+        }
+    });
+    server.join().expect("server thread exited");
+
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("response-loading").is_none());
+        assert_ne!(window.find("find-response-button").disabled(), Some(true));
+        assert_ne!(window.find("copy-response-button").disabled(), Some(true));
+    })
+    .expect("verify loading clears after response arrives");
+}
+
+#[gpui_kit::test]
+async fn header_collection_menu_dispatches_shared_new_collection_action(cx: &mut TestAppContext) {
+    let (_dir, _db_path, window, workspace) = open_test_workspace(cx);
+    let store = workspace.read_with(cx, |view, _| view.store().clone());
+
+    cx.wait_for(window, Duration::from_secs(5), {
+        let store = store.clone();
+        move |_, cx| {
+            let s = store.read(cx);
+            s.active_collection_name() == Some("Personal") && !s.is_collection_busy()
+        }
+    })
+    .await;
+
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("collection-actions-menu", cx);
+        window.render_frame(cx);
+
+        let new_collection_item = window.within("popup-menu").find_by_label("New collection…");
+        assert!(new_collection_item.visible());
+        window.within("popup-menu").click(0usize, cx);
+        window.render_frame(cx);
+    })
+    .expect("click New collection item in header collection menu");
+
+    cx.wait_for(window, Duration::from_secs(2), |window, cx| {
+        window.has_active_dialog(cx)
+    })
+    .await;
+
+    cx.update_window(window, |_, window, cx| {
+        assert!(window.try_find("confirm-create-collection").is_some());
+        window.click("cancel-create-collection", cx);
+        window.render_frame(cx);
+        assert!(!window.has_active_dialog(cx));
+    })
+    .expect("verify header collection menu NewCollection action opened Create collection dialog");
 }

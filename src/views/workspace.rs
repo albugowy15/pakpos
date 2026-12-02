@@ -37,9 +37,19 @@ use crate::{
     },
 };
 
-const SIDEBAR_INITIAL_WIDTH: Pixels = px(260.);
-const SIDEBAR_MIN_WIDTH: Pixels = px(200.);
+const SIDEBAR_INITIAL_WIDTH_REMS: f32 = 16.25;
+const SIDEBAR_MIN_WIDTH_REMS: f32 = 12.5;
 const SIDEBAR_MAX_WIDTH_RATIO: f32 = 0.70;
+const REQUEST_PANE_MIN_WIDTH_REMS: f32 = 17.5;
+const RESPONSE_PANE_MIN_WIDTH_REMS: f32 = 15.0;
+const REQUEST_PANE_INITIAL_HEIGHT_REMS: f32 = 21.875;
+const REQUEST_PANE_MIN_HEIGHT_REMS: f32 = 12.5;
+const RESPONSE_PANE_MIN_HEIGHT_REMS: f32 = 11.25;
+
+#[cfg(test)]
+const SIDEBAR_INITIAL_WIDTH: Pixels = px(260.);
+#[cfg(test)]
+const SIDEBAR_MIN_WIDTH: Pixels = px(200.);
 
 /// Resolves the available horizontal width for `workspace-root-split`.
 ///
@@ -63,14 +73,14 @@ fn available_root_split_width(container_width: Pixels, viewport_width: Pixels) -
 /// Caps the sidebar at 70% of the available root-split width while ensuring
 /// `end >= start` so narrow or uninitialized viewports never produce an
 /// inverted range.
-fn sidebar_size_range(available_width: Pixels) -> Range<Pixels> {
+fn sidebar_size_range(available_width: Pixels, min_width: Pixels) -> Range<Pixels> {
     let raw_max = available_width * SIDEBAR_MAX_WIDTH_RATIO;
     let max_width = if raw_max.as_f32().is_finite() {
-        raw_max.max(SIDEBAR_MIN_WIDTH)
+        raw_max.max(min_width)
     } else {
-        SIDEBAR_MIN_WIDTH
+        min_width
     };
-    SIDEBAR_MIN_WIDTH..max_width
+    min_width..max_width
 }
 
 pub struct WorkspaceView {
@@ -99,12 +109,14 @@ impl WorkspaceView {
             });
         }
 
-        let header = cx.new(|cx| HeaderBarView::new(store.clone(), window, cx));
-        let sidebar = cx.new(|cx| SidebarView::new(store.clone(), window, cx));
+        let focus_handle = cx.focus_handle();
+        let header =
+            cx.new(|cx| HeaderBarView::new(store.clone(), focus_handle.clone(), window, cx));
+        let sidebar =
+            cx.new(|cx| SidebarView::new(store.clone(), focus_handle.clone(), window, cx));
         let request_pane = cx.new(|cx| RequestPaneView::new(store.clone(), window, cx));
         let response_pane = cx.new(|cx| ResponsePaneView::new(store.clone(), window, cx));
         let root_split_state = cx.new(|_| ResizableState::default());
-        let focus_handle = cx.focus_handle();
 
         let weak = cx.entity().downgrade();
         window.on_window_should_close(cx, move |_window, cx| {
@@ -144,13 +156,19 @@ impl WorkspaceView {
         sidebar: &Entity<SidebarView>,
         request_pane: &Entity<RequestPaneView>,
         root_split_state: &Entity<ResizableState>,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<Subscription> {
         vec![
             cx.observe(root_split_state, |_, _, cx| cx.notify()),
             window.observe_window_appearance(|window, cx| {
                 Theme::sync_system_appearance(Some(window), cx);
+            }),
+            cx.on_focus_lost(window, |this, window, cx| {
+                let target = window
+                    .focus_lost_restore_target(cx)
+                    .unwrap_or_else(|| this.focus_handle.clone());
+                target.focus(window, cx);
             }),
             cx.subscribe_in(store, window, |this, _, event, window, cx| {
                 this.handle_store_event(event, window, cx);
@@ -203,7 +221,6 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         match event {
-            HeaderEvent::NewCollection => self.trigger_new_collection(cx),
             HeaderEvent::ImportCollection => {
                 let _ = Self::open_import_collection(window, cx);
             }
@@ -456,7 +473,7 @@ impl WorkspaceView {
             return;
         };
         let weak = cx.entity().downgrade();
-        open_delete_request_dialog(request_name, window, cx, move |_, cx| {
+        open_delete_request_dialog(&request_name, window, cx, move |_, cx| {
             let _ = weak.update(cx, |this, cx| {
                 let active = this.capture_editor_if_active(cx);
                 this.store.update(cx, |store, cx| {
@@ -541,34 +558,40 @@ impl WorkspaceView {
 
 impl Render for WorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let sidebar_range = sidebar_size_range(available_root_split_width(
-            self.root_split_state.read(cx).container_size(),
-            window.viewport_size().width,
-        ));
+        let rem_size = window.rem_size();
+        let sidebar_initial = rem_size * SIDEBAR_INITIAL_WIDTH_REMS;
+        let sidebar_min = rem_size * SIDEBAR_MIN_WIDTH_REMS;
+        let sidebar_range = sidebar_size_range(
+            available_root_split_width(
+                self.root_split_state.read(cx).container_size(),
+                window.viewport_size().width,
+            ),
+            sidebar_min,
+        );
 
         let main_split = if self.store.read(cx).is_side_by_side() {
             h_resizable("main-split-horizontal")
                 .child(
                     resizable_panel()
-                        .size_range(px(280.)..px(2000.))
+                        .size_range((rem_size * REQUEST_PANE_MIN_WIDTH_REMS)..Pixels::MAX)
                         .child(self.request_pane.clone()),
                 )
                 .child(
                     resizable_panel()
-                        .size_range(px(240.)..px(2000.))
+                        .size_range((rem_size * RESPONSE_PANE_MIN_WIDTH_REMS)..Pixels::MAX)
                         .child(self.response_pane.clone()),
                 )
         } else {
             v_resizable("main-split-vertical")
                 .child(
                     resizable_panel()
-                        .size(px(350.))
-                        .size_range(px(200.)..px(1600.))
+                        .size(rem_size * REQUEST_PANE_INITIAL_HEIGHT_REMS)
+                        .size_range((rem_size * REQUEST_PANE_MIN_HEIGHT_REMS)..Pixels::MAX)
                         .child(self.request_pane.clone()),
                 )
                 .child(
                     resizable_panel()
-                        .size_range(px(180.)..px(1600.))
+                        .size_range((rem_size * RESPONSE_PANE_MIN_HEIGHT_REMS)..Pixels::MAX)
                         .child(self.response_pane.clone()),
                 )
         };
@@ -608,7 +631,7 @@ impl Render for WorkspaceView {
                         .with_state(&self.root_split_state)
                         .child(
                             resizable_panel()
-                                .size(SIDEBAR_INITIAL_WIDTH)
+                                .size(sidebar_initial)
                                 .size_range(sidebar_range)
                                 .child(self.sidebar.clone()),
                         )
@@ -707,10 +730,22 @@ mod tests {
 
     #[test]
     fn sidebar_size_range_tracks_70_percent_for_normal_and_wide_viewports() {
-        assert_eq!(sidebar_size_range(px(1000.)), SIDEBAR_MIN_WIDTH..px(700.));
-        assert_eq!(sidebar_size_range(px(760.)), SIDEBAR_MIN_WIDTH..px(532.));
-        assert_eq!(sidebar_size_range(px(1600.)), SIDEBAR_MIN_WIDTH..px(1120.));
-        assert_eq!(sidebar_size_range(px(2560.)), SIDEBAR_MIN_WIDTH..px(1792.));
+        assert_eq!(
+            sidebar_size_range(px(1000.), SIDEBAR_MIN_WIDTH),
+            SIDEBAR_MIN_WIDTH..px(700.)
+        );
+        assert_eq!(
+            sidebar_size_range(px(760.), SIDEBAR_MIN_WIDTH),
+            SIDEBAR_MIN_WIDTH..px(532.)
+        );
+        assert_eq!(
+            sidebar_size_range(px(1600.), SIDEBAR_MIN_WIDTH),
+            SIDEBAR_MIN_WIDTH..px(1120.)
+        );
+        assert_eq!(
+            sidebar_size_range(px(2560.), SIDEBAR_MIN_WIDTH),
+            SIDEBAR_MIN_WIDTH..px(1792.)
+        );
     }
 
     #[test]
@@ -725,7 +760,7 @@ mod tests {
             px(f32::INFINITY),
             px(f32::NEG_INFINITY),
         ] {
-            let range = sidebar_size_range(width);
+            let range = sidebar_size_range(width, SIDEBAR_MIN_WIDTH);
             assert_eq!(
                 range,
                 SIDEBAR_MIN_WIDTH..SIDEBAR_MIN_WIDTH,
@@ -734,7 +769,7 @@ mod tests {
             assert!(range.start <= range.end);
         }
 
-        let just_above_threshold = sidebar_size_range(px(300.));
+        let just_above_threshold = sidebar_size_range(px(300.), SIDEBAR_MIN_WIDTH);
         assert_eq!(just_above_threshold, SIDEBAR_MIN_WIDTH..px(210.));
     }
 

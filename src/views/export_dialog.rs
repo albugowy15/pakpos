@@ -8,8 +8,9 @@
 use gpui_kit::{
     Context, InteractiveElement as _, IntoElement, ParentElement as _, Render, Styled as _, Window,
     component::{
-        ActiveTheme as _, h_flex,
-        label::Label,
+        ActiveTheme as _,
+        form::{Field, Form},
+        h_flex,
         radio::{Radio, RadioGroup},
         tab::{Tab, TabBar},
         v_flex,
@@ -17,6 +18,14 @@ use gpui_kit::{
     div,
 };
 use pakpos::interchange::{ExportFormat, TextEncoding, suggested_export_filename};
+
+const fn export_format_id(format: ExportFormat) -> &'static str {
+    match format {
+        ExportFormat::PostmanV21 => "export-format-postman-v21",
+        ExportFormat::OpenApi31 => "export-format-openapi-31",
+        ExportFormat::OpenApi30 => "export-format-openapi-30",
+    }
+}
 
 pub(crate) struct ExportCollectionDialogView {
     collection_name: String,
@@ -68,64 +77,60 @@ impl ExportCollectionDialogView {
             cx.notify();
         }
     }
-    fn render_format_section(&self, cx: &Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let spacing = theme.spacing_tokens();
-        let muted_fg = theme.muted_foreground;
+
+    fn format_field(&self, cx: &Context<Self>) -> Field {
+        let muted_fg = cx.theme().muted_foreground;
         let selected_format_index = ExportFormat::ALL
             .iter()
             .position(|format| *format == self.format)
             .unwrap_or(0);
-        let format_entity = cx.entity().downgrade();
 
-        v_flex().gap(spacing.sm).child(Label::new("Format")).child(
+        Field::new().label("Format").child(
             RadioGroup::vertical("export-format-group")
                 .selected_index(Some(selected_format_index))
-                .on_click(move |index, _, cx| {
+                .on_change(cx.listener(|this, index, _, cx| {
                     if let Some(&chosen) = ExportFormat::ALL.get(*index) {
-                        let _ = format_entity.update(cx, |this, cx| {
-                            this.set_format(chosen, cx);
-                        });
+                        this.set_format(chosen, cx);
                     }
-                })
+                }))
                 .children(ExportFormat::ALL.iter().copied().map(|format| {
-                    Radio::new(format.label()).label(format.label()).child(
-                        div()
-                            .text_xs()
-                            .text_color(muted_fg)
-                            .child(format.description()),
-                    )
+                    Radio::new(export_format_id(format))
+                        .label(format.label())
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(muted_fg)
+                                .child(format.description()),
+                        )
                 })),
         )
     }
 
-    fn render_encoding_section(&self, cx: &Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let spacing = theme.spacing_tokens();
-        let muted_fg = theme.muted_foreground;
+    fn encoding_field(&self, cx: &Context<Self>) -> Field {
         let selected_encoding_index = match self.effective_encoding() {
             TextEncoding::Json => 0,
             TextEncoding::Yaml => 1,
         };
         let supports_yaml = self.format.supports_yaml();
-        let encoding_entity = cx.entity().downgrade();
 
-        v_flex()
-            .gap(spacing.xs)
-            .child(Label::new("File encoding"))
+        Field::new()
+            .label("File encoding")
+            .description(if supports_yaml {
+                "Choose JSON or YAML for the exported OpenAPI document."
+            } else {
+                "Postman Collection v2.1 files are always exported as JSON."
+            })
             .child(
                 TabBar::new("export-encoding-tabs")
                     .segmented()
                     .selected_index(selected_encoding_index)
-                    .on_click(move |index, _, cx| {
+                    .on_click(cx.listener(|this, index, _, cx| {
                         let chosen = match *index {
                             1 => TextEncoding::Yaml,
                             _ => TextEncoding::Json,
                         };
-                        let _ = encoding_entity.update(cx, |this, cx| {
-                            this.set_encoding(chosen, cx);
-                        });
-                    })
+                        this.set_encoding(chosen, cx);
+                    }))
                     .child(Tab::new().label("JSON").aria_label("Export as JSON"))
                     .child(
                         Tab::new()
@@ -134,23 +139,12 @@ impl ExportCollectionDialogView {
                             .disabled(!supports_yaml),
                     ),
             )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(muted_fg)
-                    .child(if supports_yaml {
-                        "Choose JSON or YAML for the exported OpenAPI document."
-                    } else {
-                        "Postman Collection v2.1 files are always exported as JSON."
-                    }),
-            )
     }
 }
 
 impl Render for ExportCollectionDialogView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let spacing = theme.spacing_tokens();
         let radius = theme.radius;
         let muted_fg = theme.muted_foreground;
         let fg = theme.foreground;
@@ -164,25 +158,28 @@ impl Render for ExportCollectionDialogView {
             "requests"
         };
         let summary = format!(
-            "Exporting ‘{}’ ({} {noun})",
+            "Exporting “{}” ({} {noun})",
             self.collection_name, self.request_count
         );
         let suggested = self.suggested_filename();
 
         v_flex()
             .w_full()
-            .gap(spacing.md)
+            .gap_3()
             .child(div().text_xs().text_color(muted_fg).child(summary))
-            .child(self.render_format_section(cx))
-            .child(self.render_encoding_section(cx))
+            .child(
+                Form::new()
+                    .child(self.format_field(cx))
+                    .child(self.encoding_field(cx)),
+            )
             .child(
                 h_flex()
                     .w_full()
                     .items_center()
                     .justify_between()
-                    .gap(spacing.sm)
-                    .px(spacing.sm)
-                    .py(spacing.xs)
+                    .gap_2()
+                    .px_2()
+                    .py_1()
                     .rounded(radius)
                     .bg(secondary_bg)
                     .border_1()

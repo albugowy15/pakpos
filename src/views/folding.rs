@@ -9,13 +9,13 @@ use std::{cmp::Reverse, rc::Rc, time::Duration};
 
 use gpui_kit::{
     App, Context, Div, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-    Styled as _, Task, Window,
+    RenderOnce, Styled as _, Task, Window,
     component::{
-        WindowExt as _,
+        ActiveTheme as _, WindowExt as _,
         input::{Copy, Cut, EditorState, FoldRange, Paste, Position, Search, SelectAll},
         native_menu::NativeMenu,
     },
-    div, px,
+    div,
 };
 use pakpos::config::EDITOR_TAB_WIDTH;
 
@@ -246,11 +246,11 @@ fn markup_tag_ranges(text: &str, dialect: MarkupDialect) -> Vec<FoldRange> {
 
 fn find_tag_end(tag_start: &str) -> Option<usize> {
     let mut quote: Option<u8> = None;
-    for (idx, byte) in tag_start.bytes().enumerate().skip(1) {
+    for (ix, byte) in tag_start.bytes().enumerate().skip(1) {
         match quote {
             Some(q) if byte == q => quote = None,
             None if byte == b'"' || byte == b'\'' => quote = Some(byte),
-            None if byte == b'>' => return Some(idx),
+            None if byte == b'>' => return Some(ix),
             Some(_) | None => {}
         }
     }
@@ -325,19 +325,27 @@ fn count_newlines(text: &str) -> usize {
     text.bytes().filter(|&b| b == b'\n').count()
 }
 
+/// Inline clickable fold placeholder (`⋯`) rendered using theme tokens.
+#[derive(IntoElement)]
+struct FoldPlaceholder;
+
+impl RenderOnce for FoldPlaceholder {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let theme = cx.theme();
+        div()
+            .ml_1()
+            .px_1()
+            .rounded(theme.radius_tokens().sm)
+            .text_xs()
+            .text_color(theme.muted_foreground)
+            .child("⋯")
+    }
+}
+
 /// Installs Pakpos's clickable inline fold placeholder (`⋯`) on an editor.
 pub(crate) fn configure_foldable_editor(editor: &mut EditorState, cx: &mut Context<EditorState>) {
     editor.set_fold_placeholder_renderer(
-        Some(Rc::new(|_line| {
-            div()
-                .ml_1()
-                .px_1()
-                .rounded(px(3.))
-                .opacity(0.65)
-                .text_xs()
-                .child("⋯")
-                .into_any_element()
-        })),
+        Some(Rc::new(|_line| FoldPlaceholder.into_any_element())),
         cx,
     );
 }
@@ -445,15 +453,13 @@ impl FoldSync {
             return;
         }
 
-        let text = value.to_string();
-        let lang = language.to_string();
         self.task = Some(cx.spawn(async move |view, cx| {
             if large_doc_timing == LargeDocTiming::Debounced {
                 cx.background_executor().timer(ASYNC_FOLD_DEBOUNCE).await;
             }
             let computed = cx
                 .background_executor()
-                .spawn(async move { fold_ranges_for_text(&text, &lang) })
+                .spawn(async move { fold_ranges_for_text(&value, &language) })
                 .await;
             let _ = view.update(cx, |view, cx| {
                 let sync = get_sync(view);
@@ -608,7 +614,7 @@ pub(crate) fn build_editor_context_menu(
         menu = menu.menu_with_disabled("Copy", !has_selection, Box::new(Copy));
     }
 
-    menu = menu.separator().menu("Select All", Box::new(SelectAll));
+    menu = menu.separator().menu("Select all", Box::new(SelectAll));
 
     if options.searchable {
         menu = menu.separator().menu("Find…", Box::new(Search));
@@ -617,10 +623,10 @@ pub(crate) fn build_editor_context_menu(
     if options.foldable {
         menu = menu
             .separator()
-            .menu_with_disabled("Collapse Section", !has_candidates, Box::new(FoldSection))
-            .menu_with_disabled("Expand Section", !has_folded, Box::new(UnfoldSection))
-            .menu_with_disabled("Collapse All", !has_candidates, Box::new(FoldAll))
-            .menu_with_disabled("Expand All", !has_folded, Box::new(UnfoldAll));
+            .menu_with_disabled("Collapse section", !has_candidates, Box::new(FoldSection))
+            .menu_with_disabled("Expand section", !has_folded, Box::new(UnfoldSection))
+            .menu_with_disabled("Collapse all", !has_candidates, Box::new(FoldAll))
+            .menu_with_disabled("Expand all", !has_folded, Box::new(UnfoldAll));
     }
 
     menu
