@@ -20,9 +20,7 @@ use reqwest::{
 use serde::Deserialize;
 use thiserror::Error;
 
-use crate::config::{
-    DEFAULT_ACCEPT, DEFAULT_ACCEPT_ENCODING, DEFAULT_USER_AGENT, SUPPORTED_METHODS,
-};
+use crate::config::{DEFAULT_ACCEPT, DEFAULT_USER_AGENT, SUPPORTED_METHODS};
 
 /// Parses an HTTP method string and verifies it is in [`SUPPORTED_METHODS`].
 ///
@@ -182,10 +180,10 @@ impl BodyMode {
 
 /// A default HTTP header automatically sent by Pakpos.
 ///
-/// Overridable defaults (`Accept`, `Accept-Encoding`, and static body
-/// `Content-Type`) are marked `overridden` when an enabled request header
-/// supplies the same name (case-insensitively). `User-Agent` is always sent as
-/// `pakpos` and cannot be overridden.
+/// Overridable defaults (`Accept` and static body `Content-Type`) are marked
+/// `overridden` when an enabled request header supplies the same name
+/// (case-insensitively). `User-Agent` is always sent as `pakpos` and cannot be
+/// overridden.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DefaultHeader {
     /// Canonical header name.
@@ -196,18 +194,18 @@ pub struct DefaultHeader {
     pub overridden: bool,
 }
 
-/// Computes the default HTTP headers Pakpos sends automatically for `body_mode`.
+/// Computes the default HTTP headers Pakpos displays and sends automatically
+/// for `body_mode`.
 ///
-/// Overridable entries (`Accept`, `Accept-Encoding`, and static body
-/// `Content-Type`) are marked `overridden` when an enabled header name in
-/// `enabled_header_names` matches case-insensitively.
+/// Overridable entries (`Accept` and static body `Content-Type`) are marked
+/// `overridden` when an enabled header name in `enabled_header_names` matches
+/// case-insensitively.
 #[must_use]
 pub fn default_headers<S: AsRef<str>>(
     body_mode: BodyMode,
     enabled_header_names: impl IntoIterator<Item = S>,
 ) -> Vec<DefaultHeader> {
     let mut has_accept = false;
-    let mut has_accept_encoding = false;
     let mut has_content_type = false;
 
     for name in enabled_header_names {
@@ -217,14 +215,12 @@ pub fn default_headers<S: AsRef<str>>(
         }
         if name.eq_ignore_ascii_case("accept") {
             has_accept = true;
-        } else if name.eq_ignore_ascii_case("accept-encoding") {
-            has_accept_encoding = true;
         } else if name.eq_ignore_ascii_case("content-type") {
             has_content_type = true;
         }
     }
 
-    let mut headers = Vec::with_capacity(4);
+    let mut headers = Vec::with_capacity(3);
     headers.push(DefaultHeader {
         name: "User-Agent",
         value: DEFAULT_USER_AGENT,
@@ -234,11 +230,6 @@ pub fn default_headers<S: AsRef<str>>(
         name: "Accept",
         value: DEFAULT_ACCEPT,
         overridden: has_accept,
-    });
-    headers.push(DefaultHeader {
-        name: "Accept-Encoding",
-        value: DEFAULT_ACCEPT_ENCODING,
-        overridden: has_accept_encoding,
     });
     match body_mode {
         BodyMode::None => {}
@@ -468,7 +459,7 @@ impl Request {
         parse_validated_url(self.url.trim())?;
         validate_params(&self.params)?;
         validate_headers(&self.headers)?;
-        validate_body(&self.body, &self.headers, file_check)
+        validate_body(&self.body, file_check)
     }
 }
 
@@ -501,16 +492,12 @@ fn validate_headers(headers: &[KeyValue]) -> Result<(), ValidationError> {
             .map_err(|_| ValidationError::InvalidHeaderName { row })?;
         HeaderValue::from_str(&header.value)
             .map_err(|_| ValidationError::InvalidHeaderValue { row })?;
-        if header.name.eq_ignore_ascii_case("user-agent") {
-            return Err(ValidationError::ManualUserAgent);
-        }
     }
     Ok(())
 }
 
 fn validate_body(
     body: &RequestBody,
-    headers: &[KeyValue],
     file_check: MultipartFileCheck,
 ) -> Result<(), ValidationError> {
     match body {
@@ -528,23 +515,14 @@ fn validate_body(
                 message: error.to_string(),
             })
         }
-        RequestBody::Multipart(fields) => validate_multipart_fields(fields, headers, file_check),
+        RequestBody::Multipart(fields) => validate_multipart_fields(fields, file_check),
     }
 }
 
 fn validate_multipart_fields(
     fields: &[MultipartField],
-    headers: &[KeyValue],
     file_check: MultipartFileCheck,
 ) -> Result<(), ValidationError> {
-    if headers.iter().any(|header| {
-        header.enabled
-            && !header.is_blank_header()
-            && header.name.eq_ignore_ascii_case("content-type")
-    }) {
-        return Err(ValidationError::MultipartContentType);
-    }
-
     for (index, field) in fields.iter().enumerate() {
         if !field.enabled || field.is_blank() {
             continue;
@@ -844,16 +822,6 @@ pub enum ValidationError {
         /// Reason the file could not be read.
         reason: String,
     },
-    /// An enabled `User-Agent` header attempted to override Pakpos's fixed default.
-    #[error(
-        "Remove the manual User-Agent header. Pakpos always sends User-Agent: {DEFAULT_USER_AGENT}."
-    )]
-    ManualUserAgent,
-    /// An enabled `Content-Type` header conflicts with a multipart request body.
-    #[error(
-        "Remove the manual Content-Type header. Pakpos generates the multipart boundary automatically."
-    )]
-    MultipartContentType,
 }
 
 #[cfg(test)]
@@ -1125,15 +1093,13 @@ mod tests {
     }
 
     #[test]
-    fn rejects_manual_multipart_content_type() {
+    fn allows_manual_multipart_content_type_without_overriding_auto_default() {
         let mut value = request("https://example.com/upload");
         value.headers = vec![KeyValue::enabled("Content-Type", "multipart/form-data")];
         value.body = RequestBody::Multipart(vec![MultipartField::text("name", "Pakpos")]);
 
-        assert_eq!(
-            value.validated().unwrap_err(),
-            ValidationError::MultipartContentType
-        );
+        assert!(!value.default_headers()[2].overridden);
+        assert!(value.validated().is_ok());
     }
 
     #[test]
@@ -1261,7 +1227,7 @@ mod tests {
     }
 
     #[test]
-    fn computes_default_headers_and_rejects_manual_user_agent_override() {
+    fn computes_default_headers_and_allows_manual_user_agent_header() {
         let mut req = request("https://example.com");
         assert_eq!(
             req.default_headers(),
@@ -1276,16 +1242,11 @@ mod tests {
                     value: DEFAULT_ACCEPT,
                     overridden: false,
                 },
-                DefaultHeader {
-                    name: "Accept-Encoding",
-                    value: DEFAULT_ACCEPT_ENCODING,
-                    overridden: false,
-                },
             ]
         );
 
         // Disabled headers are ignored; case-insensitive enabled headers override
-        // Accept, Accept-Encoding, and static Content-Type, never User-Agent.
+        // Accept and static Content-Type, never User-Agent.
         req.headers = vec![
             KeyValue {
                 enabled: false,
@@ -1293,6 +1254,7 @@ mod tests {
                 value: "Disabled/1.0".to_owned(),
             },
             KeyValue::enabled("accept", "application/json"),
+            KeyValue::enabled("Accept-Encoding", "gzip"),
             KeyValue::enabled("CONTENT-TYPE", "application/merge-patch+json"),
         ];
         req.body = RequestBody::Json("{}".to_owned());
@@ -1310,28 +1272,20 @@ mod tests {
                     overridden: true,
                 },
                 DefaultHeader {
-                    name: "Accept-Encoding",
-                    value: DEFAULT_ACCEPT_ENCODING,
-                    overridden: false,
-                },
-                DefaultHeader {
                     name: "Content-Type",
                     value: "application/json",
                     overridden: true,
                 },
             ]
         );
-        // Disabled User-Agent still validates cleanly.
         assert!(req.clone().validated().is_ok());
 
-        // Enabled User-Agent is never marked overridden and is rejected by validation.
+        // Enabled User-Agent is allowed by validation but never marks the fixed
+        // default User-Agent as overridden.
         req.headers
             .push(KeyValue::enabled("user-agent", "Custom/1.0"));
         assert!(!req.default_headers()[0].overridden);
-        assert_eq!(
-            req.validated().unwrap_err(),
-            ValidationError::ManualUserAgent
-        );
+        assert!(req.validated().is_ok());
 
         // Multipart Content-Type is shown as auto-generated and never overridden.
         let multipart_defaults = default_headers(BodyMode::Multipart, ["user-agent"]);
@@ -1344,7 +1298,7 @@ mod tests {
             }
         );
         assert_eq!(
-            multipart_defaults[3],
+            multipart_defaults[2],
             DefaultHeader {
                 name: "Content-Type",
                 value: "multipart/form-data; boundary=<auto>",

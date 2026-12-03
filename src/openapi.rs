@@ -476,13 +476,8 @@ fn import_operation<'a>(
     };
 
     let is_multipart = matches!(body, RequestBody::Multipart(_));
-    let (rendered_path, mut params, mut headers) = apply_operation_parameters(
-        ctx.root,
-        path.template,
-        &merged_params,
-        is_multipart,
-        external_ref_count,
-    );
+    let (rendered_path, mut params, mut headers) =
+        apply_operation_parameters(ctx.root, path.template, &merged_params, external_ref_count);
 
     if let Some(content_type) = custom_content_type
         && !is_multipart
@@ -529,7 +524,6 @@ fn apply_operation_parameters<'a>(
     root: &'a Value,
     path_template: &str,
     merged_params: &[&'a Map<String, Value>],
-    is_multipart: bool,
     external_ref_count: &mut usize,
 ) -> (String, Vec<KeyValue>, Vec<KeyValue>) {
     let mut params = Vec::new();
@@ -571,9 +565,6 @@ fn apply_operation_parameters<'a>(
                 });
             }
             "header" => {
-                if is_multipart && name.eq_ignore_ascii_case("content-type") {
-                    continue;
-                }
                 let sample = extract_explicit_param_sample(root, param, external_ref_count)
                     .unwrap_or_default();
                 headers.push(KeyValue {

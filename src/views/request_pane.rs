@@ -1880,17 +1880,19 @@ mod tests {
             });
             window.render_frame(cx);
             let defaults = pane.read(cx).current_default_headers(cx);
-            assert_eq!(defaults[3].name, "Content-Type");
-            assert_eq!(defaults[3].value, "application/json");
-            assert!(!defaults[3].overridden);
+            assert_eq!(defaults.len(), 3);
+            assert_eq!(defaults[2].name, "Content-Type");
+            assert_eq!(defaults[2].value, "application/json");
+            assert!(!defaults[2].overridden);
 
             pane.update(cx, |view, cx| {
                 view.set_body_mode_for_test(BodyMode::Multipart, window, cx);
             });
             window.render_frame(cx);
             let defaults = pane.read(cx).current_default_headers(cx);
-            assert_eq!(defaults[3].name, "Content-Type");
-            assert_eq!(defaults[3].value, "multipart/form-data; boundary=<auto>");
+            assert_eq!(defaults.len(), 3);
+            assert_eq!(defaults[2].name, "Content-Type");
+            assert_eq!(defaults[2].value, "multipart/form-data; boundary=<auto>");
         })
         .expect("verify default headers UI behavior");
     }

@@ -276,6 +276,7 @@ fn apply_long_option_value<'a>(
         "--request" => parsed.method = Some(parse_method(value)?),
         "--url" => set_url(&mut parsed.url, value)?,
         "--header" => parsed.headers.push(parse_header(value)?),
+        "--user-agent" => parsed.headers.push(KeyValue::enabled("User-Agent", value)),
         "--data" | "--data-ascii" | "--data-raw" | "--data-binary" => {
             parsed.data_parts.push(parse_inline_data(value, option)?);
         }
@@ -313,6 +314,10 @@ fn apply_curl_argument<'a>(
             let value = next_value(arguments, index, argument)?;
             parsed.headers.push(parse_header(value)?);
         }
+        "-A" | "--user-agent" => {
+            let value = next_value(arguments, index, argument)?;
+            parsed.headers.push(KeyValue::enabled("User-Agent", value));
+        }
         "-d" | "--data" | "--data-ascii" | "--data-raw" | "--data-binary" => {
             let value = next_value(arguments, index, argument)?;
             parsed.data_parts.push(parse_inline_data(value, argument)?);
@@ -346,9 +351,9 @@ fn apply_curl_argument<'a>(
                 .multipart_fields
                 .push(parse_form(value, FormFieldMode::Literal)?);
         }
-        "--data-urlencode" | "-G" | "--get" | "-u" | "--user" | "-b" | "--cookie" | "-A"
-        | "--user-agent" | "-e" | "--referer" | "-K" | "--config" | "--connect-timeout" | "-m"
-        | "--max-time" | "--proxy" | "-x" | "--cert" | "--key" => {
+        "--data-urlencode" | "-G" | "--get" | "-u" | "--user" | "-b" | "--cookie" | "-e"
+        | "--referer" | "-K" | "--config" | "--connect-timeout" | "-m" | "--max-time"
+        | "--proxy" | "-x" | "--cert" | "--key" => {
             return Err(unsupported_option(argument));
         }
         value if value.starts_with("-X") && value.len() > 2 => {
@@ -356,6 +361,11 @@ fn apply_curl_argument<'a>(
         }
         value if value.starts_with("-H") && value.len() > 2 => {
             parsed.headers.push(parse_header(&value[2..])?);
+        }
+        value if value.starts_with("-A") && value.len() > 2 => {
+            parsed
+                .headers
+                .push(KeyValue::enabled("User-Agent", &value[2..]));
         }
         value if value.starts_with("-d") && value.len() > 2 => {
             parsed
@@ -458,13 +468,13 @@ fn parse_header(value: &str) -> Result<KeyValue, CurlError> {
             "Header files are not supported. Paste the header values directly.",
         ));
     }
-    if let Some((name, value)) = value.split_once(':') {
-        if value.is_empty() {
+    if let Some((name, header_value)) = value.split_once(':') {
+        if header_value.is_empty() {
             return Err(CurlError::new(format!(
                 "The cURL header ‘{name}:’ suppresses an automatic header, which Pakpos cannot import safely. Use ‘{name};’ to send an empty value."
             )));
         }
-        return Ok(KeyValue::enabled(name.trim(), value.trim_start()));
+        return Ok(KeyValue::enabled(name.trim(), header_value.trim_start()));
     }
     if let Some(name) = value.strip_suffix(';') {
         return Ok(KeyValue::enabled(name.trim(), ""));
@@ -927,9 +937,78 @@ mod tests {
     }
 
     #[test]
-    fn rejects_user_agent_flag_and_header_override() {
-        assert!(from_command("curl -A 'CustomBot' https://example.com").is_err());
-        assert!(from_command("curl --user-agent 'CustomBot' https://example.com").is_err());
-        assert!(from_command("curl -H 'User-Agent: CustomBot' https://example.com").is_err());
+    fn imports_user_agent_flags_and_headers_into_request_headers() {
+        for (command, expected_name) in [
+            ("curl -A 'CustomBot' https://example.com", "User-Agent"),
+            ("curl -ACustomBot https://example.com", "User-Agent"),
+            (
+                "curl --user-agent 'CustomBot' https://example.com",
+                "User-Agent",
+            ),
+            (
+                "curl --user-agent=CustomBot https://example.com",
+                "User-Agent",
+            ),
+            (
+                "curl -H 'User-Agent: CustomBot' https://example.com",
+                "User-Agent",
+            ),
+            (
+                "curl --header='user-agent: CustomBot' https://example.com",
+                "user-agent",
+            ),
+            (
+                "curl -H'User-Agent: CustomBot' https://example.com",
+                "User-Agent",
+            ),
+        ] {
+            let imported = from_command(command).unwrap();
+            assert_eq!(
+                imported.request.headers,
+                vec![KeyValue::enabled(expected_name, "CustomBot")],
+                "expected User-Agent header to be imported for `{command}`"
+            );
+            assert_eq!(
+                imported.warnings,
+                Vec::<String>::new(),
+                "expected no warnings for `{command}`"
+            );
+        }
+
+        let imported = from_command(
+            "curl -H 'User-Agent: Mozilla/5.0' -H 'Accept: application/json' -H 'Accept-Encoding: gzip, deflate' https://example.com",
+        )
+        .unwrap();
+        assert_eq!(
+            imported.request.headers,
+            vec![
+                KeyValue::enabled("User-Agent", "Mozilla/5.0"),
+                KeyValue::enabled("Accept", "application/json"),
+                KeyValue::enabled("Accept-Encoding", "gzip, deflate"),
+            ]
+        );
+        assert_eq!(imported.warnings, Vec::<String>::new());
+    }
+
+    #[test]
+    fn imports_content_type_header_for_multipart_curl() {
+        let imported = from_command(
+            "curl -H 'Content-Type: multipart/form-data; boundary=---' -H 'Accept: application/json' -H 'User-Agent: CustomBot' -F 'name=Pakpos' https://example.com/upload",
+        )
+        .unwrap();
+
+        assert_eq!(
+            imported.request.headers,
+            vec![
+                KeyValue::enabled("Content-Type", "multipart/form-data; boundary=---"),
+                KeyValue::enabled("Accept", "application/json"),
+                KeyValue::enabled("User-Agent", "CustomBot"),
+            ]
+        );
+        assert_eq!(
+            imported.request.body,
+            RequestBody::Multipart(vec![MultipartField::text("name", "Pakpos")])
+        );
+        assert_eq!(imported.warnings, Vec::<String>::new());
     }
 }

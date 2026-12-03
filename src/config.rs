@@ -9,14 +9,10 @@ use reqwest::Method;
 
 /// Reverse-DNS desktop application identifier used for Wayland and XDG metadata.
 pub const APPLICATION_ID: &str = "com.bughowi.Pakpos";
-/// Default `User-Agent` header sent when a request does not specify one.
+/// Fixed `User-Agent` header always sent by Pakpos.
 pub const DEFAULT_USER_AGENT: &str = "pakpos";
 /// Default `Accept` header sent when a request does not specify one.
 pub const DEFAULT_ACCEPT: &str = "*/*";
-/// Default `Accept-Encoding` header sent by Reqwest's decompression middleware
-/// when a request does not specify one (matches enabled Cargo features:
-/// `zstd`, `gzip`, `deflate`, `brotli`).
-pub const DEFAULT_ACCEPT_ENCODING: &str = "zstd,gzip,deflate,br";
 /// Official JSON schema URI embedded in exported Postman Collection v2.1 files.
 pub const POSTMAN_COLLECTION_SCHEMA: &str =
     "https://schema.getpostman.com/json/collection/v2.1.0/collection.json";

@@ -19,9 +19,7 @@ use std::{
 
 use reqwest::{
     Client, Url, Version,
-    header::{
-        ACCEPT, ACCEPT_ENCODING, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, USER_AGENT,
-    },
+    header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, USER_AGENT},
     multipart::{Form, Part},
     redirect::Policy,
 };
@@ -31,8 +29,8 @@ use tokio::sync::oneshot;
 pub use crate::response::{ResponseData, ResponseHeader, ResponseInfo};
 use crate::{
     config::{
-        DEFAULT_ACCEPT, DEFAULT_ACCEPT_ENCODING, DEFAULT_USER_AGENT, REQUEST_TIMEOUT,
-        SPEC_IMPORT_MAX_BYTES, SPEC_URL_MAX_REDIRECTS,
+        DEFAULT_ACCEPT, DEFAULT_USER_AGENT, REQUEST_TIMEOUT, SPEC_IMPORT_MAX_BYTES,
+        SPEC_URL_MAX_REDIRECTS,
     },
     models::{MultipartValue, Request, RequestBody, ValidationError},
     response::{DownloadDirectoryError, ResponseBodyCollector, system_download_directory},
@@ -166,6 +164,7 @@ async fn build_outbound_request(
         request.resolved_url()?.into_owned()
     };
     let mut headers = HeaderMap::with_capacity(request.headers.len());
+    let is_multipart = matches!(request.body, RequestBody::Multipart(_));
     let has_content_type = request
         .headers
         .iter()
@@ -183,6 +182,11 @@ async fn build_outbound_request(
                 name: header.name,
                 reason: error.to_string(),
             })?;
+        // Pakpos always sends its fixed default User-Agent and lets Reqwest
+        // generate the multipart Content-Type boundary automatically.
+        if name == USER_AGENT || (is_multipart && name == CONTENT_TYPE) {
+            continue;
+        }
         headers.append(name, value);
     }
 
@@ -286,7 +290,7 @@ async fn read_response_data(
 }
 
 fn collect_sent_request_headers(headers: &HeaderMap) -> Vec<ResponseHeader> {
-    let mut collected = Vec::with_capacity(headers.len() + 3);
+    let mut collected = Vec::with_capacity(headers.len() + 2);
     collected.extend(headers.iter().map(|(name, value)| ResponseHeader {
         name: name.as_str().to_owned(),
         value: String::from_utf8_lossy(value.as_bytes()).into_owned(),
@@ -302,12 +306,6 @@ fn collect_sent_request_headers(headers: &HeaderMap) -> Vec<ResponseHeader> {
         collected.push(ResponseHeader {
             name: ACCEPT.as_str().to_owned(),
             value: DEFAULT_ACCEPT.to_owned(),
-        });
-    }
-    if !headers.contains_key(ACCEPT_ENCODING) {
-        collected.push(ResponseHeader {
-            name: ACCEPT_ENCODING.as_str().to_owned(),
-            value: DEFAULT_ACCEPT_ENCODING.to_owned(),
         });
     }
 
@@ -1073,7 +1071,7 @@ mod tests {
 
     #[tokio::test]
     async fn sends_default_headers_and_allows_case_insensitive_overrides() {
-        use crate::config::{DEFAULT_ACCEPT, DEFAULT_ACCEPT_ENCODING};
+        use crate::config::DEFAULT_ACCEPT;
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
@@ -1137,10 +1135,6 @@ mod tests {
             wire1.contains(&format!("accept: {DEFAULT_ACCEPT}\r\n")),
             "expected default Accept, got:\n{wire1}"
         );
-        assert!(
-            wire1.contains(&format!("accept-encoding: {DEFAULT_ACCEPT_ENCODING}\r\n")),
-            "expected default Accept-Encoding, got:\n{wire1}"
-        );
         assert!(!wire1.contains("ignored-disabled-agent"));
 
         let wire2 = wire_rx.recv().unwrap().to_ascii_lowercase();
@@ -1157,21 +1151,137 @@ mod tests {
             wire2.contains("accept-encoding: gzip\r\n"),
             "expected custom Accept-Encoding, got:\n{wire2}"
         );
-        assert!(!wire2.contains(&format!("accept-encoding: {DEFAULT_ACCEPT_ENCODING}\r\n")));
+    }
 
-        // Request 3: attempting to override User-Agent is rejected at validation.
-        let blocked_request = Request {
+    #[tokio::test]
+    async fn manual_user_agent_header_still_sends_default_user_agent() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (wire_tx, wire_rx) = mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                .unwrap();
+            let mut buf = [0_u8; 2048];
+            let read = stream.read(&mut buf).unwrap();
+            wire_tx
+                .send(String::from_utf8_lossy(&buf[..read]).into_owned())
+                .unwrap();
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .unwrap();
+        });
+
+        let request = Request {
             method: Method::GET,
-            url: format!("http://{address}/blocked"),
+            url: format!("http://{address}/manual-ua"),
             params: Vec::new(),
             headers: vec![KeyValue::enabled("user-agent", "custom-client/2.0")],
             body: RequestBody::None,
         };
-        let (_tx3, rx3) = oneshot::channel();
-        assert_matches!(
-            execute(blocked_request, rx3).await,
-            Err(RequestError::Validation(ValidationError::ManualUserAgent))
+        let (_tx, rx) = oneshot::channel();
+        let response = execute(request, rx).await.unwrap();
+        server.join().unwrap();
+
+        assert_eq!(response.status, 200);
+        let wire = wire_rx.recv().unwrap().to_ascii_lowercase();
+        assert!(
+            wire.contains(&format!("user-agent: {DEFAULT_USER_AGENT}\r\n")),
+            "expected fixed default User-Agent, got:\n{wire}"
         );
+        assert!(
+            !wire.contains("custom-client/2.0"),
+            "manual User-Agent must not be transmitted, got:\n{wire}"
+        );
+        assert!(
+            response.request_headers.iter().any(|header| {
+                header.name == "user-agent" && header.value == DEFAULT_USER_AGENT
+            })
+        );
+        assert!(
+            !response
+                .request_headers
+                .iter()
+                .any(|header| header.value == "custom-client/2.0")
+        );
+    }
+
+    #[tokio::test]
+    async fn manual_multipart_content_type_still_sends_generated_boundary() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (wire_tx, wire_rx) = mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                .unwrap();
+            let mut request = Vec::new();
+            let mut expected_length = None;
+            let mut buf = [0_u8; 2048];
+            loop {
+                let read = stream.read(&mut buf).unwrap();
+                if read == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buf[..read]);
+                if expected_length.is_none()
+                    && let Some(header_end) =
+                        request.windows(4).position(|part| part == b"\r\n\r\n")
+                {
+                    let headers = String::from_utf8_lossy(&request[..header_end]);
+                    let content_length = headers.lines().find_map(|line| {
+                        line.strip_prefix("content-length: ")
+                            .and_then(|value| value.parse::<usize>().ok())
+                    });
+                    expected_length = content_length.map(|length| (header_end + 4, length));
+                }
+                if expected_length
+                    .is_some_and(|(body_start, length)| request.len() >= body_start + length)
+                {
+                    break;
+                }
+            }
+            wire_tx
+                .send(String::from_utf8_lossy(&request).into_owned())
+                .unwrap();
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .unwrap();
+        });
+
+        let request = Request {
+            method: Method::POST,
+            url: format!("http://{address}/upload"),
+            params: Vec::new(),
+            headers: vec![KeyValue::enabled(
+                "Content-Type",
+                "multipart/form-data; boundary=stale-manual-boundary",
+            )],
+            body: RequestBody::Multipart(vec![crate::models::MultipartField::text(
+                "name", "Pakpos",
+            )]),
+        };
+        let (_tx, rx) = oneshot::channel();
+        let response = execute(request, rx).await.unwrap();
+        server.join().unwrap();
+
+        assert_eq!(response.status, 200);
+        let wire = wire_rx.recv().unwrap().to_ascii_lowercase();
+        assert!(
+            wire.contains("content-type: multipart/form-data; boundary="),
+            "expected generated multipart boundary, got:\n{wire}"
+        );
+        assert!(
+            !wire.contains("stale-manual-boundary"),
+            "manual multipart Content-Type must be omitted on send, got:\n{wire}"
+        );
+        assert!(response.request_headers.iter().any(|header| {
+            header.name == "content-type"
+                && header.value.starts_with("multipart/form-data; boundary=")
+                && !header.value.contains("stale-manual-boundary")
+        }));
     }
 
     #[tokio::test]
@@ -1227,10 +1337,6 @@ mod tests {
                 ResponseHeader {
                     name: "accept".to_owned(),
                     value: DEFAULT_ACCEPT.to_owned(),
-                },
-                ResponseHeader {
-                    name: "accept-encoding".to_owned(),
-                    value: DEFAULT_ACCEPT_ENCODING.to_owned(),
                 },
                 ResponseHeader {
                     name: "user-agent".to_owned(),
