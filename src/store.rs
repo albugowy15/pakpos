@@ -8,6 +8,7 @@
 //! thread); SQLite connections are opened per task and never cross threads.
 
 use std::{
+    collections::HashMap,
     fmt::Write as _,
     fs::{self, OpenOptions},
     io::Write,
@@ -18,13 +19,13 @@ use std::{
 
 use gpui_kit::{Context, EventEmitter, SharedString, Task};
 use pakpos::{
-    collections::{CollectionRequest, CollectionSummary, RequestSummary},
+    collections::{CollectionRequest, CollectionSummary, FolderSummary, RequestSummary},
     curl::{from_command, to_command},
     interchange::{self, ExportFormat, ImportOptions, ParsedSpec, SpecFormat, TextEncoding},
     models::{BodyMode, Request},
     net::{ResponseData, execute},
     session::CollectionSession,
-    storage::{CollectionStore, StorageError},
+    storage::{CollectionStore, CollectionWrite, StorageError},
 };
 #[cfg(test)]
 use pakpos::{config::SPEC_IMPORT_MAX_BYTES, interchange::ImportSourceContext};
@@ -55,6 +56,7 @@ impl StoreTarget {
 pub enum WorkspaceEvent {
     CollectionsUpdated,
     CollectionOpened,
+    FolderCreated(Uuid),
     LayoutChanged,
     RequestActivated(Option<Arc<Request>>),
     ResponseUpdated,
@@ -132,6 +134,7 @@ struct LoadedRequestData {
 
 struct ImportedCollectionData {
     collection: CollectionSummary,
+    folders: Vec<FolderSummary>,
     summaries: Vec<RequestSummary>,
     first_request: Option<CollectionRequest>,
     format: SpecFormat,
@@ -216,6 +219,24 @@ impl WorkspaceStore {
         self.session
             .as_ref()
             .map_or(0, |session| session.request_items().count())
+    }
+
+    pub fn active_collection_folder_count(&self) -> usize {
+        self.session
+            .as_ref()
+            .map_or(0, CollectionSession::folder_count)
+    }
+
+    pub fn folder_name(&self, folder_id: Uuid) -> Option<&str> {
+        self.session
+            .as_ref()
+            .and_then(|session| session.folder_name(folder_id))
+    }
+
+    pub fn folder_request_count(&self, folder_id: Uuid) -> usize {
+        self.session
+            .as_ref()
+            .map_or(0, |session| session.folder_request_count(folder_id))
     }
 
     pub fn active_request_id(&self) -> Option<Uuid> {
@@ -470,12 +491,7 @@ impl WorkspaceStore {
             move |target| {
                 let mut store = target.open().map_err(|error| error.to_string())?;
                 store
-                    .save_collection(
-                        &worker_changes.summary,
-                        &worker_changes.changed_summaries,
-                        &worker_changes.changed_requests,
-                        &worker_changes.deleted_requests,
-                    )
+                    .save_collection(&worker_changes.summary, worker_changes.as_write())
                     .map_err(|error| error.to_string())
             },
             move |this, result, cx| {
@@ -529,7 +545,7 @@ impl WorkspaceStore {
             move |target| {
                 let mut store = target.open().map_err(|error| error.to_string())?;
                 store
-                    .save_collection(&worker_collection, &[], &[], &[])
+                    .save_collection(&worker_collection, CollectionWrite::default())
                     .map_err(|error| error.to_string())?;
                 store
                     .mark_collection_opened(worker_collection.id)
@@ -565,17 +581,20 @@ impl WorkspaceStore {
             cx,
             move |target| {
                 let mut store = target.open().map_err(|error| error.to_string())?;
+                let folders = store
+                    .list_folders(collection_id)
+                    .map_err(|error| error.to_string())?;
                 let summaries = store
                     .list_requests(collection_id)
                     .map_err(|error| error.to_string())?;
                 store
                     .mark_collection_opened(collection_id)
                     .map_err(|error| error.to_string())?;
-                Ok(summaries)
+                Ok((folders, summaries))
             },
             move |this, result, cx| match result {
-                Ok(summaries) => {
-                    let session = CollectionSession::from_requests(collection, summaries);
+                Ok((folders, summaries)) => {
+                    let session = CollectionSession::from_items(collection, folders, summaries);
                     let first_request = session.first_request();
                     this.session = Some(session);
                     this.bump_session_revision();
@@ -818,7 +837,190 @@ impl WorkspaceStore {
         );
     }
 
+    pub fn add_folder(&mut self, name: &str, cx: &mut Context<Self>) {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let Some(session) = self.session.as_mut() else {
+            Self::emit_toast("Create or select a collection first.", true, cx);
+            return;
+        };
+        let folder_id = session.add_folder(trimmed);
+        self.bump_session_revision();
+        cx.emit(WorkspaceEvent::FolderCreated(folder_id));
+        cx.notify();
+        self.request_autosave(cx);
+    }
+
+    pub fn rename_folder(&mut self, folder_id: Uuid, name: &str, cx: &mut Context<Self>) {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let changed = self
+            .session
+            .as_mut()
+            .is_some_and(|session| session.rename_folder(folder_id, trimmed));
+        if changed {
+            self.bump_session_revision();
+            cx.notify();
+            self.request_autosave(cx);
+        }
+    }
+
+    pub fn duplicate_folder(
+        &mut self,
+        folder_id: Uuid,
+        active_editor_request: Option<Request>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(request) = active_editor_request {
+            self.capture_active(request, cx);
+        }
+        let Some((collection_id, source_name, sources)) =
+            self.session.as_ref().and_then(|session| {
+                let name = session.folder_name(folder_id)?.to_owned();
+                Some((
+                    session.summary().id,
+                    name,
+                    session.folder_request_sources(folder_id),
+                ))
+            })
+        else {
+            return;
+        };
+
+        let unloaded_ids: Vec<Uuid> = sources
+            .iter()
+            .filter_map(|(summary, loaded)| loaded.is_none().then_some(summary.id))
+            .collect();
+
+        if unloaded_ids.is_empty() {
+            let children = sources
+                .into_iter()
+                .filter_map(|(summary, loaded)| Some((summary.name, loaded?)));
+            self.finish_duplicate_folder(&source_name, children, cx);
+            return;
+        }
+
+        if self.collection_op.is_some() {
+            Self::emit_toast(BUSY_COLLECTION_OP_MESSAGE, true, cx);
+            return;
+        }
+        cx.notify();
+
+        self.run_collection_op(
+            cx,
+            move |target| {
+                let store = target.open().map_err(|error| error.to_string())?;
+                let mut loaded = HashMap::with_capacity(unloaded_ids.len());
+                for request_id in unloaded_ids {
+                    let record = store
+                        .load_request(request_id)
+                        .map_err(|error| error.to_string())?;
+                    loaded.insert(request_id, record.request);
+                }
+                Ok(loaded)
+            },
+            move |this, result, cx| match result {
+                Ok(mut loaded_map) => {
+                    if this.active_collection_id() != Some(collection_id) {
+                        this.drain_pending_collection_work(cx);
+                        return;
+                    }
+                    let children: Vec<(String, Arc<Request>)> = sources
+                        .into_iter()
+                        .filter_map(|(summary, resident)| {
+                            let req = this
+                                .session
+                                .as_ref()
+                                .and_then(|session| session.shared_request(summary.id))
+                                .or(resident)
+                                .or_else(|| loaded_map.remove(&summary.id))?;
+                            Some((summary.name, req))
+                        })
+                        .collect();
+                    this.finish_duplicate_folder(&source_name, children, cx);
+                }
+                Err(error) => {
+                    Self::emit_toast(error, true, cx);
+                    cx.notify();
+                    this.drain_pending_collection_work(cx);
+                }
+            },
+        );
+    }
+
+    fn finish_duplicate_folder(
+        &mut self,
+        source_name: &str,
+        children: impl IntoIterator<Item = (String, Arc<Request>)>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        let new_folder_id = session.duplicate_folder(source_name, children);
+        self.bump_session_revision();
+        cx.emit(WorkspaceEvent::FolderCreated(new_folder_id));
+        cx.notify();
+        self.request_autosave(cx);
+    }
+
+    pub fn remove_folder(
+        &mut self,
+        folder_id: Uuid,
+        active_editor_request: Option<Request>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(request) = active_editor_request {
+            self.capture_active(request, cx);
+        }
+        let Some(removal) = self
+            .session
+            .as_mut()
+            .map(|session| session.remove_folder(folder_id))
+        else {
+            return;
+        };
+        if !removal.removed_folder {
+            return;
+        }
+        self.bump_session_revision();
+        if removal.removed_active {
+            self.set_active_response(None, cx);
+            let next_active = self.active_request_id();
+            if let Some(next_id) = next_active {
+                let loaded = self
+                    .session
+                    .as_ref()
+                    .and_then(|session| session.shared_request(next_id));
+                if loaded.is_some() {
+                    cx.emit(WorkspaceEvent::RequestActivated(loaded));
+                } else {
+                    cx.emit(WorkspaceEvent::RequestActivated(None));
+                    self.pending_transition = Some(PendingTransition::LoadRequest(next_id));
+                }
+            } else {
+                cx.emit(WorkspaceEvent::RequestActivated(None));
+            }
+        }
+        cx.notify();
+        self.request_autosave(cx);
+    }
+
+    #[cfg(test)]
     pub fn add_request(&mut self, active_editor_request: Option<Request>, cx: &mut Context<Self>) {
+        self.add_request_in_folder(None, active_editor_request, cx);
+    }
+
+    pub fn add_request_in_folder(
+        &mut self,
+        folder_id: Option<Uuid>,
+        active_editor_request: Option<Request>,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(request) = active_editor_request {
             self.capture_active(request, cx);
         }
@@ -826,13 +1028,30 @@ impl WorkspaceStore {
             Self::emit_toast("Create or select a collection first.", true, cx);
             return;
         };
-        let request_id = session.add_request();
+        let request_id = session.add_request_in_folder(folder_id);
         let request = session.shared_request(request_id);
         self.bump_session_revision();
         self.set_active_response(None, cx);
         cx.emit(WorkspaceEvent::RequestActivated(request));
         cx.notify();
         self.request_autosave(cx);
+    }
+
+    pub fn move_request_to_folder(
+        &mut self,
+        request_id: Uuid,
+        target_folder_id: Option<Uuid>,
+        cx: &mut Context<Self>,
+    ) {
+        let changed = self
+            .session
+            .as_mut()
+            .is_some_and(|session| session.move_request_to_folder(request_id, target_folder_id));
+        if changed {
+            self.bump_session_revision();
+            cx.notify();
+            self.request_autosave(cx);
+        }
     }
 
     pub fn duplicate_request(
@@ -1143,18 +1362,34 @@ impl WorkspaceStore {
             |this, result, cx| match result {
                 Ok(imported) => {
                     let count = imported.summaries.len();
+                    let folder_count = imported.folders.len();
                     let noun = if count == 1 { "request" } else { "requests" };
                     let format_label = imported.format.short_label();
-                    let mut toast = format!(
-                        "Imported ‘{}’ ({count} {noun}) from {format_label}.",
-                        imported.collection.name
-                    );
+                    let mut toast = if folder_count > 0 {
+                        let folder_noun = if folder_count == 1 {
+                            "folder"
+                        } else {
+                            "folders"
+                        };
+                        format!(
+                            "Imported ‘{}’ ({count} {noun}, {folder_count} {folder_noun}) from {format_label}.",
+                            imported.collection.name
+                        )
+                    } else {
+                        format!(
+                            "Imported ‘{}’ ({count} {noun}) from {format_label}.",
+                            imported.collection.name
+                        )
+                    };
                     if let Some(first_warning) = imported.warnings.first() {
                         toast.push(' ');
                         toast.push_str(first_warning);
                     }
-                    let mut session =
-                        CollectionSession::from_requests(imported.collection, imported.summaries);
+                    let mut session = CollectionSession::from_items(
+                        imported.collection,
+                        imported.folders,
+                        imported.summaries,
+                    );
                     let first_id = imported.first_request.as_ref().map(|req| req.summary.id);
                     if let Some(request) = imported.first_request {
                         session.apply_loaded_request(request);
@@ -1199,7 +1434,7 @@ impl WorkspaceStore {
             cx,
             move |target| {
                 let store = target.open().map_err(|error| error.to_string())?;
-                let (collection, requests) = store
+                let (collection, folders, requests) = store
                     .load_collection_for_export(collection_id)
                     .map_err(|error| error.to_string())?;
                 let directory = request
@@ -1208,6 +1443,7 @@ impl WorkspaceStore {
                     .unwrap_or_else(|| Path::new("."));
                 let outcome = interchange::export_collection(
                     &collection,
+                    &folders,
                     &requests,
                     request.format,
                     request.encoding,
@@ -1307,17 +1543,28 @@ fn import_collection_into_store(
     store
         .save_collection(
             &outcome.collection.summary,
-            &summaries,
-            &outcome.collection.requests,
-            &[],
+            CollectionWrite {
+                changed_folders: &outcome.collection.folders,
+                changed_requests: &outcome.collection.requests,
+                ..CollectionWrite::default()
+            },
         )
         .map_err(|error| error.to_string())?;
     store
         .mark_collection_opened(outcome.collection.summary.id)
         .map_err(|error| error.to_string())?;
-    let first_request = outcome.collection.requests.into_iter().next();
+    let first_id =
+        CollectionSession::first_request_in_tree_order(&outcome.collection.folders, &summaries);
+    let first_request = first_id.and_then(|id| {
+        outcome
+            .collection
+            .requests
+            .into_iter()
+            .find(|req| req.summary.id == id)
+    });
     Ok(ImportedCollectionData {
         collection: outcome.collection.summary,
+        folders: outcome.collection.folders,
         summaries,
         first_request,
         format: outcome.format,
@@ -1388,7 +1635,9 @@ mod tests {
     fn malformed_spec_import_preserves_existing_storage() {
         let mut store = CollectionStore::open_in_memory().unwrap();
         let existing = CollectionSummary::new("Existing");
-        store.save_collection(&existing, &[], &[], &[]).unwrap();
+        store
+            .save_collection(&existing, CollectionWrite::default())
+            .unwrap();
         let before = store.list_collections().unwrap();
 
         let bad_postman =
@@ -1458,8 +1707,11 @@ mod tests {
         let db_path = dir.path().join("pakpos.sqlite3");
         {
             let mut db = CollectionStore::open(&db_path).expect("seed test sqlite db");
-            db.save_collection(&CollectionSummary::new("Personal"), &[], &[], &[])
-                .expect("save seeded collection");
+            db.save_collection(
+                &CollectionSummary::new("Personal"),
+                CollectionWrite::default(),
+            )
+            .expect("save seeded collection");
         }
 
         let toasts: Rc<RefCell<Vec<(String, bool)>>> = Rc::new(RefCell::new(Vec::new()));
@@ -1535,9 +1787,11 @@ mod tests {
             let mut db = CollectionStore::open(&db_path).expect("seed test sqlite db");
             db.save_collection(
                 &collection,
-                &[first.summary.clone(), second.summary.clone()],
-                &[first, second],
-                &[],
+                CollectionWrite {
+                    changed_summaries: &[first.summary.clone(), second.summary.clone()],
+                    changed_requests: &[first, second],
+                    ..CollectionWrite::default()
+                },
             )
             .expect("save seeded requests");
         }

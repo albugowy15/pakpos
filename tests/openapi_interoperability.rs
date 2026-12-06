@@ -217,6 +217,7 @@ fn exported_openapi_30_and_31_validate_against_official_schemas_in_json_and_yaml
     ] {
         let exported = interchange::export_collection(
             &imported.collection.summary,
+            &imported.collection.folders,
             &imported.collection.requests,
             format,
             encoding,
@@ -336,6 +337,7 @@ fn duplicate_operations_warn_and_still_satisfy_official_openapi_schemas() {
     for format in [ExportFormat::OpenApi30, ExportFormat::OpenApi31] {
         let exported = interchange::export_collection(
             &collection,
+            &[],
             &requests,
             format,
             TextEncoding::Json,
@@ -441,6 +443,7 @@ async fn openapi_imported_and_round_tripped_requests_match_on_the_wire() {
     .expect("OpenAPI 3.1 YAML should import");
     let exported = interchange::export_collection(
         &imported.collection.summary,
+        &imported.collection.folders,
         &imported.collection.requests,
         ExportFormat::OpenApi31,
         TextEncoding::Yaml,
@@ -507,5 +510,111 @@ async fn openapi_imported_and_round_tripped_requests_match_on_the_wire() {
         assert!(wire.starts_with("POST /echo/form HTTP/1.1\r\n"));
         assert!(wire.contains("content-type: application/x-www-form-urlencoded\r\n"));
         assert!(wire.ends_with("name=Pakpos"));
+    }
+}
+
+#[test]
+fn tagged_swagger_and_openapi_specs_preserve_folders_and_validate_schemas() {
+    let swagger_yaml = r"
+swagger: '2.0'
+info:
+  title: Tagged Petstore
+  version: 1.0.0
+host: api.petstore.test
+schemes:
+  - https
+tags:
+  - name: Users
+  - name: Pets
+  - name: Unused
+paths:
+  /pets:
+    get:
+      tags: [Pets]
+      summary: List Pets
+      responses:
+        200:
+          description: OK
+  /users:
+    get:
+      tags: [Users]
+      summary: List Users
+      responses:
+        200:
+          description: OK
+  /status:
+    get:
+      summary: Health Check
+      responses:
+        200:
+          description: OK
+";
+
+    let parsed = interchange::inspect_spec(swagger_yaml, ImportSourceContext::Pasted)
+        .expect("tagged Swagger 2.0 should inspect");
+    assert_eq!(parsed.preview().folder_count, 2);
+    assert_eq!(parsed.preview().request_count, 3);
+
+    let imported = interchange::convert_parsed_spec(&parsed, &ImportOptions::default())
+        .expect("tagged Swagger 2.0 should import");
+    assert_eq!(
+        imported
+            .collection
+            .folders
+            .iter()
+            .map(|folder| folder.name.as_str())
+            .collect::<Vec<_>>(),
+        ["Users", "Pets"]
+    );
+
+    for (format, encoding) in [
+        (ExportFormat::OpenApi30, TextEncoding::Json),
+        (ExportFormat::OpenApi30, TextEncoding::Yaml),
+        (ExportFormat::OpenApi31, TextEncoding::Json),
+        (ExportFormat::OpenApi31, TextEncoding::Yaml),
+    ] {
+        let exported = interchange::export_collection(
+            &imported.collection.summary,
+            &imported.collection.folders,
+            &imported.collection.requests,
+            format,
+            encoding,
+            &fixture_directory(),
+        )
+        .expect("tagged export should succeed");
+        let (doc, _) =
+            interchange::parse_document(&exported.content).expect("exported doc should parse");
+        match format {
+            ExportFormat::OpenApi30 => assert_valid_openapi_30_schema(&doc),
+            ExportFormat::OpenApi31 => assert_valid_openapi_31_schema(&doc),
+            ExportFormat::PostmanV21 => unreachable!(),
+        }
+
+        let round_tripped = interchange::import_spec(
+            &exported.content,
+            ImportSourceContext::Pasted,
+            &ImportOptions::default(),
+        )
+        .expect("exported tagged spec should re-import");
+        assert_eq!(
+            round_tripped
+                .collection
+                .folders
+                .iter()
+                .map(|folder| folder.name.as_str())
+                .collect::<Vec<_>>(),
+            ["Users", "Pets"]
+        );
+        let users_id = round_tripped.collection.folders[0].id;
+        let pets_id = round_tripped.collection.folders[1].id;
+        let by_name: std::collections::HashMap<&str, Option<uuid::Uuid>> = round_tripped
+            .collection
+            .requests
+            .iter()
+            .map(|req| (req.summary.name.as_str(), req.summary.folder_id))
+            .collect();
+        assert_eq!(by_name["List Users"], Some(users_id));
+        assert_eq!(by_name["List Pets"], Some(pets_id));
+        assert_eq!(by_name["Health Check"], None);
     }
 }

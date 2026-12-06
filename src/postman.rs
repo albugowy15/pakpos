@@ -1,25 +1,28 @@
 //! Postman Collection v2.1 interoperability.
 //!
 //! The importer reads `serde_json::Value` because Pakpos intentionally supports
-//! only a narrow subset of Postman's much larger schema. Folders are flattened,
-//! unsupported methods are skipped, unsupported body modes become empty bodies,
-//! and Postman-only scripts, variables, authentication, and saved responses are
-//! discarded. The result is always the native flat collection model.
+//! only a narrow subset of Postman's much larger schema. Top-level folders are
+//! preserved as single-level folders while nested subfolders are flattened into
+//! their top-level ancestor folder, unsupported methods are skipped, unsupported
+//! body modes become empty bodies, and Postman-only scripts, variables,
+//! authentication, and saved responses are discarded.
 //!
-//! Export performs the inverse supported mapping and rebases multipart file
-//! paths relative to the destination when possible. Structural checks here keep
-//! production lightweight; the integration suite validates exports against the
-//! vendored official schema.
+//! Export performs the inverse supported mapping—emitting folder `item` groups
+//! followed by root requests—and rebases multipart file paths relative to the
+//! destination when possible. Structural checks here keep production
+//! lightweight; the integration suite validates exports against the vendored
+//! official schema.
 
-use std::path::Path;
+use std::{collections::HashMap, path::Path};
 
 use percent_encoding::percent_decode_str;
 use serde_json::{Map, Value, json};
 use thiserror::Error;
 use url::Url;
+use uuid::Uuid;
 
 use crate::{
-    collections::{CollectionRequest, CollectionSummary},
+    collections::{CollectionRequest, CollectionSummary, FolderSummary},
     config::POSTMAN_COLLECTION_SCHEMA,
     models::{
         KeyValue, MultipartField, MultipartValue, Request, RequestBody, parse_supported_method,
@@ -27,12 +30,14 @@ use crate::{
     },
 };
 
-/// A Pakpos collection and its ordered requests produced by an importer.
+/// A Pakpos collection, its single-level folders, and its ordered requests produced by an importer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImportedCollection {
     /// Collection metadata.
     pub summary: CollectionSummary,
-    /// Flattened, ordered requests belonging to the collection.
+    /// Ordered single-level folders belonging to the collection.
+    pub folders: Vec<FolderSummary>,
+    /// Ordered requests belonging to the collection (either at root or inside a folder).
     pub requests: Vec<CollectionRequest>,
 }
 
@@ -50,20 +55,22 @@ impl PostmanError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PostmanInspection {
     pub name: String,
+    pub folder_count: usize,
     pub request_count: usize,
     pub skipped_method_count: usize,
 }
 
-/// Converts a Postman v2.1 collection into Pakpos's flat collection model.
+/// Converts a Postman v2.1 collection into Pakpos's single-level folder collection model.
 ///
-/// Folder nodes are traversed only to find request leaves. Unsupported methods
-/// are skipped, while unsupported body modes are imported as an empty body.
-/// Postman-only behavior and unknown fields are intentionally discarded.
+/// Top-level folder nodes become [`FolderSummary`] entries; nested subfolders are
+/// flattened into their top-level ancestor folder. Unsupported methods are skipped,
+/// while unsupported body modes are imported as an empty body. Postman-only behavior
+/// and unknown fields are intentionally discarded.
 ///
 /// # Errors
 ///
 /// Returns [`PostmanError`] if `source` is invalid JSON, does not match the
-/// Postman Collection v2.1 structure, or exceeds request count limits.
+/// Postman Collection v2.1 structure, or exceeds folder/request count limits.
 pub fn import_collection(
     source: &str,
     source_directory: &Path,
@@ -75,11 +82,23 @@ pub fn import_collection(
 
 pub(crate) fn inspect_value(root: &Value) -> Result<PostmanInspection, PostmanError> {
     let (name, items) = parse_postman_header(root)?;
+    let mut folder_count = 0usize;
     let mut request_count = 0usize;
     let mut skipped_method_count = 0usize;
-    count_items(items, &mut request_count, &mut skipped_method_count);
+    for item in items {
+        let Some(item) = item.as_object() else {
+            continue;
+        };
+        if let Some(request) = item.get("request") {
+            count_request_method(request, &mut request_count, &mut skipped_method_count);
+        } else if let Some(children) = item.get("item").and_then(Value::as_array) {
+            folder_count += 1;
+            count_nested_items(children, &mut request_count, &mut skipped_method_count);
+        }
+    }
     Ok(PostmanInspection {
         name: name.to_owned(),
+        folder_count,
         request_count,
         skipped_method_count,
     })
@@ -99,9 +118,48 @@ pub(crate) fn import_value(
     let summary = CollectionSummary::new(collection_name);
     let mut imported = ImportedCollection {
         summary,
+        folders: Vec::new(),
         requests: Vec::new(),
     };
-    flatten_items(items, source_directory, &mut imported)?;
+    let mut root_position = 0u32;
+    for item in items {
+        let Some(item) = item.as_object() else {
+            continue;
+        };
+        if let Some(request) = item.get("request") {
+            if let Some(request) = import_request(
+                item,
+                request,
+                source_directory,
+                imported.summary.id,
+                None,
+                &mut root_position,
+            )? {
+                imported.requests.push(request);
+            }
+        } else if let Some(children) = item.get("item").and_then(Value::as_array) {
+            let folder_name = item
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .unwrap_or("Folder");
+            let folder_position = u32::try_from(imported.folders.len()).map_err(|_| {
+                PostmanError::new("The Postman collection contains too many folders.")
+            })?;
+            let folder = FolderSummary::new(imported.summary.id, folder_name, folder_position);
+            let folder_id = folder.id;
+            imported.folders.push(folder);
+            let mut folder_request_position = 0u32;
+            flatten_folder_items(
+                children,
+                source_directory,
+                folder_id,
+                &mut folder_request_position,
+                &mut imported,
+            )?;
+        }
+    }
     Ok(imported)
 }
 
@@ -134,33 +192,48 @@ fn parse_postman_header(root: &Value) -> Result<(&str, &[Value]), PostmanError> 
     Ok((name, items))
 }
 
-fn count_items(items: &[Value], request_count: &mut usize, skipped_method_count: &mut usize) {
+fn count_request_method(
+    request: &Value,
+    request_count: &mut usize,
+    skipped_method_count: &mut usize,
+) {
+    if let Some(method) = request
+        .as_object()
+        .and_then(|req| req.get("method"))
+        .and_then(Value::as_str)
+    {
+        if parse_supported_method(method).is_ok() {
+            *request_count += 1;
+        } else {
+            *skipped_method_count += 1;
+        }
+    }
+}
+
+fn count_nested_items(
+    items: &[Value],
+    request_count: &mut usize,
+    skipped_method_count: &mut usize,
+) {
     for item in items {
         let Some(item) = item.as_object() else {
             continue;
         };
         if let Some(request) = item.get("request") {
-            if let Some(method) = request
-                .as_object()
-                .and_then(|req| req.get("method"))
-                .and_then(Value::as_str)
-            {
-                if parse_supported_method(method).is_ok() {
-                    *request_count += 1;
-                } else {
-                    *skipped_method_count += 1;
-                }
-            }
+            count_request_method(request, request_count, skipped_method_count);
         } else if let Some(children) = item.get("item").and_then(Value::as_array) {
-            count_items(children, request_count, skipped_method_count);
+            count_nested_items(children, request_count, skipped_method_count);
         }
     }
 }
 
-/// Serializes a Pakpos collection and its requests as Postman Collection v2.1 JSON.
+/// Serializes a Pakpos collection, its single-level folders, and its requests as
+/// Postman Collection v2.1 JSON.
 ///
-/// Multipart file paths are rebased relative to `destination_directory` when
-/// possible so exported files remain portable across machines.
+/// Folders are emitted first in `(position, id)` order as Postman `item` groups,
+/// followed by root requests in `(position, id)` order. Multipart file paths are
+/// rebased relative to `destination_directory` when possible so exported files
+/// remain portable across machines.
 ///
 /// # Errors
 ///
@@ -173,18 +246,53 @@ fn count_items(items: &[Value], request_count: &mut usize, skipped_method_count:
 /// use pakpos::{collections::CollectionSummary, postman::export_collection};
 ///
 /// let summary = CollectionSummary::new("Demo");
-/// let json = export_collection(&summary, &[], Path::new(".")).unwrap();
+/// let json = export_collection(&summary, &[], &[], Path::new(".")).unwrap();
 /// assert!(json.contains("\"name\": \"Demo\""));
 /// ```
 pub fn export_collection(
     collection: &CollectionSummary,
+    folders: &[FolderSummary],
     requests: &[CollectionRequest],
     destination_directory: &Path,
 ) -> Result<String, PostmanError> {
-    let items = requests
+    let mut sorted_folders: Vec<&FolderSummary> = folders.iter().collect();
+    sorted_folders.sort_unstable_by_key(|folder| (folder.position, folder.id));
+
+    let mut requests_by_folder: HashMap<Uuid, Vec<&CollectionRequest>> = sorted_folders
         .iter()
-        .map(|request| export_request(request, destination_directory))
-        .collect::<Vec<_>>();
+        .map(|folder| (folder.id, Vec::new()))
+        .collect();
+    let mut root_requests: Vec<&CollectionRequest> = Vec::new();
+    for request in requests {
+        if let Some(folder_id) = request.summary.folder_id
+            && let Some(bucket) = requests_by_folder.get_mut(&folder_id)
+        {
+            bucket.push(request);
+        } else {
+            root_requests.push(request);
+        }
+    }
+
+    let mut items = Vec::with_capacity(sorted_folders.len() + root_requests.len());
+    for folder in sorted_folders {
+        let mut folder_requests = requests_by_folder.remove(&folder.id).unwrap_or_default();
+        folder_requests
+            .sort_unstable_by_key(|request| (request.summary.position, request.summary.id));
+        let children = folder_requests
+            .into_iter()
+            .map(|request| export_request(request, destination_directory))
+            .collect::<Vec<_>>();
+        items.push(json!({
+            "name": folder.name,
+            "item": children,
+        }));
+    }
+
+    root_requests.sort_unstable_by_key(|request| (request.summary.position, request.summary.id));
+    for request in root_requests {
+        items.push(export_request(request, destination_directory));
+    }
+
     serde_json::to_string_pretty(&json!({
         "info": {
             "name": collection.name,
@@ -202,23 +310,38 @@ fn is_v21_schema(schema: &str) -> bool {
             .ends_with("/collection/v2.1.0/collection.json")
 }
 
-fn flatten_items(
+fn flatten_folder_items(
     items: &[Value],
     source_directory: &Path,
+    folder_id: Uuid,
+    position_counter: &mut u32,
     imported: &mut ImportedCollection,
 ) -> Result<(), PostmanError> {
-    // Folder identity has no native representation. Depth-first traversal keeps
-    // Postman's visible request order while producing one flat request list.
+    // Pakpos models single-level folders. Depth-first traversal flattens nested
+    // Postman subfolders into their top-level ancestor folder in visible order.
     for item in items {
         let Some(item) = item.as_object() else {
             continue;
         };
         if let Some(request) = item.get("request") {
-            if let Some(request) = import_request(item, request, source_directory, imported)? {
+            if let Some(request) = import_request(
+                item,
+                request,
+                source_directory,
+                imported.summary.id,
+                Some(folder_id),
+                position_counter,
+            )? {
                 imported.requests.push(request);
             }
         } else if let Some(children) = item.get("item").and_then(Value::as_array) {
-            flatten_items(children, source_directory, imported)?;
+            flatten_folder_items(
+                children,
+                source_directory,
+                folder_id,
+                position_counter,
+                imported,
+            )?;
         }
     }
     Ok(())
@@ -228,7 +351,9 @@ fn import_request(
     item: &Map<String, Value>,
     value: &Value,
     source_directory: &Path,
-    imported: &ImportedCollection,
+    collection_id: Uuid,
+    folder_id: Option<Uuid>,
+    position_counter: &mut u32,
 ) -> Result<Option<CollectionRequest>, PostmanError> {
     let Some(request) = value.as_object() else {
         return Ok(None);
@@ -256,21 +381,26 @@ fn import_request(
         .map(str::trim)
         .filter(|name| !name.is_empty())
         .unwrap_or("HTTP Request");
-    let position = u32::try_from(imported.requests.len())
-        .map_err(|_| PostmanError::new("The Postman collection contains too many requests."))?;
+    let position = *position_counter;
+    *position_counter = position
+        .checked_add(1)
+        .ok_or_else(|| PostmanError::new("The Postman collection contains too many requests."))?;
 
-    Ok(Some(CollectionRequest::new(
-        imported.summary.id,
-        name,
-        position,
-        Request {
-            method,
-            url,
-            params,
-            headers,
-            body,
-        },
-    )))
+    Ok(Some(
+        CollectionRequest::new(
+            collection_id,
+            name,
+            position,
+            Request {
+                method,
+                url,
+                params,
+                headers,
+                body,
+            },
+        )
+        .with_folder(folder_id),
+    ))
 }
 
 fn import_url_and_params(value: &Value) -> Result<(String, Vec<KeyValue>), PostmanError> {
@@ -673,41 +803,89 @@ mod tests {
     use crate::models::Method;
 
     #[test]
-    fn imports_nested_folders_as_one_flat_request_list() {
+    fn preserves_top_level_folders_flattens_nested_subfolders_and_round_trips() {
         let source = format!(
             r#"{{
                 "info": {{"name": "Example", "schema": "{POSTMAN_COLLECTION_SCHEMA}"}},
                 "item": [
-                    {{"name": "First folder", "item": [
+                    {{"name": "Auth", "item": [
                         {{"name": "First", "request": {{"method": "GET", "url": "https://example.com/first"}}}},
-                        {{"name": "Nested", "item": [
+                        {{"name": "OAuth", "item": [
                             {{"name": "Second", "request": {{"method": "POST", "url": "https://example.com/second"}}}}
                         ]}}
                     ]}},
+                    {{"name": "Empty", "item": []}},
                     {{"name": "Third", "request": {{"method": "DELETE", "url": "https://example.com/third"}}}}
                 ]
             }}"#
         );
 
+        let root: Value = serde_json::from_str(&source).unwrap();
+        let inspection = inspect_value(&root).unwrap();
+        assert_eq!(inspection.folder_count, 2);
+        assert_eq!(inspection.request_count, 3);
+
         let imported = import_collection(&source, Path::new("/tmp/source")).unwrap();
 
         assert_eq!(imported.summary.name, "Example");
+        assert_eq!(imported.folders.len(), 2);
+        assert_eq!(imported.folders[0].name, "Auth");
+        assert_eq!(imported.folders[0].position, 0);
+        assert_eq!(imported.folders[1].name, "Empty");
+        assert_eq!(imported.folders[1].position, 1);
+
+        let auth_id = imported.folders[0].id;
         assert_eq!(
             imported
                 .requests
                 .iter()
-                .map(|request| request.summary.name.as_str())
+                .map(|request| (
+                    request.summary.name.as_str(),
+                    request.summary.folder_id,
+                    request.summary.position,
+                ))
                 .collect::<Vec<_>>(),
-            ["First", "Second", "Third"]
+            [
+                ("First", Some(auth_id), 0),
+                ("Second", Some(auth_id), 1),
+                ("Third", None, 0),
+            ]
+        );
+
+        let exported = export_collection(
+            &imported.summary,
+            &imported.folders,
+            &imported.requests,
+            Path::new("/tmp/source"),
+        )
+        .unwrap();
+        let exported_value: Value = serde_json::from_str(&exported).unwrap();
+        assert_eq!(exported_value["item"][0]["name"], "Auth");
+        assert_eq!(exported_value["item"][0]["item"][0]["name"], "First");
+        assert_eq!(exported_value["item"][0]["item"][1]["name"], "Second");
+        assert_eq!(exported_value["item"][1]["name"], "Empty");
+        assert_eq!(exported_value["item"][1]["item"], json!([]));
+        assert_eq!(exported_value["item"][2]["name"], "Third");
+
+        let round_tripped = import_collection(&exported, Path::new("/tmp/source")).unwrap();
+        assert_eq!(
+            round_tripped
+                .folders
+                .iter()
+                .map(|folder| folder.name.as_str())
+                .collect::<Vec<_>>(),
+            ["Auth", "Empty"]
+        );
+        assert_eq!(round_tripped.requests.len(), 3);
+        assert_eq!(
+            round_tripped.requests[0].summary.folder_id,
+            Some(round_tripped.folders[0].id)
         );
         assert_eq!(
-            imported
-                .requests
-                .iter()
-                .map(|request| request.summary.position)
-                .collect::<Vec<_>>(),
-            [0, 1, 2]
+            round_tripped.requests[1].summary.folder_id,
+            Some(round_tripped.folders[0].id)
         );
+        assert_eq!(round_tripped.requests[2].summary.folder_id, None);
     }
 
     #[test]
@@ -854,8 +1032,13 @@ mod tests {
             RequestBody::Xml("<message>hello</message>".to_owned())
         );
 
-        let exported =
-            export_collection(&imported.summary, &imported.requests, Path::new("/tmp")).unwrap();
+        let exported = export_collection(
+            &imported.summary,
+            &imported.folders,
+            &imported.requests,
+            Path::new("/tmp"),
+        )
+        .unwrap();
         let round_trip = import_collection(&exported, Path::new("/tmp")).unwrap();
         assert_eq!(round_trip.requests[0].request, imported.requests[0].request);
         assert_eq!(round_trip.requests[1].request, imported.requests[1].request);
@@ -893,7 +1076,8 @@ mod tests {
             }),
         )];
 
-        let exported = export_collection(&collection, &requests, Path::new("/exports")).unwrap();
+        let exported =
+            export_collection(&collection, &[], &requests, Path::new("/exports")).unwrap();
         let value: Value = serde_json::from_str(&exported).unwrap();
         assert!(value["item"][0].get("item").is_none());
         assert_eq!(

@@ -1,6 +1,7 @@
 //! Persistent collection domain values shared across application and storage.
 //!
-//! [`CollectionSummary`] identifies a collection, [`RequestSummary`] carries the
+//! [`CollectionSummary`] identifies a collection, [`FolderSummary`] identifies a
+//! single-level folder inside a collection, [`RequestSummary`] carries the
 //! lightweight metadata needed by the sidebar, and [`CollectionRequest`] pairs a
 //! summary with lazily loaded request details. UUIDs, rather than display names or
 //! list positions, are the stable identities.
@@ -44,16 +45,55 @@ impl CollectionSummary {
     }
 }
 
-/// Lightweight metadata for a request belonging directly to a collection.
+/// Lightweight metadata for a single-level folder belonging to a collection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FolderSummary {
+    /// Stable folder UUID.
+    pub id: Uuid,
+    /// Owning collection UUID.
+    pub collection_id: Uuid,
+    /// User-visible folder name in the sidebar.
+    pub name: String,
+    /// Zero-based ordering index within the collection.
+    pub position: u32,
+}
+
+impl FolderSummary {
+    /// Creates lightweight metadata for a new folder with a fresh v4 UUID.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use pakpos::collections::{CollectionSummary, FolderSummary};
+    ///
+    /// let collection = CollectionSummary::new("Payments API");
+    /// let folder = FolderSummary::new(collection.id, "Auth", 0);
+    /// assert_eq!(folder.collection_id, collection.id);
+    /// assert_eq!(folder.name, "Auth");
+    /// ```
+    #[must_use]
+    pub fn new(collection_id: Uuid, name: impl Into<String>, position: u32) -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            collection_id,
+            name: name.into(),
+            position,
+        }
+    }
+}
+
+/// Lightweight metadata for a request belonging to a collection.
 #[derive(Debug, Clone)]
 pub struct RequestSummary {
     /// Stable request UUID.
     pub id: Uuid,
     /// Owning collection UUID.
     pub collection_id: Uuid,
+    /// Optional owning folder UUID within the same collection.
+    pub folder_id: Option<Uuid>,
     /// User-visible request title in the sidebar.
     pub name: String,
-    /// Zero-based ordering index within the collection.
+    /// Zero-based ordering index within the collection root or owning folder.
     pub position: u32,
     /// Request method metadata used by the sidebar without loading request bodies.
     pub method: Method,
@@ -63,6 +103,7 @@ impl PartialEq for RequestSummary {
     fn eq(&self, other: &Self) -> bool {
         self.id == other.id
             && self.collection_id == other.collection_id
+            && self.folder_id == other.folder_id
             && self.name == other.name
             && self.position == other.position
     }
@@ -71,7 +112,7 @@ impl PartialEq for RequestSummary {
 impl Eq for RequestSummary {}
 
 impl RequestSummary {
-    /// Creates lightweight metadata for a new request with a fresh v4 UUID.
+    /// Creates lightweight metadata for a new root request with a fresh v4 UUID.
     #[must_use]
     pub fn new(
         collection_id: Uuid,
@@ -82,10 +123,18 @@ impl RequestSummary {
         Self {
             id: Uuid::new_v4(),
             collection_id,
+            folder_id: None,
             name: name.into(),
             position,
             method,
         }
+    }
+
+    /// Assigns an optional folder membership to this request summary.
+    #[must_use]
+    pub const fn with_folder(mut self, folder_id: Option<Uuid>) -> Self {
+        self.folder_id = folder_id;
+        self
     }
 }
 
@@ -99,7 +148,7 @@ pub struct CollectionRequest {
 }
 
 impl CollectionRequest {
-    /// Creates a new request entry whose summary caches `request.method`.
+    /// Creates a new root request entry whose summary caches `request.method`.
     #[must_use]
     pub fn new(
         collection_id: Uuid,
@@ -113,5 +162,12 @@ impl CollectionRequest {
             summary: RequestSummary::new(collection_id, name, position, method),
             request,
         }
+    }
+
+    /// Assigns an optional folder membership to this collection request.
+    #[must_use]
+    pub const fn with_folder(mut self, folder_id: Option<Uuid>) -> Self {
+        self.summary.folder_id = folder_id;
+        self
     }
 }

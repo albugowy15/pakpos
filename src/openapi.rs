@@ -1,9 +1,10 @@
 //! Swagger 2.0 and OpenAPI 3.0 / 3.1 interoperability.
 //!
 //! Converts Swagger 2.0 and OpenAPI 3.0.x / 3.1.x specifications (parsed into
-//! order-preserving `serde_json::Value` trees) into Pakpos's native flat
-//! collection model, and exports native collections to schema-valid OpenAPI
-//! 3.0.3 or 3.1.0 documents.
+//! order-preserving `serde_json::Value` trees) into Pakpos's single-level folder
+//! collection model (mapping operation `tags` into folders), and exports native
+//! collections (with folder tags) to schema-valid OpenAPI 3.0.3 or 3.1.0
+//! documents.
 //!
 //! Only local JSON Pointer `$ref` references (`#/...`) are resolved; external
 //! file or network `$ref`s are never fetched automatically.
@@ -18,9 +19,10 @@ use percent_encoding::{AsciiSet, CONTROLS, percent_decode_str, utf8_percent_enco
 use serde_json::{Map, Number, Value, json};
 use thiserror::Error;
 use url::Url;
+use uuid::Uuid;
 
 use crate::{
-    collections::{CollectionRequest, CollectionSummary},
+    collections::{CollectionRequest, CollectionSummary, FolderSummary},
     config::{OPENAPI_3_0_VERSION, OPENAPI_3_1_VERSION, SPEC_SCHEMA_MAX_DEPTH},
     models::{
         KeyValue, Method, MultipartField, MultipartValue, Request, RequestBody,
@@ -117,6 +119,8 @@ pub struct OpenApiInspection {
     pub raw_version: String,
     /// Specification title from `info.title`.
     pub title: String,
+    /// Number of single-level folders derived from unique primary operation tags.
+    pub folder_count: usize,
     /// Number of operations using HTTP methods supported by Pakpos.
     pub request_count: usize,
     /// Number of operations skipped due to unsupported HTTP methods.
@@ -235,6 +239,7 @@ pub fn inspect_document(
     let (servers, default_base_url, missing_server) = extract_servers(object, version, origin_url);
 
     let mut request_count = 0usize;
+    let mut used_tags: HashSet<&str> = HashSet::new();
     let mut skipped_methods: Vec<String> = Vec::new();
     let mut external_ref_count = 0usize;
 
@@ -245,11 +250,16 @@ pub fn inspect_document(
                 continue;
             };
             for (key, value) in path_item {
-                if !value.is_object() {
+                let Some(operation) = value.as_object() else {
                     continue;
-                }
+                };
                 match classify_path_method(key) {
-                    PathMethodKind::Supported(_) => request_count += 1,
+                    PathMethodKind::Supported(_) => {
+                        request_count += 1;
+                        if let Some(tag) = extract_primary_tag(operation) {
+                            used_tags.insert(tag);
+                        }
+                    }
                     PathMethodKind::Unsupported(upper) => skipped_methods.push(upper),
                     PathMethodKind::NotAMethod => {}
                 }
@@ -277,6 +287,7 @@ pub fn inspect_document(
         version,
         raw_version,
         title,
+        folder_count: used_tags.len(),
         request_count,
         skipped_method_count: skipped_methods.len(),
         servers,
@@ -285,14 +296,14 @@ pub fn inspect_document(
     })
 }
 
-/// Converts a parsed Swagger 2.0 or OpenAPI 3.0/3.1 document into Pakpos's flat
-/// collection model.
+/// Converts a parsed Swagger 2.0 or OpenAPI 3.0/3.1 document into Pakpos's
+/// single-level folder collection model.
 ///
 /// # Errors
 ///
 /// Returns [`OpenApiError`] if the document is not a supported Swagger/OpenAPI
 /// specification, lacks required root metadata, or exceeds the maximum number
-/// of operations.
+/// of folders or operations.
 pub fn import_document(
     root: &Value,
     origin_url: Option<&Url>,
@@ -321,7 +332,7 @@ pub fn import_document(
         .filter(|url| !url.is_empty());
 
     let summary = CollectionSummary::new(collection_name);
-    let mut requests = Vec::new();
+    let mut imported_ops: Vec<(Option<&str>, CollectionRequest)> = Vec::new();
     let mut skipped_methods: Vec<String> = Vec::new();
     let mut external_ref_count = 0usize;
 
@@ -351,12 +362,14 @@ pub fn import_document(
                 &import_ctx,
                 path_template,
                 path_item,
-                &mut requests,
+                &mut imported_ops,
                 &mut skipped_methods,
                 &mut external_ref_count,
             )?;
         }
     }
+
+    let (folders, requests) = assign_tag_folders(summary.id, object, imported_ops)?;
 
     let mut warnings = Vec::new();
     if missing_server && user_base_url.is_none() {
@@ -372,14 +385,91 @@ pub fn import_document(
     }
 
     Ok(OpenApiImportResult {
-        collection: ImportedCollection { summary, requests },
+        collection: ImportedCollection {
+            summary,
+            folders,
+            requests,
+        },
         warnings,
     })
 }
 
+fn assign_tag_folders<'a>(
+    collection_id: Uuid,
+    root: &'a Map<String, Value>,
+    imported_ops: Vec<(Option<&'a str>, CollectionRequest)>,
+) -> Result<(Vec<FolderSummary>, Vec<CollectionRequest>), OpenApiError> {
+    let used_tags: HashSet<&'a str> = imported_ops.iter().filter_map(|(tag, _)| *tag).collect();
+
+    let mut ordered_tags: Vec<&'a str> = Vec::with_capacity(used_tags.len());
+    let mut seen_tags: HashSet<&'a str> = HashSet::with_capacity(used_tags.len());
+
+    // 1. Respect top-level `tags` declaration order first.
+    if let Some(root_tags) = root.get("tags").and_then(Value::as_array) {
+        for tag_obj in root_tags {
+            let Some(name) = tag_obj
+                .as_object()
+                .and_then(|obj| obj.get("name"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+            else {
+                continue;
+            };
+            if used_tags.contains(name) && seen_tags.insert(name) {
+                ordered_tags.push(name);
+            }
+        }
+    }
+
+    // 2. Append any remaining tags in first-appearance order across `paths`.
+    for (tag, _) in &imported_ops {
+        if let Some(tag) = *tag
+            && seen_tags.insert(tag)
+        {
+            ordered_tags.push(tag);
+        }
+    }
+
+    let mut folders = Vec::with_capacity(ordered_tags.len());
+    let mut tag_to_folder_id: HashMap<&'a str, Uuid> = HashMap::with_capacity(ordered_tags.len());
+    for (index, tag_name) in ordered_tags.into_iter().enumerate() {
+        let position = u32::try_from(index)
+            .map_err(|_| OpenApiError::new("The specification contains too many tags."))?;
+        let folder = FolderSummary::new(collection_id, tag_name, position);
+        tag_to_folder_id.insert(tag_name, folder.id);
+        folders.push(folder);
+    }
+
+    let mut root_position = 0u32;
+    let mut folder_positions: HashMap<Uuid, u32> = HashMap::with_capacity(folders.len());
+    let mut requests = Vec::with_capacity(imported_ops.len());
+    for (tag, mut request) in imported_ops {
+        if let Some(folder_id) = tag.and_then(|tag| tag_to_folder_id.get(tag).copied()) {
+            let counter = folder_positions.entry(folder_id).or_insert(0);
+            let position = *counter;
+            *counter = position.checked_add(1).ok_or_else(|| {
+                OpenApiError::new("The specification contains too many operations.")
+            })?;
+            request.summary.folder_id = Some(folder_id);
+            request.summary.position = position;
+        } else {
+            let position = root_position;
+            root_position = position.checked_add(1).ok_or_else(|| {
+                OpenApiError::new("The specification contains too many operations.")
+            })?;
+            request.summary.folder_id = None;
+            request.summary.position = position;
+        }
+        requests.push(request);
+    }
+
+    Ok((folders, requests))
+}
+
 struct ImportContext<'a> {
     root: &'a Value,
-    collection_id: uuid::Uuid,
+    collection_id: Uuid,
     version: OpenApiVersion,
     origin_url: Option<&'a Url>,
     user_base_url: Option<&'a str>,
@@ -398,7 +488,7 @@ fn import_path_item<'a>(
     ctx: &ImportContext<'a>,
     path_template: &'a str,
     path_item: &'a Map<String, Value>,
-    requests: &mut Vec<CollectionRequest>,
+    imported_ops: &mut Vec<(Option<&'a str>, CollectionRequest)>,
     skipped_methods: &mut Vec<String>,
     external_ref_count: &mut usize,
 ) -> Result<(), OpenApiError> {
@@ -425,17 +515,11 @@ fn import_path_item<'a>(
             PathMethodKind::NotAMethod => continue,
         };
 
-        let position = u32::try_from(requests.len())
+        u32::try_from(imported_ops.len())
             .map_err(|_| OpenApiError::new("The specification contains too many operations."))?;
-        let built = import_operation(
-            ctx,
-            &path_ctx,
-            position,
-            method,
-            operation,
-            external_ref_count,
-        );
-        requests.push(built);
+        let primary_tag = extract_primary_tag(operation);
+        let built = import_operation(ctx, &path_ctx, method, operation, external_ref_count);
+        imported_ops.push((primary_tag, built));
     }
     Ok(())
 }
@@ -443,7 +527,6 @@ fn import_path_item<'a>(
 fn import_operation<'a>(
     ctx: &ImportContext<'a>,
     path: &PathItemContext<'a>,
-    position: u32,
     method: Method,
     operation: &'a Map<String, Value>,
     external_ref_count: &mut usize,
@@ -509,7 +592,7 @@ fn import_operation<'a>(
     CollectionRequest::new(
         ctx.collection_id,
         name,
-        position,
+        0,
         Request {
             method,
             url,
@@ -580,17 +663,25 @@ fn apply_operation_parameters<'a>(
     (rendered_path, params, headers)
 }
 
-/// Exports a Pakpos collection into a schema-valid OpenAPI 3.0.3 or 3.1.0
-/// document (returned as an insertion-order-preserving `serde_json::Value`).
+/// Exports a Pakpos collection and its folders into a schema-valid OpenAPI
+/// 3.0.3 or 3.1.0 document (returned as an insertion-order-preserving
+/// `serde_json::Value`).
 #[must_use]
 pub fn export_document(
     collection: &CollectionSummary,
+    folders: &[FolderSummary],
     requests: &[CollectionRequest],
     version: OpenApiExportVersion,
 ) -> OpenApiExportDocument {
     let mut warnings = Vec::new();
     let mut origins: Vec<String> = Vec::new();
     let mut parsed_urls: Vec<ParsedExportUrl> = Vec::with_capacity(requests.len());
+
+    let folder_names: HashMap<Uuid, &str> = folders
+        .iter()
+        .map(|folder| (folder.id, folder.name.as_str()))
+        .collect();
+    let mut used_folder_ids: HashSet<Uuid> = HashSet::new();
 
     for request in requests {
         let parsed = parse_url_for_export(&request.request.url);
@@ -624,8 +715,18 @@ pub fn export_document(
             continue;
         }
 
-        let operation =
-            build_export_operation(request, &parsed_url, primary_origin.as_deref(), version);
+        let folder_name = request.summary.folder_id.and_then(|folder_id| {
+            let name = folder_names.get(&folder_id).copied()?;
+            used_folder_ids.insert(folder_id);
+            Some(name)
+        });
+        let operation = build_export_operation(
+            request,
+            folder_name,
+            &parsed_url,
+            primary_origin.as_deref(),
+            version,
+        );
         path_object.insert(method_key, Value::Object(operation));
     }
 
@@ -648,6 +749,22 @@ pub fn export_document(
             .collect();
         root.insert("servers".to_owned(), Value::Array(server_values));
     }
+    if !used_folder_ids.is_empty() {
+        let mut sorted_folders: Vec<&FolderSummary> = folders
+            .iter()
+            .filter(|folder| used_folder_ids.contains(&folder.id))
+            .collect();
+        sorted_folders.sort_unstable_by_key(|folder| (folder.position, folder.id));
+        let mut seen_tag_names: HashSet<&str> = HashSet::with_capacity(sorted_folders.len());
+        let tag_values: Vec<Value> = sorted_folders
+            .into_iter()
+            .filter(|folder| seen_tag_names.insert(folder.name.as_str()))
+            .map(|folder| json!({ "name": folder.name }))
+            .collect();
+        if !tag_values.is_empty() {
+            root.insert("tags".to_owned(), Value::Array(tag_values));
+        }
+    }
     root.insert("paths".to_owned(), Value::Object(paths));
 
     OpenApiExportDocument {
@@ -658,11 +775,15 @@ pub fn export_document(
 
 fn build_export_operation(
     request: &CollectionRequest,
+    folder_name: Option<&str>,
     parsed_url: &ParsedExportUrl,
     primary_origin: Option<&str>,
     version: OpenApiExportVersion,
 ) -> Map<String, Value> {
     let mut operation = Map::new();
+    if let Some(tag_name) = folder_name {
+        operation.insert("tags".to_owned(), json!([tag_name]));
+    }
     operation.insert(
         "summary".to_owned(),
         Value::String(request.summary.name.clone()),
@@ -719,6 +840,16 @@ fn build_export_operation(
 // ---------------------------------------------------------------------------
 // Internal helpers: inspection & metadata
 // ---------------------------------------------------------------------------
+
+fn extract_primary_tag(operation: &Map<String, Value>) -> Option<&str> {
+    operation
+        .get("tags")
+        .and_then(Value::as_array)?
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .find(|tag| !tag.is_empty())
+}
 
 enum PathMethodKind {
     Supported(Method),
@@ -2866,7 +2997,7 @@ mod tests {
         let collection = CollectionSummary::new("Orders API");
         let requests = sample_orders_requests(collection.id);
 
-        let exported = export_document(&collection, &requests, OpenApiExportVersion::V31);
+        let exported = export_document(&collection, &[], &requests, OpenApiExportVersion::V31);
         assert_eq!(exported.warnings.len(), 1);
         assert!(exported.warnings[0].contains("Duplicate Get Order"));
         let serialized = serde_json::to_string(&exported.value).unwrap();
@@ -2915,5 +3046,161 @@ mod tests {
                 MultipartField::file("receipt", PathBuf::new()),
             ])
         );
+    }
+
+    #[test]
+    fn imports_swagger_20_and_openapi_tags_into_ordered_folders_skipping_unused_root_tags() {
+        let swagger = json!({
+            "swagger": "2.0",
+            "info": { "title": "Petstore", "version": "1.0.0" },
+            "host": "petstore.example.test",
+            "schemes": ["https"],
+            "tags": [
+                { "name": "Unused" },
+                { "name": "Users" },
+                { "name": "Pets" }
+            ],
+            "paths": {
+                "/health": {
+                    "get": { "summary": "Health" }
+                },
+                "/pets": {
+                    "get": { "tags": ["  ", "Pets", "Secondary"], "summary": "List pets" },
+                    "post": { "tags": ["Pets"], "summary": "Create pet" }
+                },
+                "/users": {
+                    "get": { "tags": ["Users"], "summary": "List users" }
+                },
+                "/billing": {
+                    "get": { "tags": ["Billing"], "summary": "List invoices" }
+                }
+            }
+        });
+
+        let inspection = inspect_document(&swagger, None).unwrap();
+        assert_eq!(inspection.version, OpenApiVersion::Swagger20);
+        assert_eq!(inspection.folder_count, 3);
+        assert_eq!(inspection.request_count, 5);
+
+        let imported = import_document(&swagger, None, &OpenApiImportOptions::default()).unwrap();
+        let folder_names: Vec<&str> = imported
+            .collection
+            .folders
+            .iter()
+            .map(|folder| folder.name.as_str())
+            .collect();
+        // Root `tags` declaration order ("Users", "Pets"), skipping "Unused", then first-appearance ("Billing").
+        assert_eq!(folder_names, ["Users", "Pets", "Billing"]);
+
+        let users_id = imported.collection.folders[0].id;
+        let pets_id = imported.collection.folders[1].id;
+        let billing_id = imported.collection.folders[2].id;
+        let by_name: HashMap<&str, (Option<Uuid>, u32)> = imported
+            .collection
+            .requests
+            .iter()
+            .map(|req| {
+                (
+                    req.summary.name.as_str(),
+                    (req.summary.folder_id, req.summary.position),
+                )
+            })
+            .collect();
+        assert_eq!(by_name["Health"], (None, 0));
+        assert_eq!(by_name["List pets"], (Some(pets_id), 0));
+        assert_eq!(by_name["Create pet"], (Some(pets_id), 1));
+        assert_eq!(by_name["List users"], (Some(users_id), 0));
+        assert_eq!(by_name["List invoices"], (Some(billing_id), 0));
+    }
+
+    #[test]
+    fn exports_and_round_trips_folders_as_openapi_30_and_31_tags() {
+        let collection = CollectionSummary::new("Tagged API");
+        let auth = FolderSummary::new(collection.id, "Auth", 0);
+        let empty = FolderSummary::new(collection.id, "Empty", 1);
+        let users = FolderSummary::new(collection.id, "Users", 2);
+        let requests = vec![
+            CollectionRequest::new(
+                collection.id,
+                "Login",
+                0,
+                Arc::new(Request {
+                    method: Method::POST,
+                    url: "https://api.example.test/login".to_owned(),
+                    ..Request::default()
+                }),
+            )
+            .with_folder(Some(auth.id)),
+            CollectionRequest::new(
+                collection.id,
+                "Get User",
+                0,
+                Arc::new(Request {
+                    method: Method::GET,
+                    url: "https://api.example.test/users/1".to_owned(),
+                    ..Request::default()
+                }),
+            )
+            .with_folder(Some(users.id)),
+            CollectionRequest::new(
+                collection.id,
+                "Ping",
+                0,
+                Arc::new(Request {
+                    method: Method::GET,
+                    url: "https://api.example.test/ping".to_owned(),
+                    ..Request::default()
+                }),
+            ),
+        ];
+
+        for version in [OpenApiExportVersion::V30, OpenApiExportVersion::V31] {
+            let exported = export_document(
+                &collection,
+                &[users.clone(), empty.clone(), auth.clone()],
+                &requests,
+                version,
+            );
+            assert_eq!(
+                exported.value["tags"],
+                json!([{ "name": "Auth" }, { "name": "Users" }])
+            );
+            assert_eq!(
+                exported.value["paths"]["/login"]["post"]["tags"],
+                json!(["Auth"])
+            );
+            assert_eq!(
+                exported.value["paths"]["/users/1"]["get"]["tags"],
+                json!(["Users"])
+            );
+            assert!(
+                exported.value["paths"]["/ping"]["get"]
+                    .get("tags")
+                    .is_none()
+            );
+
+            let reimported =
+                import_document(&exported.value, None, &OpenApiImportOptions::default()).unwrap();
+            assert_eq!(
+                reimported
+                    .collection
+                    .folders
+                    .iter()
+                    .map(|folder| folder.name.as_str())
+                    .collect::<Vec<_>>(),
+                ["Auth", "Users"]
+            );
+            let auth_id = reimported.collection.folders[0].id;
+            let users_id = reimported.collection.folders[1].id;
+            assert_eq!(
+                reimported.collection.requests[0].summary.folder_id,
+                Some(auth_id)
+            );
+            assert_eq!(
+                reimported.collection.requests[1].summary.folder_id,
+                Some(users_id)
+            );
+            assert_eq!(reimported.collection.requests[2].summary.folder_id, None);
+        }
     }
 }

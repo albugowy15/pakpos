@@ -46,17 +46,20 @@ fn representative_fixture_imports_the_supported_subset() {
     let imported = import_fixture();
 
     assert_eq!(imported.summary.name, "Pakpos interoperability");
+    assert_eq!(imported.folders.len(), 1);
+    assert_eq!(imported.folders[0].name, "Nested folder");
+    let nested_folder_id = imported.folders[0].id;
     assert_eq!(
         imported
             .requests
             .iter()
-            .map(|request| request.summary.name.as_str())
+            .map(|request| (request.summary.name.as_str(), request.summary.folder_id))
             .collect::<Vec<_>>(),
         [
-            "Send JSON",
-            "Upload multipart",
-            "Submit URL encoded form",
-            "Unsupported body becomes empty",
+            ("Send JSON", Some(nested_folder_id)),
+            ("Upload multipart", Some(nested_folder_id)),
+            ("Submit URL encoded form", None),
+            ("Unsupported body becomes empty", None),
         ]
     );
 
@@ -119,10 +122,22 @@ fn representative_fixture_imports_the_supported_subset() {
 #[test]
 fn exported_fixture_validates_against_the_official_v21_schema_and_round_trips() {
     let imported = import_fixture();
-    let exported =
-        postman::export_collection(&imported.summary, &imported.requests, &fixture_directory())
-            .expect("fixture should export");
+    let exported = postman::export_collection(
+        &imported.summary,
+        &imported.folders,
+        &imported.requests,
+        &fixture_directory(),
+    )
+    .expect("fixture should export");
     let document: Value = serde_json::from_str(&exported).expect("export should be JSON");
+    assert_eq!(document["item"][0]["name"], "Nested folder");
+    assert_eq!(document["item"][0]["item"][0]["name"], "Send JSON");
+    assert_eq!(document["item"][0]["item"][1]["name"], "Upload multipart");
+    assert_eq!(document["item"][1]["name"], "Submit URL encoded form");
+    assert_eq!(
+        document["item"][2]["name"],
+        "Unsupported body becomes empty"
+    );
     let schema: Value =
         serde_json::from_str(&read_fixture(SCHEMA_NAME)).expect("schema fixture should be JSON");
     let validator = jsonschema::draft4::options()
@@ -147,7 +162,29 @@ fn exported_fixture_validates_against_the_official_v21_schema_and_round_trips() 
 
     let round_tripped = postman::import_collection(&exported, &fixture_directory())
         .expect("export should import again");
+    assert_eq!(
+        round_tripped
+            .folders
+            .iter()
+            .map(|folder| (folder.name.as_str(), folder.position))
+            .collect::<Vec<_>>(),
+        imported
+            .folders
+            .iter()
+            .map(|folder| (folder.name.as_str(), folder.position))
+            .collect::<Vec<_>>()
+    );
     assert_same_supported_requests(&imported.requests, &round_tripped.requests);
+    assert_eq!(
+        round_tripped.requests[0].summary.folder_id,
+        Some(round_tripped.folders[0].id)
+    );
+    assert_eq!(
+        round_tripped.requests[1].summary.folder_id,
+        Some(round_tripped.folders[0].id)
+    );
+    assert_eq!(round_tripped.requests[2].summary.folder_id, None);
+    assert_eq!(round_tripped.requests[3].summary.folder_id, None);
 }
 
 fn read_http_request(mut stream: &TcpStream) -> Vec<u8> {
@@ -256,9 +293,13 @@ fn assert_multipart_request(request: &[u8]) {
 #[tokio::test]
 async fn imported_and_round_tripped_requests_behave_equivalently_on_the_wire() {
     let imported = import_fixture();
-    let exported =
-        postman::export_collection(&imported.summary, &imported.requests, &fixture_directory())
-            .expect("fixture should export");
+    let exported = postman::export_collection(
+        &imported.summary,
+        &imported.folders,
+        &imported.requests,
+        &fixture_directory(),
+    )
+    .expect("fixture should export");
     let round_tripped = postman::import_collection(&exported, &fixture_directory())
         .expect("export should import again");
     let (address, requests, server) = start_server(4);

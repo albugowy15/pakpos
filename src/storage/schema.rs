@@ -1,9 +1,10 @@
 //! Current SQLite schema initialization.
 //!
-//! Startup creates the 6-table strict schema directly in one transaction:
+//! Startup creates the 7-table strict schema directly in one transaction:
 //! initialization either leaves a complete usable schema or rolls back all
-//! partial changes. Foreign-key cascades keep per-mode request bodies, fields,
-//! and latest responses aligned with their owning requests.
+//! partial changes. Foreign-key cascades keep folders, child requests,
+//! per-mode request bodies, fields, and latest responses aligned with their
+//! owning collections and folders.
 
 use std::collections::HashSet;
 
@@ -16,6 +17,7 @@ pub(super) fn initialize(connection: &mut Connection) -> Result<(), StorageError
     let transaction = connection.transaction()?;
     create_base_tables(&transaction)?;
     drop_legacy_tables(&transaction)?;
+    migrate_requests_folder_id(&transaction)?;
     migrate_request_fields_for_params(&transaction)?;
     migrate_response_metadata_columns(&transaction)?;
     transaction.commit()?;
@@ -30,9 +32,20 @@ fn create_base_tables(transaction: &Transaction<'_>) -> Result<(), StorageError>
             name TEXT NOT NULL
         ) STRICT;
 
+        CREATE TABLE IF NOT EXISTS folders (
+            id TEXT PRIMARY KEY NOT NULL,
+            collection_id TEXT NOT NULL REFERENCES collections(id) ON DELETE CASCADE,
+            name TEXT NOT NULL,
+            position INTEGER NOT NULL CHECK (position >= 0)
+        ) STRICT;
+
+        CREATE INDEX IF NOT EXISTS folders_order
+        ON folders(collection_id, position, id);
+
         CREATE TABLE IF NOT EXISTS requests (
             id TEXT PRIMARY KEY NOT NULL,
             collection_id TEXT NOT NULL REFERENCES collections(id) ON DELETE CASCADE,
+            folder_id TEXT REFERENCES folders(id) ON DELETE CASCADE,
             name TEXT NOT NULL,
             position INTEGER NOT NULL CHECK (position >= 0),
             method TEXT NOT NULL,
@@ -124,6 +137,26 @@ fn drop_legacy_tables(transaction: &Transaction<'_>) -> Result<(), StorageError>
             ",
         )?;
     }
+    Ok(())
+}
+
+fn migrate_requests_folder_id(transaction: &Transaction<'_>) -> Result<(), StorageError> {
+    let has_folder_id: bool = transaction.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('requests') WHERE name = 'folder_id')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_folder_id {
+        transaction.execute(
+            "ALTER TABLE requests ADD COLUMN folder_id TEXT REFERENCES folders(id) ON DELETE CASCADE",
+            [],
+        )?;
+    }
+    transaction.execute(
+        "CREATE INDEX IF NOT EXISTS requests_folder_order
+         ON requests(collection_id, folder_id, position, id)",
+        [],
+    )?;
     Ok(())
 }
 

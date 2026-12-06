@@ -124,3 +124,41 @@ fn large_payloads_do_not_get_copied_by_bookkeeping_or_display() {
     assert!(export_allocations.bytes < BODY_BYTES + 4096);
     assert_eq!(display_allocations.bytes, 0);
 }
+
+#[test]
+fn folder_duplication_and_moves_do_not_copy_large_request_payloads() {
+    use std::sync::Arc;
+
+    const BODY_BYTES: usize = 2 * 1024 * 1024;
+    let mut session = CollectionSession::empty(CollectionSummary::new("API"));
+    let auth_id = session.add_folder("Auth");
+    let billing_id = session.add_folder("Billing");
+    let req_id = session.add_request_in_folder(Some(auth_id));
+    session.capture_active(Request {
+        url: "https://example.com/upload".into(),
+        body: RequestBody::Json(format!("\"{}\"", "x".repeat(BODY_BYTES))),
+        ..Request::default()
+    });
+    let shared_payload = session.shared_request(req_id).unwrap();
+
+    let (moved, move_allocations) =
+        measure(|| session.move_request_to_folder(req_id, Some(billing_id)));
+    assert!(moved);
+
+    let (copy_id, duplicate_allocations) = measure(|| {
+        session.duplicate_folder(
+            "Billing",
+            std::iter::once(("Upload".to_owned(), Arc::clone(&shared_payload))),
+        )
+    });
+    let (snapshot, snapshot_allocations) = measure(|| session.pending_changes().unwrap());
+
+    eprintln!(
+        "2 MiB folder ops — move: {move_allocations:?}; duplicate_folder: {duplicate_allocations:?}; pending_changes: {snapshot_allocations:?}"
+    );
+    assert_eq!(session.folder_request_count(copy_id), 1);
+    assert_eq!(move_allocations.bytes, 0);
+    assert!(duplicate_allocations.bytes < 4096);
+    assert!(snapshot_allocations.bytes < 4096);
+    drop(snapshot);
+}

@@ -1,5 +1,6 @@
-//! Modal dialogs (Create Collection, Rename Request, Delete Confirmation,
-//! Import Collection, Export Collection) and XDG Desktop Portal file pickers.
+//! Modal dialogs (Create Collection, Create/Rename/Delete Folder, Rename/Delete
+//! Request, Import Collection, Export Collection) and XDG Desktop Portal file
+//! pickers.
 
 use std::{cell::Cell, path::PathBuf, rc::Rc, sync::Arc};
 
@@ -126,6 +127,78 @@ pub(crate) fn open_create_collection_dialog(
         confirm_label: "Create",
     };
     open_name_dialog(&SPEC, None, window, cx, on_create);
+}
+
+/// Opens the modal Create Folder dialog.
+pub(crate) fn open_create_folder_dialog(
+    window: &mut Window,
+    cx: &mut App,
+    on_create: impl Fn(String, &mut Window, &mut App) + 'static,
+) {
+    const SPEC: NameDialogSpec = NameDialogSpec {
+        title: "Create folder",
+        label: "Folder name",
+        placeholder: "Folder name",
+        input_id: "create-folder-name",
+        cancel_id: "cancel-create-folder",
+        confirm_id: "confirm-create-folder",
+        confirm_label: "Create",
+    };
+    open_name_dialog(&SPEC, None, window, cx, on_create);
+}
+
+/// Opens the modal Rename Folder dialog pre-filled with `current_name`.
+pub(crate) fn open_rename_folder_dialog(
+    current_name: String,
+    window: &mut Window,
+    cx: &mut App,
+    on_rename: impl Fn(String, &mut Window, &mut App) + 'static,
+) {
+    const SPEC: NameDialogSpec = NameDialogSpec {
+        title: "Rename folder",
+        label: "Folder name",
+        placeholder: "Folder name",
+        input_id: "rename-folder-name",
+        cancel_id: "cancel-rename-folder",
+        confirm_id: "confirm-rename-folder",
+        confirm_label: "Rename",
+    };
+    open_name_dialog(&SPEC, Some(current_name), window, cx, on_rename);
+}
+
+fn delete_folder_description(request_count: usize) -> SharedString {
+    match request_count {
+        0 => SharedString::new_static("This folder will be permanently deleted."),
+        1 => SharedString::new_static("This folder and its 1 request will be permanently deleted."),
+        n => format!("This folder and its {n} requests will be permanently deleted.").into(),
+    }
+}
+
+/// Opens the delete-folder confirmation alert dialog with child request count.
+pub(crate) fn open_delete_folder_dialog(
+    folder_name: &str,
+    request_count: usize,
+    window: &mut Window,
+    cx: &mut App,
+    on_confirm: impl Fn(&mut Window, &mut App) + 'static,
+) {
+    let title: SharedString = format!("Delete “{folder_name}”?").into();
+    let description = delete_folder_description(request_count);
+    let on_confirm = Rc::new(on_confirm);
+    window.open_alert_dialog(cx, move |alert, _, _| {
+        let on_confirm = Rc::clone(&on_confirm);
+        alert
+            .confirm()
+            .title(title.clone())
+            .description(description.clone())
+            .ok_text("Delete")
+            .ok_variant(ButtonVariant::Danger)
+            .cancel_text("Cancel")
+            .on_ok(move |_, window, cx| {
+                on_confirm(window, cx);
+                true
+            })
+    });
 }
 
 /// Opens the modal Rename Request dialog pre-filled with `current_name`.
@@ -263,11 +336,13 @@ pub(crate) fn open_import_collection_dialog(
 pub(crate) fn open_export_collection_dialog(
     collection_name: String,
     request_count: usize,
+    folder_count: usize,
     window: &mut Window,
     cx: &mut App,
     on_export: impl Fn(ExportFormat, TextEncoding, String, &mut Window, &mut App) + 'static,
 ) -> Entity<ExportCollectionDialogView> {
-    let view = cx.new(|_| ExportCollectionDialogView::new(collection_name, request_count));
+    let view =
+        cx.new(|_| ExportCollectionDialogView::new(collection_name, request_count, folder_count));
     let on_export = Rc::new(on_export);
     let view_for_dialog = view.clone();
 
@@ -329,4 +404,33 @@ pub(crate) fn prompt_export_file<V: 'static>(
         }
     })
     .detach();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::delete_folder_description;
+
+    #[test]
+    fn delete_folder_description_omits_request_count_when_empty() {
+        assert_eq!(
+            delete_folder_description(0),
+            "This folder will be permanently deleted."
+        );
+    }
+
+    #[test]
+    fn delete_folder_description_uses_singular_for_one_request() {
+        assert_eq!(
+            delete_folder_description(1),
+            "This folder and its 1 request will be permanently deleted."
+        );
+    }
+
+    #[test]
+    fn delete_folder_description_uses_plural_for_multiple_requests() {
+        assert_eq!(
+            delete_folder_description(3),
+            "This folder and its 3 requests will be permanently deleted."
+        );
+    }
 }

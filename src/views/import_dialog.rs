@@ -735,12 +735,24 @@ impl ImportCollectionDialogView {
         let secondary_bg = theme.secondary;
 
         let preview = parsed.preview();
-        let noun = if preview.request_count == 1 {
+        let req_noun = if preview.request_count == 1 {
             "request"
         } else {
             "requests"
         };
-        let request_summary = format!("{} {noun}", preview.request_count);
+        let request_summary = if preview.folder_count > 0 {
+            let folder_noun = if preview.folder_count == 1 {
+                "folder"
+            } else {
+                "folders"
+            };
+            format!(
+                "{} {req_noun} · {} {folder_noun}",
+                preview.request_count, preview.folder_count
+            )
+        } else {
+            format!("{} {req_noun}", preview.request_count)
+        };
         let is_openapi = preview.format.is_openapi_family();
         let has_multiple_servers = preview.servers.len() > 1;
 

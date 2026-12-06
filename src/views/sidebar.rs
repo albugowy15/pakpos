@@ -1,44 +1,64 @@
-//! Collection sidebar: request-name search (Enter/blur), quick new-request
-//! action, and virtualized keyboard-navigable request list with context menus.
+//! Collection sidebar: request/folder search (Enter/blur), quick create and
+//! folder-toggle menus, and virtualized keyboard-navigable `Tree` with context
+//! menus and native drag-and-drop folder organization.
+
+use std::{
+    cell::RefCell,
+    collections::{HashMap, HashSet},
+    rc::Rc,
+};
 
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, RenderOnce, SharedString, Styled as _, Subscription,
-    WeakEntity, Window,
+    Anchor, App, AppContext as _, Context, Entity, EventEmitter, FocusHandle,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, RenderOnce, ScrollStrategy,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, WeakEntity, Window,
     assets::IconName as LucideIcon,
-    base::StyledExt as _,
+    base::StyledExt,
     component::{
-        ActiveTheme as _, Icon, IconName, IndexPath, Selectable, Sizable as _, WindowExt as _,
-        button::Button,
+        ActiveTheme as _, Icon, IconName, Sizable as _, WindowExt as _,
+        button::{Button, ButtonVariants as _},
         h_flex,
         input::{Input, InputEvent, InputState},
-        list::{List, ListDelegate, ListEvent, ListItem, ListState},
-        menu::{ContextMenuExt as _, PopupMenuItem},
+        list::ListItem,
+        menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem},
         spinner::Spinner,
+        tree::{TreeEntry, TreeEvent, TreeItem, TreeState, tree},
         v_flex,
     },
-    div, rems,
+    div,
+    prelude::FluentBuilder as _,
+    rems,
 };
-use pakpos::models::Method;
+use pakpos::{
+    models::Method,
+    session::{CollectionSession, FolderListItem, RequestListItem},
+};
 use uuid::Uuid;
 
 use crate::{
     store::{WorkspaceEvent, WorkspaceStore},
     views::{
-        DeleteSelectedRequest, DuplicateSelectedRequest, NewRequest, RenameSelectedRequest,
-        SIDEBAR_LIST_KEY_CONTEXT, WORKSPACE_KEY_CONTEXT, matches_request_search,
+        ActivateSidebarItem, DeleteSelectedSidebarItem, DuplicateSelectedSidebarItem, NewFolder,
+        NewRequest, RenameSelectedSidebarItem, SIDEBAR_LIST_KEY_CONTEXT, matches_request_search,
         method_shared_label,
     },
 };
 
 #[derive(Debug, Clone)]
 pub(crate) enum SidebarEvent {
-    NewRequest,
+    NewRequest(Option<Uuid>),
     SelectRequest(Uuid),
     RenameRequest(Uuid),
     DuplicateRequest(Uuid),
     CopyRequestAsCurl(Uuid),
     DeleteRequest(Uuid),
+    RenameFolder(Uuid),
+    DuplicateFolder(Uuid),
+    DeleteFolder(Uuid),
+    MoveRequestToFolder {
+        request_id: Uuid,
+        target_folder_id: Option<Uuid>,
+    },
 }
 
 /// Stable element ID tuple for a sidebar request row.
@@ -46,20 +66,122 @@ pub(crate) const fn request_row_id(request_id: Uuid) -> (&'static str, usize) {
     ("request-row", request_id.as_u128() as usize)
 }
 
-#[derive(Clone)]
-struct SidebarRow {
+/// Stable element ID tuple for a sidebar folder row.
+pub(crate) const fn folder_row_id(folder_id: Uuid) -> (&'static str, usize) {
+    ("folder-row", folder_id.as_u128() as usize)
+}
+
+fn folder_tree_id(folder_id: Uuid) -> SharedString {
+    format!("folder:{folder_id}").into()
+}
+
+fn request_tree_id(request_id: Uuid) -> SharedString {
+    format!("request:{request_id}").into()
+}
+
+fn parse_folder_tree_id(id: &str) -> Option<Uuid> {
+    id.strip_prefix("folder:")
+        .and_then(|raw| Uuid::parse_str(raw).ok())
+}
+
+struct FolderNodeData {
     id: Uuid,
-    position: u32,
+    name: SharedString,
+    count_label: Option<SharedString>,
+    accessible_name: SharedString,
+}
+
+struct RequestNodeData {
+    id: Uuid,
+    folder_id: Option<Uuid>,
     method: Method,
     name: SharedString,
     accessible_name: SharedString,
 }
 
-struct VisibleRows {
+enum SidebarNodeData {
+    Folder(FolderNodeData),
+    Request(RequestNodeData),
+}
+
+#[derive(Clone, Copy)]
+enum SelectedSidebarItem {
+    Folder { id: Uuid, has_children: bool },
+    Request(Uuid),
+}
+
+impl SidebarNodeData {
+    const fn target(&self) -> SelectedSidebarItem {
+        match self {
+            Self::Folder(folder) => SelectedSidebarItem::Folder {
+                id: folder.id,
+                has_children: folder.count_label.is_some(),
+            },
+            Self::Request(row) => SelectedSidebarItem::Request(row.id),
+        }
+    }
+}
+
+struct SidebarTreeSnapshot {
+    nodes: HashMap<SharedString, SidebarNodeData>,
     loading: bool,
     empty_message: &'static str,
     active_request: Option<Uuid>,
-    rows: Vec<SidebarRow>,
+    is_empty: bool,
+    has_expandable_folders: bool,
+}
+
+impl Default for SidebarTreeSnapshot {
+    fn default() -> Self {
+        Self {
+            nodes: HashMap::new(),
+            loading: false,
+            empty_message: "Select a collection to view requests.",
+            active_request: None,
+            is_empty: true,
+            has_expandable_folders: false,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct DraggedRequest {
+    id: Uuid,
+    folder_id: Option<Uuid>,
+    method: Method,
+    name: SharedString,
+}
+
+struct DragRequestPreview {
+    method: Method,
+    name: SharedString,
+}
+
+impl Render for DragRequestPreview {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        h_flex()
+            .items_center()
+            .gap_2()
+            .px_3()
+            .py_1()
+            .max_w(rems(16.0))
+            .rounded(theme.radius)
+            .bg(theme.popover)
+            .border_1()
+            .border_color(theme.drag_border)
+            .shadow_md()
+            .child(MethodBadge::new(self.method.clone()))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_sm()
+                    .text_color(theme.popover_foreground)
+                    .child(self.name.clone()),
+            )
+    }
 }
 
 fn method_badge_color(method: &Method, cx: &App) -> gpui_kit::Hsla {
@@ -102,220 +224,203 @@ impl RenderOnce for MethodBadge {
     }
 }
 
-/// Virtualized sidebar request row wrapping [`ListItem`] with per-row context
-/// actions while keeping [`Selectable`] compatibility for [`ListDelegate`].
-#[derive(IntoElement)]
-pub(crate) struct SidebarListItem {
-    row: SidebarRow,
-    selected: bool,
-    secondary_selected: bool,
+fn render_folder_row(
+    folder: &FolderNodeData,
+    entry: &TreeEntry,
+    tree_state: Entity<TreeState>,
     weak_sidebar: WeakEntity<SidebarView>,
-}
+    cx: &App,
+) -> ListItem {
+    let theme = cx.theme();
+    let radius = theme.radius;
+    let fg = theme.foreground;
+    let muted_fg = theme.muted_foreground;
+    let folder_id = folder.id;
+    let has_children = folder.count_label.is_some();
+    let is_expanded = entry.is_expanded() && has_children;
+    let chevron = if is_expanded {
+        IconName::ChevronDown
+    } else {
+        IconName::ChevronRight
+    };
+    let folder_icon = if is_expanded {
+        IconName::FolderOpen
+    } else {
+        IconName::FolderClosed
+    };
+    let chevron_color = if has_children {
+        muted_fg
+    } else {
+        muted_fg.opacity(0.45)
+    };
 
-impl SidebarListItem {
-    const fn new(row: SidebarRow, weak_sidebar: WeakEntity<SidebarView>) -> Self {
-        Self {
-            row,
-            selected: false,
-            secondary_selected: false,
-            weak_sidebar,
-        }
-    }
-}
-
-impl Selectable for SidebarListItem {
-    fn selected(mut self, selected: bool) -> Self {
-        self.selected = selected;
-        self
-    }
-
-    fn is_selected(&self) -> bool {
-        self.selected
-    }
-
-    fn secondary_selected(mut self, selected: bool) -> Self {
-        self.secondary_selected = selected;
-        self
-    }
-}
-
-impl RenderOnce for SidebarListItem {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let theme = cx.theme();
-        let fg = theme.foreground;
-        let radius = theme.radius;
-        let request_id = self.row.id;
-        let menu_weak = self.weak_sidebar;
-
-        ListItem::new(request_row_id(request_id))
-            .selected(self.selected)
-            .secondary_selected(self.secondary_selected)
-            .accessibility_label(self.row.accessible_name)
-            .rounded(radius)
-            .context_menu(move |menu, _, cx| {
-                let danger = cx.theme().danger;
-                let w_rename = menu_weak.clone();
-                let w_dup = menu_weak.clone();
-                let w_curl = menu_weak.clone();
-                let w_del = menu_weak.clone();
-                menu.item(
-                    PopupMenuItem::new("Rename…")
-                        .icon(LucideIcon::Pencil)
-                        .on_click(move |_, _, cx| {
-                            let _ = w_rename.update(cx, |_, cx| {
-                                cx.emit(SidebarEvent::RenameRequest(request_id));
-                            });
-                        }),
+    let drop_weak = weak_sidebar;
+    ListItem::new(folder_row_id(folder_id))
+        .rounded(radius)
+        .accessibility_label(folder.accessible_name.clone())
+        .on_click(move |_, window, cx| {
+            tree_state.update(cx, |tree, cx| tree.focus(window, cx));
+        })
+        .can_drop(move |drag, _, _| {
+            drag.downcast_ref::<DraggedRequest>()
+                .is_some_and(|req| req.folder_id != Some(folder_id))
+        })
+        .drag_over::<DraggedRequest>(move |style, drag, _, cx| {
+            if drag.folder_id == Some(folder_id) {
+                style
+            } else {
+                let theme = cx.theme();
+                style
+                    .bg(theme.drop_target)
+                    .border_1()
+                    .border_color(theme.drag_border)
+            }
+        })
+        .on_drop::<DraggedRequest>(move |drag, _, cx| {
+            if drag.folder_id != Some(folder_id) {
+                let _ = drop_weak.update(cx, |this, cx| {
+                    this.expanded_folders.insert(folder_id);
+                    cx.emit(SidebarEvent::MoveRequestToFolder {
+                        request_id: drag.id,
+                        target_folder_id: Some(folder_id),
+                    });
+                });
+            }
+        })
+        .child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .gap_1p5()
+                .child(
+                    div()
+                        .w(rems(1.0))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(Icon::new(chevron).xsmall().text_color(chevron_color)),
                 )
-                .item(
-                    PopupMenuItem::new("Duplicate")
-                        .icon(IconName::Copy)
-                        .on_click(move |_, _, cx| {
-                            let _ = w_dup.update(cx, |_, cx| {
-                                cx.emit(SidebarEvent::DuplicateRequest(request_id));
-                            });
-                        }),
+                .child(
+                    Icon::new(folder_icon)
+                        .small()
+                        .flex_shrink_0()
+                        .text_color(muted_fg),
                 )
-                .item(
-                    PopupMenuItem::new("Copy as cURL")
-                        .icon(IconName::SquareTerminal)
-                        .on_click(move |_, _, cx| {
-                            let _ = w_curl.update(cx, |_, cx| {
-                                cx.emit(SidebarEvent::CopyRequestAsCurl(request_id));
-                            });
-                        }),
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_sm()
+                        .font_medium()
+                        .text_color(fg)
+                        .child(folder.name.clone()),
                 )
-                .separator()
-                .item(
-                    PopupMenuItem::element(move |_, cx| {
-                        div().text_color(cx.theme().danger).child("Delete")
-                    })
-                    .icon(Icon::new(LucideIcon::Trash).text_color(danger))
-                    .on_click(move |_, _, cx| {
-                        let _ = w_del.update(cx, |_, cx| {
-                            cx.emit(SidebarEvent::DeleteRequest(request_id));
-                        });
-                    }),
-                )
-            })
-            .child(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .gap_2()
-                    .child(MethodBadge::new(self.row.method))
-                    .child(
+                .when_some(folder.count_label.clone(), |this, count| {
+                    this.child(
                         div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_sm()
-                            .text_color(fg)
-                            .child(self.row.name),
-                    ),
-            )
-    }
+                            .flex_shrink_0()
+                            .text_xs()
+                            .text_color(muted_fg)
+                            .child(count),
+                    )
+                }),
+        )
 }
 
-/// Snapshot-backed [`ListDelegate`] powering the virtualized sidebar list.
-///
-/// Holds pre-filtered, pre-sorted [`SidebarRow`] snapshots so `render_item`
-/// never reads external entities or clones/sorts the collection on paint frames.
-pub(crate) struct RequestListDelegate {
-    rows: Vec<SidebarRow>,
-    empty_message: &'static str,
-    loading: bool,
+fn render_request_row(
+    row: &RequestNodeData,
+    entry: &TreeEntry,
+    is_active: bool,
+    tree_state: Entity<TreeState>,
     weak_sidebar: WeakEntity<SidebarView>,
-}
+    cx: &App,
+) -> ListItem {
+    let theme = cx.theme();
+    let radius = theme.radius;
+    let fg = theme.foreground;
+    let request_id = row.id;
+    let row_folder_id = row.folder_id;
+    let click_weak = weak_sidebar.clone();
+    let drop_weak = weak_sidebar;
 
-impl RequestListDelegate {
-    const fn new(weak_sidebar: WeakEntity<SidebarView>) -> Self {
-        Self {
-            rows: Vec::new(),
-            empty_message: "Select a collection to view requests.",
-            loading: false,
-            weak_sidebar,
-        }
-    }
+    let drag_payload = DraggedRequest {
+        id: request_id,
+        folder_id: row_folder_id,
+        method: row.method.clone(),
+        name: row.name.clone(),
+    };
 
-    fn row_id_at(&self, ix: IndexPath) -> Option<Uuid> {
-        self.rows.get(ix.row).map(|row| row.id)
-    }
-
-    fn index_of(&self, request_id: Uuid) -> Option<IndexPath> {
-        self.rows
-            .iter()
-            .position(|row| row.id == request_id)
-            .map(IndexPath::new)
-    }
-}
-
-impl ListDelegate for RequestListDelegate {
-    type Item = SidebarListItem;
-
-    fn items_count(&self, _section: usize, _cx: &App) -> usize {
-        self.rows.len()
-    }
-
-    fn render_item(
-        &mut self,
-        ix: IndexPath,
-        _window: &mut Window,
-        _cx: &mut Context<ListState<Self>>,
-    ) -> Option<Self::Item> {
-        let row = self.rows.get(ix.row)?.clone();
-        Some(SidebarListItem::new(row, self.weak_sidebar.clone()))
-    }
-
-    fn loading(&self, _cx: &App) -> bool {
-        self.loading
-    }
-
-    fn render_loading(
-        &mut self,
-        _window: &mut Window,
-        cx: &mut Context<ListState<Self>>,
-    ) -> impl IntoElement {
-        h_flex()
-            .w_full()
-            .items_center()
-            .gap_2()
-            .px_3()
-            .py_4()
-            .text_xs()
-            .text_color(cx.theme().muted_foreground)
-            .child(Spinner::new().small())
-            .child("Loading collection…")
-    }
-
-    fn render_empty(
-        &mut self,
-        _window: &mut Window,
-        cx: &mut Context<ListState<Self>>,
-    ) -> impl IntoElement {
-        div()
-            .w_full()
-            .px_3()
-            .py_4()
-            .text_xs()
-            .text_color(cx.theme().muted_foreground)
-            .child(self.empty_message)
-    }
-
-    fn set_selected_index(
-        &mut self,
-        _ix: Option<IndexPath>,
-        _window: &mut Window,
-        _cx: &mut Context<ListState<Self>>,
-    ) {
-    }
+    ListItem::new(request_row_id(request_id))
+        .rounded(radius)
+        .accessibility_label(row.accessible_name.clone())
+        .when(entry.depth() > 0, |this| this.pl(rems(1.5)))
+        .on_click(move |_, window, cx| {
+            tree_state.update(cx, |tree, cx| tree.focus(window, cx));
+            let _ = click_weak.update(cx, |_, cx| {
+                cx.emit(SidebarEvent::SelectRequest(request_id));
+            });
+        })
+        .on_drag(drag_payload, |drag, _, _, cx| {
+            let method = drag.method.clone();
+            let name = drag.name.clone();
+            cx.new(|_| DragRequestPreview { method, name })
+        })
+        .can_drop(move |drag, _, _| {
+            drag.downcast_ref::<DraggedRequest>()
+                .is_some_and(|req| req.id != request_id && req.folder_id != row_folder_id)
+        })
+        .drag_over::<DraggedRequest>(move |style, drag, _, cx| {
+            if drag.id != request_id && drag.folder_id != row_folder_id {
+                let theme = cx.theme();
+                style
+                    .bg(theme.drop_target)
+                    .border_1()
+                    .border_color(theme.drag_border)
+            } else {
+                style
+            }
+        })
+        .on_drop::<DraggedRequest>(move |drag, _, cx| {
+            if drag.id != request_id && drag.folder_id != row_folder_id {
+                let _ = drop_weak.update(cx, |this, cx| {
+                    if let Some(target_folder) = row_folder_id {
+                        this.expanded_folders.insert(target_folder);
+                    }
+                    cx.emit(SidebarEvent::MoveRequestToFolder {
+                        request_id: drag.id,
+                        target_folder_id: row_folder_id,
+                    });
+                });
+            }
+        })
+        .child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .gap_2()
+                .child(MethodBadge::new(row.method.clone()))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_sm()
+                        .text_color(fg)
+                        .when(is_active, StyledExt::font_medium)
+                        .child(row.name.clone()),
+                ),
+        )
 }
 
 pub(crate) struct SidebarView {
     store: Entity<WorkspaceStore>,
     workspace_focus: FocusHandle,
     search_input: Entity<InputState>,
-    list_state: Entity<ListState<RequestListDelegate>>,
+    tree_state: Entity<TreeState>,
+    snapshot: Rc<RefCell<SidebarTreeSnapshot>>,
+    expanded_folders: HashSet<Uuid>,
     applied_search: String,
     last_session_revision: u64,
     last_loading: bool,
@@ -332,11 +437,10 @@ impl SidebarView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search requests"));
-        let weak_self = cx.entity().downgrade();
-        let list_state = cx.new(|cx| {
-            ListState::new(RequestListDelegate::new(weak_self), window, cx).searchable(false)
-        });
+        let search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Search requests and folders"));
+        let tree_state = cx.new(|cx| TreeState::new(cx));
+        let snapshot = Rc::new(RefCell::new(SidebarTreeSnapshot::default()));
 
         let search_sub = cx.subscribe_in(
             &search_input,
@@ -348,25 +452,25 @@ impl SidebarView {
             },
         );
 
-        let list_sub = cx.subscribe_in(
-            &list_state,
-            window,
-            |this, state, event: &ListEvent, window, cx| match event {
-                ListEvent::Confirm(ix) => {
-                    let row_id = state.read(cx).delegate().row_id_at(*ix);
-                    state.update(cx, |list, cx| list.focus(window, cx));
-                    if let Some(id) = row_id {
-                        cx.emit(SidebarEvent::SelectRequest(id));
+        let tree_sub = cx.subscribe(&tree_state, |this, _, event: &TreeEvent, _| {
+            if !this.applied_search.is_empty() {
+                return;
+            }
+            match event {
+                TreeEvent::Expanded(id) => {
+                    if let Some(folder_id) = parse_folder_tree_id(id) {
+                        this.expanded_folders.insert(folder_id);
                     }
                 }
-                ListEvent::Cancel => {
-                    this.sync_selected_row(window, cx);
+                TreeEvent::Collapsed(id) => {
+                    if let Some(folder_id) = parse_folder_tree_id(id) {
+                        this.expanded_folders.remove(&folder_id);
+                    }
                 }
-                ListEvent::Select(_) => {}
-            },
-        );
+            }
+        });
 
-        let store_observe = cx.observe_in(&store, window, |this, store, window, cx| {
+        let store_observe = cx.observe_in(&store, window, |this, store, _window, cx| {
             let (revision, loading) = {
                 let s = store.read(cx);
                 (s.session_revision(), s.is_loading_collections())
@@ -374,21 +478,38 @@ impl SidebarView {
             if revision != this.last_session_revision || loading != this.last_loading {
                 this.last_session_revision = revision;
                 this.last_loading = loading;
-                this.sync_list(window, cx);
+                this.sync_tree(None, cx);
             }
         });
 
         let store_events = cx.subscribe_in(
             &store,
             window,
-            |this, _, event: &WorkspaceEvent, window, cx| {
-                if matches!(event, WorkspaceEvent::CollectionOpened) {
+            |this, store, event: &WorkspaceEvent, window, cx| match event {
+                WorkspaceEvent::CollectionOpened => {
                     this.applied_search.clear();
+                    this.expanded_folders.clear();
+                    if let Some(folder_id) = store.read(cx).session().and_then(|session| {
+                        session
+                            .active_request()
+                            .and_then(|id| session.request_folder_id(id))
+                    }) {
+                        this.expanded_folders.insert(folder_id);
+                    }
                     this.search_input.update(cx, |input, cx| {
                         input.set_value("", window, cx);
                     });
-                    this.sync_list(window, cx);
+                    this.sync_tree(None, cx);
                 }
+                WorkspaceEvent::FolderCreated(folder_id) => {
+                    let has_children = store.read(cx).folder_request_count(*folder_id) > 0;
+                    if has_children {
+                        this.expanded_folders.insert(*folder_id);
+                    }
+                    let target_id = folder_tree_id(*folder_id);
+                    this.sync_tree(Some(&target_id), cx);
+                }
+                _ => {}
             },
         );
 
@@ -401,121 +522,291 @@ impl SidebarView {
             store,
             workspace_focus,
             search_input,
-            list_state,
+            tree_state,
+            snapshot,
+            expanded_folders: HashSet::new(),
             applied_search: String::new(),
             last_session_revision: initial_revision,
             last_loading: initial_loading,
             last_active_request: None,
-            _subscriptions: vec![search_sub, list_sub, store_observe, store_events],
+            _subscriptions: vec![search_sub, tree_sub, store_observe, store_events],
         };
-        view.sync_list(window, cx);
+        view.sync_tree(None, cx);
         view
     }
 
-    fn apply_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn apply_search(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let next = self.search_input.read(cx).value().trim().to_lowercase();
         if self.applied_search != next {
             self.applied_search = next;
-            self.sync_list(window, cx);
+            self.sync_tree(None, cx);
         }
     }
 
-    fn sync_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (revision, visible) = {
+    fn expand_all_folders(&mut self, cx: &mut Context<Self>) {
+        if !self.applied_search.is_empty() {
+            return;
+        }
+        if let Some(session) = self.store.read(cx).session() {
+            self.expanded_folders
+                .extend(session.request_items().filter_map(|item| item.folder_id));
+        }
+        self.sync_tree(None, cx);
+    }
+
+    fn collapse_all_folders(&mut self, cx: &mut Context<Self>) {
+        if !self.applied_search.is_empty() {
+            return;
+        }
+        self.expanded_folders.clear();
+        self.sync_tree(None, cx);
+    }
+
+    fn sync_tree(&mut self, preferred_selection: Option<&SharedString>, cx: &mut Context<Self>) {
+        let (revision, loading, active_request, active_folder_id) = {
             let store = self.store.read(cx);
-            (store.session_revision(), self.collect_visible_rows(store))
+            let active = store.active_request_id();
+            let active_folder = active.and_then(|id| {
+                store
+                    .session()
+                    .and_then(|session| session.request_folder_id(id))
+            });
+            (
+                store.session_revision(),
+                store.is_loading_collections(),
+                active,
+                active_folder,
+            )
         };
         self.last_session_revision = revision;
-        self.last_loading = visible.loading;
-        let active_changed = visible.active_request != self.last_active_request;
-        self.last_active_request = visible.active_request;
-        self.list_state.update(cx, |list, cx| {
-            let current_selected = list.selected_index();
-            let active_ix = {
-                let delegate = list.delegate_mut();
-                delegate.loading = visible.loading;
-                delegate.empty_message = visible.empty_message;
-                delegate.rows = visible.rows;
-                let current_valid =
-                    current_selected.is_some_and(|ix| delegate.row_id_at(ix).is_some());
-                (active_changed || !current_valid)
-                    .then(|| visible.active_request.and_then(|id| delegate.index_of(id)))
-            };
-            if let Some(ix) = active_ix {
-                list.set_selected_index(ix, window, cx);
+        self.last_loading = loading;
+        let active_changed = active_request != self.last_active_request;
+        self.last_active_request = active_request;
+        if active_changed && let Some(folder_id) = active_folder_id {
+            self.expanded_folders.insert(folder_id);
+        }
+
+        let (tree_items, next_snapshot) = {
+            let store = self.store.read(cx);
+            self.build_tree_snapshot(store)
+        };
+        *self.snapshot.borrow_mut() = next_snapshot;
+
+        let scroll_to_preferred = preferred_selection.is_some();
+        self.tree_state.update(cx, |tree, cx| {
+            let prev_selected_id = tree.selected_item().map(|item| item.id.clone());
+            tree.set_items(tree_items, cx);
+
+            let restored_ix = preferred_selection
+                .and_then(|id| tree.index_of(id))
+                .or_else(|| {
+                    active_changed
+                        .then(|| {
+                            active_request
+                                .map(request_tree_id)
+                                .and_then(|id| tree.index_of(&id))
+                        })
+                        .flatten()
+                })
+                .or_else(|| prev_selected_id.as_ref().and_then(|id| tree.index_of(id)))
+                .or_else(|| {
+                    active_request
+                        .map(request_tree_id)
+                        .and_then(|id| tree.index_of(&id))
+                });
+
+            tree.set_selected_index(restored_ix, cx);
+            if scroll_to_preferred && let Some(ix) = restored_ix {
+                tree.scroll_to_item(ix, ScrollStrategy::Nearest);
             }
-            cx.notify();
         });
+        cx.notify();
     }
 
-    fn sync_selected_row(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let active_request = self.store.read(cx).active_request_id();
-        self.list_state.update(cx, |list, cx| {
-            let active_ix = active_request.and_then(|id| list.delegate().index_of(id));
-            list.set_selected_index(active_ix, window, cx);
-            cx.notify();
+    fn build_tree_snapshot(&self, store: &WorkspaceStore) -> (Vec<TreeItem>, SidebarTreeSnapshot) {
+        if store.is_loading_collections() {
+            return (
+                Vec::new(),
+                SidebarTreeSnapshot {
+                    loading: true,
+                    empty_message: "Loading collection…",
+                    is_empty: true,
+                    ..SidebarTreeSnapshot::default()
+                },
+            );
+        }
+        let Some(session) = store.session() else {
+            return (
+                Vec::new(),
+                SidebarTreeSnapshot {
+                    loading: false,
+                    empty_message: "Select a collection to view requests.",
+                    is_empty: true,
+                    ..SidebarTreeSnapshot::default()
+                },
+            );
+        };
+
+        let mut requests_by_folder = group_requests_by_folder(session);
+        let search_active = !self.applied_search.is_empty();
+        let has_expandable_folders = session.folder_items().any(|folder| {
+            requests_by_folder
+                .get(&Some(folder.id))
+                .is_some_and(|children| !children.is_empty())
         });
+
+        let mut nodes = HashMap::with_capacity(session.folder_count());
+        let mut tree_items = Vec::with_capacity(session.folder_count());
+
+        for folder in session.folder_items() {
+            let children = requests_by_folder
+                .remove(&Some(folder.id))
+                .unwrap_or_default();
+            if let Some(item) = self.build_folder_tree_item(folder, children, &mut nodes) {
+                tree_items.push(item);
+            }
+        }
+
+        let root_requests = requests_by_folder.remove(&None).unwrap_or_default();
+        for entry in root_requests {
+            if search_active && !matches_request_search(entry.name, &self.applied_search) {
+                continue;
+            }
+            tree_items.push(insert_request_node(entry, None, &mut nodes));
+        }
+
+        let is_empty = tree_items.is_empty();
+        let empty_message = if search_active {
+            "No requests or folders match this search."
+        } else {
+            "No requests or folders yet. Use + to get started."
+        };
+
+        (
+            tree_items,
+            SidebarTreeSnapshot {
+                nodes,
+                loading: false,
+                empty_message,
+                active_request: session.active_request(),
+                is_empty,
+                has_expandable_folders,
+            },
+        )
     }
 
-    fn selected_request_id(&self, cx: &App) -> Option<Uuid> {
-        let list = self.list_state.read(cx);
-        list.selected_index()
-            .and_then(|ix| list.delegate().row_id_at(ix))
-            .or_else(|| self.store.read(cx).active_request_id())
-    }
-
-    fn emit_for_selected(
+    fn build_folder_tree_item(
         &self,
-        event: fn(Uuid) -> SidebarEvent,
+        folder: FolderListItem<'_>,
+        mut all_children: Vec<RequestListItem<'_>>,
+        nodes: &mut HashMap<SharedString, SidebarNodeData>,
+    ) -> Option<TreeItem> {
+        let search_active = !self.applied_search.is_empty();
+        let folder_matches = matches_request_search(folder.name, &self.applied_search);
+        if search_active && !folder_matches {
+            all_children.retain(|entry| matches_request_search(entry.name, &self.applied_search));
+        }
+
+        if search_active && !folder_matches && all_children.is_empty() {
+            return None;
+        }
+
+        let child_items: Vec<TreeItem> = all_children
+            .into_iter()
+            .map(|entry| insert_request_node(entry, Some(folder.id), nodes))
+            .collect();
+
+        let count = child_items.len();
+        let tree_id = folder_tree_id(folder.id);
+        let accessible: SharedString = match count {
+            0 => format!("Folder {}", folder.name).into(),
+            1 => format!("Folder {}, 1 request", folder.name).into(),
+            n => format!("Folder {}, {n} requests", folder.name).into(),
+        };
+        let count_label = (count > 0).then(|| SharedString::from(count.to_string()));
+        let expanded = !child_items.is_empty()
+            && (search_active || self.expanded_folders.contains(&folder.id));
+        nodes.insert(
+            tree_id.clone(),
+            SidebarNodeData::Folder(FolderNodeData {
+                id: folder.id,
+                name: SharedString::from(folder.name.to_owned()),
+                count_label,
+                accessible_name: accessible.clone(),
+            }),
+        );
+        Some(
+            TreeItem::new(tree_id, accessible)
+                .expanded(expanded)
+                .children(child_items),
+        )
+    }
+
+    fn selected_item(&self, cx: &App) -> Option<SelectedSidebarItem> {
+        let selected_id = self
+            .tree_state
+            .read(cx)
+            .selected_item()
+            .map(|item| item.id.clone());
+        let snapshot = self.snapshot.borrow();
+        if let Some(id) = selected_id
+            && let Some(node) = snapshot.nodes.get(&id)
+        {
+            return Some(node.target());
+        }
+        snapshot
+            .active_request
+            .map(request_tree_id)
+            .and_then(|id| snapshot.nodes.get(&id).map(SidebarNodeData::target))
+    }
+
+    fn activate_selected_item(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if window.has_active_dialog(cx) {
+            return;
+        }
+        let Some(item) = self.selected_item(cx) else {
+            return;
+        };
+        match item {
+            SelectedSidebarItem::Folder { id, has_children } => {
+                if !has_children || !self.applied_search.is_empty() {
+                    return;
+                }
+                let currently_expanded = self
+                    .tree_state
+                    .read(cx)
+                    .selected_entry()
+                    .is_some_and(TreeEntry::is_expanded);
+                if currently_expanded {
+                    self.expanded_folders.remove(&id);
+                } else {
+                    self.expanded_folders.insert(id);
+                }
+                let target_id = folder_tree_id(id);
+                self.sync_tree(Some(&target_id), cx);
+            }
+            SelectedSidebarItem::Request(request_id) => {
+                cx.emit(SidebarEvent::SelectRequest(request_id));
+            }
+        }
+    }
+
+    fn emit_for_selected_item(
+        &self,
+        folder_event: fn(Uuid) -> SidebarEvent,
+        request_event: fn(Uuid) -> SidebarEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !window.has_active_dialog(cx)
-            && let Some(id) = self.selected_request_id(cx)
-        {
-            cx.emit(event(id));
+        if window.has_active_dialog(cx) {
+            return;
         }
-    }
-
-    fn collect_visible_rows(&self, store: &WorkspaceStore) -> VisibleRows {
-        if store.is_loading_collections() {
-            return VisibleRows {
-                loading: true,
-                empty_message: "Loading collection…",
-                active_request: None,
-                rows: Vec::new(),
-            };
-        }
-        let Some(session) = store.session() else {
-            return VisibleRows {
-                loading: false,
-                empty_message: "Select a collection to view requests.",
-                active_request: None,
-                rows: Vec::new(),
-            };
+        let Some(item) = self.selected_item(cx) else {
+            return;
         };
-        let mut rows: Vec<SidebarRow> = session
-            .request_items()
-            .filter(|item| matches_request_search(item.name, &self.applied_search))
-            .map(|item| SidebarRow {
-                id: item.id,
-                position: item.position,
-                accessible_name: format!("{} {}", item.method.as_str(), item.name).into(),
-                method: item.method.clone(),
-                name: SharedString::from(item.name.to_owned()),
-            })
-            .collect();
-        rows.sort_unstable_by_key(|row| row.position);
-        let empty_message = if self.applied_search.is_empty() {
-            "No requests yet. Use + to create an HTTP request."
-        } else {
-            "No requests match this search."
-        };
-        VisibleRows {
-            loading: false,
-            empty_message,
-            active_request: session.active_request(),
-            rows,
+        match item {
+            SelectedSidebarItem::Folder { id, .. } => cx.emit(folder_event(id)),
+            SelectedSidebarItem::Request(request_id) => cx.emit(request_event(request_id)),
         }
     }
 
@@ -525,47 +816,339 @@ impl SidebarView {
     }
 
     #[cfg(test)]
-    pub(crate) const fn list_state(&self) -> &Entity<ListState<RequestListDelegate>> {
-        &self.list_state
+    pub(crate) const fn tree_state(&self) -> &Entity<TreeState> {
+        &self.tree_state
     }
+
+    #[cfg(test)]
+    pub(crate) fn focus_tree(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.tree_state
+            .update(cx, |tree, cx| tree.focus(window, cx));
+    }
+
+    fn render_toolbar(&self, can_bulk_toggle: bool, cx: &Context<Self>) -> impl IntoElement {
+        let workspace_focus_for_new = self.workspace_focus.clone();
+        let weak_for_more = cx.entity().downgrade();
+
+        h_flex()
+            .id("sidebar-toolbar")
+            .w_full()
+            .items_center()
+            .gap_1p5()
+            .p_3()
+            .can_drop(|drag, _, _| {
+                drag.downcast_ref::<DraggedRequest>()
+                    .is_some_and(|req| req.folder_id.is_some())
+            })
+            .drag_over::<DraggedRequest>(|style, drag, _, cx| {
+                if drag.folder_id.is_some() {
+                    let theme = cx.theme();
+                    style
+                        .bg(theme.drop_target)
+                        .border_1()
+                        .border_color(theme.drag_border)
+                } else {
+                    style
+                }
+            })
+            .on_drop::<DraggedRequest>(cx.listener(|_, drag: &DraggedRequest, _, cx| {
+                if drag.folder_id.is_some() {
+                    cx.emit(SidebarEvent::MoveRequestToFolder {
+                        request_id: drag.id,
+                        target_folder_id: None,
+                    });
+                }
+            }))
+            .child(
+                div().flex_1().min_w_0().child(
+                    Input::new(&self.search_input)
+                        .id("sidebar-search")
+                        .aria_label("Search requests and folders"),
+                ),
+            )
+            .child(
+                Button::new("new-item-button")
+                    .outline()
+                    .icon(IconName::Plus)
+                    .tooltip("Create request or folder")
+                    .accessibility_label("Create request or folder")
+                    .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+                        menu.action_context(workspace_focus_for_new.clone())
+                            .item(
+                                PopupMenuItem::new("New Request")
+                                    .icon(IconName::Plus)
+                                    .action(Box::new(NewRequest)),
+                            )
+                            .item(
+                                PopupMenuItem::new("New Folder")
+                                    .icon(LucideIcon::FolderPlus)
+                                    .action(Box::new(NewFolder)),
+                            )
+                    }),
+            )
+            .child(
+                Button::new("sidebar-more-button")
+                    .ghost()
+                    .icon(IconName::EllipsisVertical)
+                    .tooltip("Folder actions")
+                    .accessibility_label("Folder actions")
+                    .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+                        let w_expand = weak_for_more.clone();
+                        let w_collapse = weak_for_more.clone();
+                        menu.item(
+                            PopupMenuItem::new("Expand All Folders")
+                                .icon(IconName::FolderOpen)
+                                .disabled(!can_bulk_toggle)
+                                .on_click(move |_, _, cx| {
+                                    let _ = w_expand.update(cx, |this, cx| {
+                                        this.expand_all_folders(cx);
+                                    });
+                                }),
+                        )
+                        .item(
+                            PopupMenuItem::new("Collapse All Folders")
+                                .icon(IconName::FolderClosed)
+                                .disabled(!can_bulk_toggle)
+                                .on_click(move |_, _, cx| {
+                                    let _ = w_collapse.update(cx, |this, cx| {
+                                        this.collapse_all_folders(cx);
+                                    });
+                                }),
+                        )
+                    }),
+            )
+    }
+
+    fn render_tree_content(&self, cx: &Context<Self>) -> impl IntoElement {
+        let muted_fg = cx.theme().muted_foreground;
+        let (loading, is_empty, empty_message) = {
+            let snap = self.snapshot.borrow();
+            (snap.loading, snap.is_empty, snap.empty_message)
+        };
+
+        if loading {
+            return h_flex()
+                .w_full()
+                .items_center()
+                .gap_2()
+                .px_3()
+                .py_4()
+                .text_xs()
+                .text_color(muted_fg)
+                .child(Spinner::new().small())
+                .child("Loading collection…")
+                .into_any_element();
+        }
+        if is_empty {
+            return div()
+                .w_full()
+                .px_3()
+                .py_4()
+                .text_xs()
+                .text_color(muted_fg)
+                .child(empty_message)
+                .into_any_element();
+        }
+
+        let snapshot_for_render = Rc::clone(&self.snapshot);
+        let tree_state_for_render = self.tree_state.clone();
+        let weak_for_render = cx.entity().downgrade();
+        let snapshot_for_menu = Rc::clone(&self.snapshot);
+        let weak_for_menu = weak_for_render.clone();
+
+        tree(
+            &self.tree_state,
+            move |_ix, entry, _selected, _window, cx| {
+                let snap = snapshot_for_render.borrow();
+                match snap.nodes.get(&entry.item().id) {
+                    Some(SidebarNodeData::Folder(folder)) => render_folder_row(
+                        folder,
+                        entry,
+                        tree_state_for_render.clone(),
+                        weak_for_render.clone(),
+                        cx,
+                    ),
+                    Some(SidebarNodeData::Request(row)) => render_request_row(
+                        row,
+                        entry,
+                        snap.active_request == Some(row.id),
+                        tree_state_for_render.clone(),
+                        weak_for_render.clone(),
+                        cx,
+                    ),
+                    None => ListItem::new(entry.item().id.clone()),
+                }
+            },
+        )
+        .context_menu(move |_ix, entry, menu, _window, cx| {
+            let target = snapshot_for_menu
+                .borrow()
+                .nodes
+                .get(&entry.item().id)
+                .map(SidebarNodeData::target);
+            let danger = cx.theme().danger;
+            match target {
+                Some(SelectedSidebarItem::Folder { id, .. }) => {
+                    build_folder_context_menu(id, menu, danger, &weak_for_menu)
+                }
+                Some(SelectedSidebarItem::Request(id)) => {
+                    build_request_context_menu(id, menu, danger, &weak_for_menu)
+                }
+                None => menu,
+            }
+        })
+        .px_3()
+        .pb_3()
+        .size_full()
+        .into_any_element()
+    }
+}
+
+fn group_requests_by_folder(
+    session: &CollectionSession,
+) -> HashMap<Option<Uuid>, Vec<RequestListItem<'_>>> {
+    let mut grouped: HashMap<Option<Uuid>, Vec<RequestListItem<'_>>> = HashMap::new();
+    for item in session.request_items() {
+        grouped.entry(item.folder_id).or_default().push(item);
+    }
+    for group in grouped.values_mut() {
+        group.sort_unstable_by_key(|entry| (entry.position, entry.id));
+    }
+    grouped
+}
+
+fn insert_request_node(
+    entry: RequestListItem<'_>,
+    folder_id: Option<Uuid>,
+    nodes: &mut HashMap<SharedString, SidebarNodeData>,
+) -> TreeItem {
+    let tree_id = request_tree_id(entry.id);
+    let accessible: SharedString = format!("{} {}", entry.method.as_str(), entry.name).into();
+    let label: SharedString = entry.name.to_owned().into();
+    nodes.insert(
+        tree_id.clone(),
+        SidebarNodeData::Request(RequestNodeData {
+            id: entry.id,
+            folder_id,
+            method: entry.method.clone(),
+            name: label,
+            accessible_name: accessible.clone(),
+        }),
+    );
+    TreeItem::new(tree_id, accessible)
+}
+
+fn build_folder_context_menu(
+    folder_id: Uuid,
+    menu: PopupMenu,
+    danger: gpui_kit::Hsla,
+    weak_sidebar: &WeakEntity<SidebarView>,
+) -> PopupMenu {
+    let w_new_req = weak_sidebar.clone();
+    let w_rename = weak_sidebar.clone();
+    let w_dup = weak_sidebar.clone();
+    let w_del = weak_sidebar.clone();
+    menu.item(
+        PopupMenuItem::new("New HTTP request")
+            .icon(IconName::Plus)
+            .on_click(move |_, _, cx| {
+                let _ = w_new_req.update(cx, |this, cx| {
+                    this.expanded_folders.insert(folder_id);
+                    cx.emit(SidebarEvent::NewRequest(Some(folder_id)));
+                });
+            }),
+    )
+    .separator()
+    .item(
+        PopupMenuItem::new("Rename…")
+            .icon(LucideIcon::Pencil)
+            .on_click(move |_, _, cx| {
+                let _ = w_rename.update(cx, |_, cx| {
+                    cx.emit(SidebarEvent::RenameFolder(folder_id));
+                });
+            }),
+    )
+    .item(
+        PopupMenuItem::new("Duplicate")
+            .icon(IconName::Copy)
+            .on_click(move |_, _, cx| {
+                let _ = w_dup.update(cx, |_, cx| {
+                    cx.emit(SidebarEvent::DuplicateFolder(folder_id));
+                });
+            }),
+    )
+    .separator()
+    .item(
+        PopupMenuItem::element(move |_, cx| div().text_color(cx.theme().danger).child("Delete"))
+            .icon(Icon::new(LucideIcon::Trash).text_color(danger))
+            .on_click(move |_, _, cx| {
+                let _ = w_del.update(cx, |_, cx| {
+                    cx.emit(SidebarEvent::DeleteFolder(folder_id));
+                });
+            }),
+    )
+}
+
+fn build_request_context_menu(
+    request_id: Uuid,
+    menu: PopupMenu,
+    danger: gpui_kit::Hsla,
+    weak_sidebar: &WeakEntity<SidebarView>,
+) -> PopupMenu {
+    let w_rename = weak_sidebar.clone();
+    let w_dup = weak_sidebar.clone();
+    let w_curl = weak_sidebar.clone();
+    let w_del = weak_sidebar.clone();
+    menu.item(
+        PopupMenuItem::new("Rename…")
+            .icon(LucideIcon::Pencil)
+            .on_click(move |_, _, cx| {
+                let _ = w_rename.update(cx, |_, cx| {
+                    cx.emit(SidebarEvent::RenameRequest(request_id));
+                });
+            }),
+    )
+    .item(
+        PopupMenuItem::new("Duplicate")
+            .icon(IconName::Copy)
+            .on_click(move |_, _, cx| {
+                let _ = w_dup.update(cx, |_, cx| {
+                    cx.emit(SidebarEvent::DuplicateRequest(request_id));
+                });
+            }),
+    )
+    .item(
+        PopupMenuItem::new("Copy as cURL")
+            .icon(IconName::SquareTerminal)
+            .on_click(move |_, _, cx| {
+                let _ = w_curl.update(cx, |_, cx| {
+                    cx.emit(SidebarEvent::CopyRequestAsCurl(request_id));
+                });
+            }),
+    )
+    .separator()
+    .item(
+        PopupMenuItem::element(move |_, cx| div().text_color(cx.theme().danger).child("Delete"))
+            .icon(Icon::new(LucideIcon::Trash).text_color(danger))
+            .on_click(move |_, _, cx| {
+                let _ = w_del.update(cx, |_, cx| {
+                    cx.emit(SidebarEvent::DeleteRequest(request_id));
+                });
+            }),
+    )
 }
 
 impl Render for SidebarView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let bg = cx.theme().sidebar;
-        let workspace_focus = self.workspace_focus.clone();
+        let workspace_focus_for_empty = self.workspace_focus.clone();
+        let can_bulk_toggle =
+            self.snapshot.borrow().has_expandable_folders && self.applied_search.is_empty();
 
         v_flex()
             .size_full()
             .bg(bg)
-            .child(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .gap_2()
-                    .p_3()
-                    .child(
-                        div().flex_1().min_w_0().child(
-                            Input::new(&self.search_input)
-                                .id("sidebar-search")
-                                .aria_label("Search request names"),
-                        ),
-                    )
-                    .child(
-                        Button::new("new-request-button")
-                            .outline()
-                            .icon(IconName::Plus)
-                            .tooltip_with_action(
-                                "Create HTTP request",
-                                &NewRequest,
-                                Some(WORKSPACE_KEY_CONTEXT),
-                            )
-                            .accessibility_label("Create HTTP request")
-                            .on_click(cx.listener(|_, _, _, cx| {
-                                cx.emit(SidebarEvent::NewRequest);
-                            })),
-                    ),
-            )
+            .child(self.render_toolbar(can_bulk_toggle, cx))
             .child(
                 div()
                     .id("sidebar-request-list")
@@ -573,25 +1156,65 @@ impl Render for SidebarView {
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .on_action(cx.listener(|this, _: &RenameSelectedRequest, window, cx| {
-                        this.emit_for_selected(SidebarEvent::RenameRequest, window, cx);
+                    .on_action(cx.listener(|this, _: &ActivateSidebarItem, window, cx| {
+                        this.activate_selected_item(window, cx);
                     }))
                     .on_action(
-                        cx.listener(|this, _: &DuplicateSelectedRequest, window, cx| {
-                            this.emit_for_selected(SidebarEvent::DuplicateRequest, window, cx);
+                        cx.listener(|this, _: &RenameSelectedSidebarItem, window, cx| {
+                            this.emit_for_selected_item(
+                                SidebarEvent::RenameFolder,
+                                SidebarEvent::RenameRequest,
+                                window,
+                                cx,
+                            );
                         }),
                     )
-                    .on_action(cx.listener(|this, _: &DeleteSelectedRequest, window, cx| {
-                        this.emit_for_selected(SidebarEvent::DeleteRequest, window, cx);
+                    .on_action(
+                        cx.listener(|this, _: &DuplicateSelectedSidebarItem, window, cx| {
+                            this.emit_for_selected_item(
+                                SidebarEvent::DuplicateFolder,
+                                SidebarEvent::DuplicateRequest,
+                                window,
+                                cx,
+                            );
+                        }),
+                    )
+                    .on_action(
+                        cx.listener(|this, _: &DeleteSelectedSidebarItem, window, cx| {
+                            this.emit_for_selected_item(
+                                SidebarEvent::DeleteFolder,
+                                SidebarEvent::DeleteRequest,
+                                window,
+                                cx,
+                            );
+                        }),
+                    )
+                    .can_drop(|drag, _, _| {
+                        drag.downcast_ref::<DraggedRequest>()
+                            .is_some_and(|req| req.folder_id.is_some())
+                    })
+                    .on_drop::<DraggedRequest>(cx.listener(|_, drag: &DraggedRequest, _, cx| {
+                        if drag.folder_id.is_some() {
+                            cx.emit(SidebarEvent::MoveRequestToFolder {
+                                request_id: drag.id,
+                                target_folder_id: None,
+                            });
+                        }
                     }))
                     .context_menu(move |menu, _, _| {
-                        menu.action_context(workspace_focus.clone()).item(
-                            PopupMenuItem::new("New HTTP request")
-                                .icon(IconName::Plus)
-                                .action(Box::new(NewRequest)),
-                        )
+                        menu.action_context(workspace_focus_for_empty.clone())
+                            .item(
+                                PopupMenuItem::new("New Request")
+                                    .icon(IconName::Plus)
+                                    .action(Box::new(NewRequest)),
+                            )
+                            .item(
+                                PopupMenuItem::new("New Folder")
+                                    .icon(LucideIcon::FolderPlus)
+                                    .action(Box::new(NewFolder)),
+                            )
                     })
-                    .child(List::new(&self.list_state).px_3().pb_3().size_full()),
+                    .child(self.render_tree_content(cx)),
             )
     }
 }
@@ -607,7 +1230,7 @@ mod tests {
     use pakpos::{
         collections::{CollectionRequest, CollectionSummary},
         models::Request,
-        storage::CollectionStore,
+        storage::{CollectionStore, CollectionWrite},
     };
 
     use super::*;
@@ -632,7 +1255,8 @@ mod tests {
     fn assert_virtualized_list_fills_bottom(window: &mut Window, cx: &mut App, ids: &[Uuid]) {
         window.render_frame(cx);
         assert!(window.try_find("sidebar-search").is_some());
-        assert!(window.try_find("new-request-button").is_some());
+        assert!(window.try_find("new-item-button").is_some());
+        assert!(window.try_find("sidebar-more-button").is_some());
 
         let viewport_bottom = window.viewport_size().height;
         let mut mounted_count = 0usize;
@@ -682,8 +1306,15 @@ mod tests {
                 .iter()
                 .map(|req| req.summary.clone())
                 .collect();
-            db.save_collection(&collection, &summaries, &seeded_requests, &[])
-                .expect("save seeded collection");
+            db.save_collection(
+                &collection,
+                CollectionWrite {
+                    changed_summaries: &summaries,
+                    changed_requests: &seeded_requests,
+                    ..CollectionWrite::default()
+                },
+            )
+            .expect("save seeded collection");
         }
 
         let window_height = px(240.);

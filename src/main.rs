@@ -20,8 +20,8 @@ use gpui_kit::{
 use pakpos::config::APPLICATION_ID;
 
 // Extra Lucide icons not included in `gpui_kit::assets::Assets` (used for
-// rename and delete actions).
-icon_assets!(ExtraIcons, [Pencil, Trash]);
+// rename, delete, and new-folder actions).
+icon_assets!(ExtraIcons, [Pencil, Trash, FolderPlus]);
 
 /// Composite GPUI [`AssetSource`] combining `gpui-kit`'s default component
 /// [`Assets`] with only the extra Lucide icons Pakpos uses ([`ExtraIcons`]).

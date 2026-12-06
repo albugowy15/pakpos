@@ -69,10 +69,11 @@ Pakpos isn't trying to replace an entire enterprise API platform. It is built fo
 ### Local-First SQLite Collections & Seamless Interchange
 
 - **Embedded SQLite storage** at `$XDG_DATA_HOME/pakpos/pakpos.sqlite3` (defaults to `~/.local/share/pakpos/pakpos.sqlite3`) — transactional incremental writes, lazy request loading, and automatic restoration of each request's latest text response.
-- **No Save button required**: text edits autosave on focus loss, while discrete actions (method, toggles, renames, duplicates, deletes) persist immediately.
+- **Collapsible folders & drag-and-drop organization**: group related requests into single-level folders inside each collection, expand/collapse individually or all at once, rename/duplicate/cascade-delete folders, and drag requests directly into, between, or out of folders.
+- **No Save button required**: text edits autosave on focus loss, while discrete actions (method, toggles, renames, duplicates, deletes, folder moves) persist immediately.
 - **Fast at scale**: opening a 1,000-request collection reads metadata in a single query (`~2–3.5 ms` in the [`storage_performance`](examples/storage_performance.rs) benchmark) without loading unrelated request bodies.
 - **cURL import & export**: copy any request as a shell-safe cURL command, or paste a cURL command to fill the editor (parsed strictly as data — never executed through a shell).
-- **Postman, Swagger 2.0, and OpenAPI 3.0 / 3.1 interoperability**: import collections from local files, HTTP(S) URLs, or pasted JSON/YAML with automatic format detection, live preview, server/base-URL selection, local `$ref` resolution, and schema skeleton synthesis; export any collection back to **Postman Collection v2.1 (JSON)** or **OpenAPI 3.1 / 3.0 (JSON or YAML)** with private `0600` file writes.
+- **Postman, Swagger 2.0, and OpenAPI 3.0 / 3.1 interoperability**: import collections from local files, HTTP(S) URLs, or pasted JSON/YAML with automatic format detection, live preview, folder/tag preservation, server/base-URL selection, local `$ref` resolution, and schema skeleton synthesis; export any collection (including folders and tags) back to **Postman Collection v2.1 (JSON)** or **OpenAPI 3.1 / 3.0 (JSON or YAML)** with private `0600` file writes.
 
 ![Pakpos collections](https://github.com/user-attachments/assets/fbd7a0d0-5f38-41e4-85b9-9ef630aa996a)
 ![Pakpos context menu](https://github.com/user-attachments/assets/695c23b5-ad19-48f6-875a-1ec775074d0d)
@@ -191,6 +192,8 @@ Want to explore the architecture in depth? Read [`ARCHITECTURE.md`](ARCHITECTURE
 | `Ctrl+O`                                       | Focus the collection picker                                                              |
 | `Ctrl+N`                                       | Create a new collection                                                                  |
 | `Ctrl+Shift+N`                                 | Create a new HTTP request                                                                |
+| `Ctrl+Shift+F`                                 | Create a new folder                                                                      |
+| `F2` / `Ctrl+D` / `Delete`                     | Rename / duplicate / delete the selected sidebar folder or request                       |
 | `Ctrl+F`                                       | Search in response body or headers (`Enter` / `Shift+Enter` to navigate, `Esc` to close) |
 | `Ctrl+Alt+Left` / `Ctrl+Alt+Right`             | Collapse / expand the section at cursor                                                  |
 | `Ctrl+Alt+Shift+Left` / `Ctrl+Alt+Shift+Right` | Collapse / expand all sections                                                           |

@@ -1,12 +1,12 @@
-//! SQLite persistence adapter for collections, requests, per-mode bodies, and responses.
+//! SQLite persistence adapter for collections, folders, requests, per-mode bodies, and responses.
 //!
 //! [`CollectionStore`] owns one connection and exposes collection-level
 //! operations rather than table-specific repositories. A save validates
-//! ownership and commits its collection, request, field, body, and deletion
-//! changes in one transaction, so callers never observe partial state.
+//! ownership and commits its collection, folder, request, field, body, and
+//! deletion changes in one transaction, so callers never observe partial state.
 //!
 //! Normal reads are deliberately lazy: collection lists return summaries,
-//! request lists read lightweight metadata from `requests` without touching
+//! folder and request lists read lightweight metadata without touching
 //! `request_bodies` or `request_fields`, and full request details load only
 //! when selected. Switching body modes updates `requests.body_mode` and loads
 //! that mode's persisted content from SQLite without losing inactive modes.
@@ -32,7 +32,7 @@ use uuid::Uuid;
 use rusqlite::trace::{TraceEvent, TraceEventCodes};
 
 use crate::{
-    collections::{CollectionRequest, CollectionSummary, RequestSummary},
+    collections::{CollectionRequest, CollectionSummary, FolderSummary, RequestSummary},
     config::STORAGE_BUSY_TIMEOUT,
     models::{
         BodyMode, KeyValue, Method, MultipartField, MultipartValue, Request, RequestBody,
@@ -90,16 +90,37 @@ impl rusqlite::ToSql for SqlId {
     }
 }
 
+/// Borrowed batch of folder and request changes committed atomically by
+/// [`CollectionStore::save_collection`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CollectionWrite<'a> {
+    /// Folders to insert or update.
+    pub changed_folders: &'a [FolderSummary],
+    /// Folder UUIDs to delete (cascading to persisted child requests).
+    pub deleted_folders: &'a [Uuid],
+    /// Request metadata rows to update without rewriting request bodies or fields.
+    pub changed_summaries: &'a [RequestSummary],
+    /// Full requests to insert or update.
+    pub changed_requests: &'a [CollectionRequest],
+    /// Request UUIDs to delete.
+    pub deleted_requests: &'a [Uuid],
+}
+
 /// Transactional SQLite repository owning a single short-lived database connection.
 ///
 /// # Examples
 ///
 /// ```
-/// use pakpos::{collections::CollectionSummary, storage::CollectionStore};
+/// use pakpos::{
+///     collections::CollectionSummary,
+///     storage::{CollectionStore, CollectionWrite},
+/// };
 ///
 /// let mut store = CollectionStore::open_in_memory().unwrap();
 /// let summary = CollectionSummary::new("Personal");
-/// store.save_collection(&summary, &[], &[], &[]).unwrap();
+/// store
+///     .save_collection(&summary, CollectionWrite::default())
+///     .unwrap();
 /// assert_eq!(store.list_collections().unwrap(), vec![summary]);
 /// ```
 pub struct CollectionStore {
@@ -278,15 +299,15 @@ impl CollectionStore {
         Ok(())
     }
 
-    /// Lists lightweight request summaries for `collection_id` in display order.
+    /// Lists lightweight folder summaries for `collection_id` in display order.
     ///
     /// # Errors
     ///
     /// Returns [`StorageError`] if querying SQLite fails or stored metadata is invalid.
-    pub fn list_requests(&self, collection_id: Uuid) -> Result<Vec<RequestSummary>, StorageError> {
+    pub fn list_folders(&self, collection_id: Uuid) -> Result<Vec<FolderSummary>, StorageError> {
         let mut statement = self.connection.prepare(
-            "SELECT id, name, position, method
-             FROM requests
+            "SELECT id, name, position
+             FROM folders
              WHERE collection_id = ?1
              ORDER BY position, id",
         )?;
@@ -295,15 +316,49 @@ impl CollectionStore {
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
                 row.get::<_, u32>(2)?,
-                row.get::<_, String>(3)?,
             ))
         })?;
 
         rows.map(|row| {
-            let (id, name, position, method) = row?;
+            let (id, name, position) = row?;
+            Ok(FolderSummary {
+                id: parse_uuid(&id)?,
+                collection_id,
+                name,
+                position,
+            })
+        })
+        .collect()
+    }
+
+    /// Lists lightweight request summaries for `collection_id` in display order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] if querying SQLite fails or stored metadata is invalid.
+    pub fn list_requests(&self, collection_id: Uuid) -> Result<Vec<RequestSummary>, StorageError> {
+        let mut statement = self.connection.prepare(
+            "SELECT id, folder_id, name, position, method
+             FROM requests
+             WHERE collection_id = ?1
+             ORDER BY position, id",
+        )?;
+        let rows = statement.query_map([SqlId::new(collection_id)], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, u32>(3)?,
+                row.get::<_, String>(4)?,
+            ))
+        })?;
+
+        rows.map(|row| {
+            let (id, folder_id, name, position, method) = row?;
             Ok(RequestSummary {
                 id: parse_uuid(&id)?,
                 collection_id,
+                folder_id: folder_id.as_deref().map(parse_uuid).transpose()?,
                 name,
                 position,
                 method: parse_http_method(&method)?,
@@ -323,25 +378,26 @@ impl CollectionStore {
         let row = self
             .connection
             .query_row(
-                "SELECT collection_id, name, position, method, url, body_mode
+                "SELECT collection_id, folder_id, name, position, method, url, body_mode
                  FROM requests
                  WHERE id = ?1",
                 [SqlId::new(request_id)],
                 |row| {
                     Ok((
                         row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, u32>(2)?,
-                        row.get::<_, String>(3)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, u32>(3)?,
                         row.get::<_, String>(4)?,
                         row.get::<_, String>(5)?,
+                        row.get::<_, String>(6)?,
                     ))
                 },
             )
             .optional()?
             .ok_or(StorageError::RequestNotFound(request_id))?;
 
-        let (collection_id, name, position, method, url, body_mode_str) = row;
+        let (collection_id, folder_id, name, position, method, url, body_mode_str) = row;
         let body_mode =
             BodyMode::parse(&body_mode_str).ok_or_else(|| StorageError::InvalidData {
                 message: format!("request {request_id} has unknown body mode {body_mode_str:?}"),
@@ -355,6 +411,7 @@ impl CollectionStore {
             summary: RequestSummary {
                 id: request_id,
                 collection_id: parse_uuid(&collection_id)?,
+                folder_id: folder_id.as_deref().map(parse_uuid).transpose()?,
                 name,
                 position,
                 method: method.clone(),
@@ -546,8 +603,9 @@ impl CollectionStore {
         Ok(changed > 0)
     }
 
-    /// Loads a consistent, complete snapshot for explicit interchange export.
-    /// Normal collection navigation continues to use the lazy list/load methods.
+    /// Loads a consistent, complete snapshot (collection metadata, ordered
+    /// folders, and full requests) for explicit interchange export. Normal
+    /// collection navigation continues to use the lazy list/load methods.
     ///
     /// # Errors
     ///
@@ -556,7 +614,14 @@ impl CollectionStore {
     pub fn load_collection_for_export(
         &self,
         collection_id: Uuid,
-    ) -> Result<(CollectionSummary, Vec<CollectionRequest>), StorageError> {
+    ) -> Result<
+        (
+            CollectionSummary,
+            Vec<FolderSummary>,
+            Vec<CollectionRequest>,
+        ),
+        StorageError,
+    > {
         // A read transaction gives export one point-in-time view even if another
         // Pakpos process writes between the metadata and detail queries.
         // `unchecked_transaction` is needed because these read helpers take
@@ -572,6 +637,7 @@ impl CollectionStore {
             .ok_or_else(|| StorageError::InvalidData {
                 message: format!("collection {collection_id} was not found"),
             })?;
+        let folders = self.list_folders(collection_id)?;
         let summaries = self.list_requests(collection_id)?;
         let requests = summaries
             .into_iter()
@@ -583,26 +649,27 @@ impl CollectionStore {
                 id: collection_id,
                 name,
             },
+            folders,
             requests,
         ))
     }
 
-    /// Atomically persists collection metadata, modified requests, summary
-    /// updates, and request deletions in one SQLite transaction.
+    /// Atomically persists collection metadata, folder updates/deletions,
+    /// modified requests, summary updates, and request deletions in one SQLite
+    /// transaction.
     ///
     /// # Errors
     ///
-    /// Returns [`StorageError::InvalidData`] if collection/request ownership or
-    /// names are invalid, [`StorageError::RequestNotFound`] if a summary update
-    /// targets a missing request, or [`StorageError::Database`] on SQLite failures.
+    /// Returns [`StorageError::InvalidData`] if collection/folder/request
+    /// ownership, names, or folder references are invalid,
+    /// [`StorageError::RequestNotFound`] if a summary update targets a missing
+    /// request, or [`StorageError::Database`] on SQLite failures.
     pub fn save_collection(
         &mut self,
         collection: &CollectionSummary,
-        changed_summaries: &[RequestSummary],
-        changed_requests: &[CollectionRequest],
-        deleted_requests: &[Uuid],
+        write: CollectionWrite<'_>,
     ) -> Result<(), StorageError> {
-        validate_changes(collection, changed_summaries, changed_requests)?;
+        validate_changes(collection, &write)?;
         // One transaction is the persistence boundary for the aggregate. Header
         // replacement or a later request failure must roll back earlier writes.
         let transaction = self.connection.transaction()?;
@@ -612,31 +679,62 @@ impl CollectionStore {
             params![SqlId::new(collection.id), collection.name],
         )?;
 
-        if !deleted_requests.is_empty() {
+        if !write.deleted_requests.is_empty() {
             let mut delete_stmt =
                 transaction.prepare("DELETE FROM requests WHERE id = ?1 AND collection_id = ?2")?;
-            for request_id in deleted_requests {
+            for request_id in write.deleted_requests {
                 delete_stmt.execute(params![SqlId::new(*request_id), SqlId::new(collection.id)])?;
             }
         }
 
-        let mut saved_request_ids = HashSet::with_capacity(changed_requests.len());
-        for request in changed_requests {
+        if !write.deleted_folders.is_empty() {
+            let mut delete_folder_stmt =
+                transaction.prepare("DELETE FROM folders WHERE id = ?1 AND collection_id = ?2")?;
+            for folder_id in write.deleted_folders {
+                delete_folder_stmt
+                    .execute(params![SqlId::new(*folder_id), SqlId::new(collection.id)])?;
+            }
+        }
+
+        if !write.changed_folders.is_empty() {
+            let mut upsert_folder_stmt = transaction.prepare(
+                "INSERT INTO folders (id, collection_id, name, position)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(id) DO UPDATE SET
+                    collection_id = excluded.collection_id,
+                    name = excluded.name,
+                    position = excluded.position",
+            )?;
+            for folder in write.changed_folders {
+                upsert_folder_stmt.execute(params![
+                    SqlId::new(folder.id),
+                    SqlId::new(folder.collection_id),
+                    folder.name,
+                    folder.position,
+                ])?;
+            }
+        }
+
+        verify_referenced_folders(&transaction, collection.id, &write)?;
+
+        let mut saved_request_ids = HashSet::with_capacity(write.changed_requests.len());
+        for request in write.changed_requests {
             save_request(&transaction, request)?;
             saved_request_ids.insert(request.summary.id);
         }
 
-        if !changed_summaries.is_empty() {
+        if !write.changed_summaries.is_empty() {
             let mut update_stmt = transaction.prepare(
                 "UPDATE requests
-                 SET name = ?1, position = ?2
-                 WHERE id = ?3 AND collection_id = ?4",
+                 SET folder_id = ?1, name = ?2, position = ?3
+                 WHERE id = ?4 AND collection_id = ?5",
             )?;
-            for summary in changed_summaries {
+            for summary in write.changed_summaries {
                 if saved_request_ids.contains(&summary.id) {
                     continue;
                 }
                 let changed = update_stmt.execute(params![
+                    summary.folder_id.map(SqlId::new),
                     summary.name,
                     summary.position,
                     SqlId::new(summary.id),
@@ -659,7 +757,10 @@ impl CollectionStore {
                     row.get(0)
                 })?;
         if !has_collections {
-            self.save_collection(&CollectionSummary::new("Personal"), &[], &[], &[])?;
+            self.save_collection(
+                &CollectionSummary::new("Personal"),
+                CollectionWrite::default(),
+            )?;
         }
         Ok(())
     }
@@ -964,18 +1065,33 @@ fn load_multipart_fields(
 
 fn validate_changes(
     collection: &CollectionSummary,
-    summaries: &[RequestSummary],
-    requests: &[CollectionRequest],
+    write: &CollectionWrite<'_>,
 ) -> Result<(), StorageError> {
     if collection.name.trim().is_empty() {
         return Err(StorageError::InvalidData {
             message: "a collection name cannot be empty".to_owned(),
         });
     }
-    for summary in summaries
-        .iter()
-        .chain(requests.iter().map(|request| &request.summary))
-    {
+    for folder in write.changed_folders {
+        if folder.collection_id != collection.id {
+            return Err(StorageError::InvalidData {
+                message: format!("folder {} does not belong to this collection", folder.id),
+            });
+        }
+        if folder.name.trim().is_empty() {
+            return Err(StorageError::InvalidData {
+                message: format!("folder {} has an empty name", folder.id),
+            });
+        }
+    }
+    let deleted_folders: Option<HashSet<Uuid>> = (!write.deleted_folders.is_empty())
+        .then(|| write.deleted_folders.iter().copied().collect());
+    for summary in write.changed_summaries.iter().chain(
+        write
+            .changed_requests
+            .iter()
+            .map(|request| &request.summary),
+    ) {
         if summary.collection_id != collection.id {
             return Err(StorageError::InvalidData {
                 message: format!("request {} does not belong to this collection", summary.id),
@@ -984,6 +1100,69 @@ fn validate_changes(
         if summary.name.trim().is_empty() {
             return Err(StorageError::InvalidData {
                 message: format!("request {} has an empty name", summary.id),
+            });
+        }
+        if let Some(folder_id) = summary.folder_id
+            && deleted_folders
+                .as_ref()
+                .is_some_and(|deleted| deleted.contains(&folder_id))
+        {
+            return Err(StorageError::InvalidData {
+                message: format!(
+                    "request {} references deleted folder {folder_id}",
+                    summary.id
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn verify_referenced_folders(
+    transaction: &Transaction<'_>,
+    collection_id: Uuid,
+    write: &CollectionWrite<'_>,
+) -> Result<(), StorageError> {
+    let mut referenced = write
+        .changed_requests
+        .iter()
+        .map(|request| request.summary.folder_id)
+        .chain(
+            write
+                .changed_summaries
+                .iter()
+                .map(|summary| summary.folder_id),
+        )
+        .flatten()
+        .peekable();
+    if referenced.peek().is_none() {
+        return Ok(());
+    }
+    // Folders in `changed_folders` already passed ownership validation and were
+    // upserted into `folders` earlier in this transaction, so skip SQL re-checks.
+    let mut checked_folders: HashSet<Uuid> = write
+        .changed_folders
+        .iter()
+        .map(|folder| folder.id)
+        .collect();
+    let mut check_stmt = None;
+    for folder_id in referenced {
+        if !checked_folders.insert(folder_id) {
+            continue;
+        }
+        let statement = match check_stmt.as_mut() {
+            Some(statement) => statement,
+            None => check_stmt.insert(transaction.prepare(
+                "SELECT EXISTS(SELECT 1 FROM folders WHERE id = ?1 AND collection_id = ?2)",
+            )?),
+        };
+        let exists: bool = statement.query_row(
+            params![SqlId::new(folder_id), SqlId::new(collection_id)],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            return Err(StorageError::InvalidData {
+                message: format!("folder {folder_id} does not belong to this collection"),
             });
         }
     }
@@ -997,10 +1176,11 @@ fn save_request(
     let request_id = SqlId::new(request.summary.id);
     let body_mode = request.request.body.mode();
     transaction.execute(
-        "INSERT INTO requests (id, collection_id, name, position, method, url, body_mode)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+        "INSERT INTO requests (id, collection_id, folder_id, name, position, method, url, body_mode)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
          ON CONFLICT(id) DO UPDATE SET
             collection_id = excluded.collection_id,
+            folder_id = excluded.folder_id,
             name = excluded.name,
             position = excluded.position,
             method = excluded.method,
@@ -1009,6 +1189,7 @@ fn save_request(
         params![
             request_id,
             SqlId::new(request.summary.collection_id),
+            request.summary.folder_id.map(SqlId::new),
             request.summary.name,
             request.summary.position,
             request.request.method.as_str(),

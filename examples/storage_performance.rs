@@ -14,7 +14,7 @@ use std::{
 use pakpos::{
     collections::{CollectionRequest, CollectionSummary},
     models::{KeyValue, Method, Request, RequestBody},
-    storage::{CollectionStore, StorageError},
+    storage::{CollectionStore, CollectionWrite, StorageError},
 };
 use uuid::Uuid;
 
@@ -144,9 +144,10 @@ fn run_measurement(arguments: &[std::ffi::OsString]) -> Result<(), Box<dyn std::
                     id: collection_id,
                     name: "Large collection".to_owned(),
                 },
-                &[],
-                std::slice::from_ref(request),
-                &[],
+                CollectionWrite {
+                    changed_requests: std::slice::from_ref(request),
+                    ..CollectionWrite::default()
+                },
             )?;
             Ok(1)
         }
@@ -220,9 +221,7 @@ impl Fixture {
         for index in 0..COLLECTION_COUNT - 1 {
             store.save_collection(
                 &CollectionSummary::new(format!("Collection {index:03}")),
-                &[],
-                &[],
-                &[],
+                CollectionWrite::default(),
             )?;
         }
 
@@ -252,7 +251,14 @@ impl Fixture {
             .map(|request| request.summary.clone())
             .collect::<Vec<_>>();
         let selected_request = requests[REQUEST_COUNT / 2].summary.id;
-        store.save_collection(&collection, &summaries, &requests, &[])?;
+        store.save_collection(
+            &collection,
+            CollectionWrite {
+                changed_summaries: &summaries,
+                changed_requests: &requests,
+                ..CollectionWrite::default()
+            },
+        )?;
         drop(store);
 
         Ok(Self {

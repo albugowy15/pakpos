@@ -18,8 +18,8 @@ use std::{
 };
 
 use gpui_kit::{
-    AnyWindowHandle, AppContext as _, Bounds, Entity, Focusable as _, Role, TestAppContext,
-    WindowBounds, WindowOptions,
+    Action as _, AnyWindowHandle, AppContext as _, Bounds, Entity, Focusable as _, Role,
+    TestAppContext, WindowBounds, WindowOptions,
     component::{
         Theme, WindowExt as _,
         input::{EditorState, FoldRange, Position, Redo, RopeExt as _, Search, Undo},
@@ -28,10 +28,10 @@ use gpui_kit::{
     test::{TestAppContextExt as _, TestWindowExt as _},
 };
 use pakpos::{
-    collections::{CollectionRequest, CollectionSummary, RequestSummary},
+    collections::{CollectionRequest, CollectionSummary, FolderSummary, RequestSummary},
     interchange::{ExportFormat, TextEncoding, suggested_export_filename},
     models::{BodyMode, KeyValue, Method, MultipartField, Request, RequestBody},
-    storage::CollectionStore,
+    storage::{CollectionStore, CollectionWrite},
 };
 use uuid::Uuid;
 
@@ -43,7 +43,7 @@ use super::{
     request_pane::{RequestPaneEvent, RequestPaneView},
     response_language_for_content_type, response_mime_type,
     response_pane::ResponsePaneView,
-    sidebar::request_row_id,
+    sidebar::{folder_row_id, request_row_id},
 };
 use crate::store::{
     ExportCollectionRequest, ImportCollectionRequest, PendingTransition, StoreTarget,
@@ -75,7 +75,10 @@ fn open_test_workspace(
 ) -> (TempDir, PathBuf, AnyWindowHandle, Entity<WorkspaceView>) {
     open_test_workspace_with_seed(cx, |store| {
         store
-            .save_collection(&CollectionSummary::new("Personal"), &[], &[], &[])
+            .save_collection(
+                &CollectionSummary::new("Personal"),
+                CollectionWrite::default(),
+            )
             .expect("seed default Personal collection");
     })
 }
@@ -1371,10 +1374,17 @@ async fn sidebar_search_filters_on_enter_and_blur_and_resets_on_collection_switc
         ];
         let reqs = vec![list_users, create_order, delete_user];
         store
-            .save_collection(&primary, &nodes, &reqs, &[])
+            .save_collection(
+                &primary,
+                CollectionWrite {
+                    changed_summaries: &nodes,
+                    changed_requests: &reqs,
+                    ..CollectionWrite::default()
+                },
+            )
             .expect("seed primary collection");
         store
-            .save_collection(&secondary, &[], &[], &[])
+            .save_collection(&secondary, CollectionWrite::default())
             .expect("seed secondary collection");
         store
             .mark_collection_opened(primary.id)
@@ -1738,13 +1748,15 @@ async fn workspace_flushes_dirty_edits_before_collection_switch_and_window_close
         store
             .save_collection(
                 &alpha,
-                std::slice::from_ref(&initial_req.summary),
-                std::slice::from_ref(&initial_req),
-                &[],
+                CollectionWrite {
+                    changed_summaries: std::slice::from_ref(&initial_req.summary),
+                    changed_requests: std::slice::from_ref(&initial_req),
+                    ..CollectionWrite::default()
+                },
             )
             .expect("seed alpha");
         store
-            .save_collection(&beta, &[], &[], &[])
+            .save_collection(&beta, CollectionWrite::default())
             .expect("seed beta");
         store
             .mark_collection_opened(alpha.id)
@@ -2627,9 +2639,11 @@ async fn workspace_reports_validation_errors_and_handles_lazy_sidebar_actions(
         store
             .save_collection(
                 &collection,
-                &[first.summary.clone(), second.summary.clone()],
-                &[first, second],
-                &[],
+                CollectionWrite {
+                    changed_summaries: &[first.summary.clone(), second.summary.clone()],
+                    changed_requests: &[first, second],
+                    ..CollectionWrite::default()
+                },
             )
             .expect("seed lazy collection");
         store
@@ -3872,9 +3886,11 @@ async fn response_headers_tab_hides_empty_info_card_for_legacy_saved_responses(
         );
         disk.save_collection(
             &collection,
-            std::slice::from_ref(&req.summary),
-            std::slice::from_ref(&req),
-            &[],
+            CollectionWrite {
+                changed_summaries: std::slice::from_ref(&req.summary),
+                changed_requests: std::slice::from_ref(&req),
+                ..CollectionWrite::default()
+            },
         )
         .expect("save collection");
         disk.mark_collection_opened(collection.id)
@@ -4007,7 +4023,10 @@ async fn workspace_restores_focus_when_focused_control_unmounts(cx: &mut TestApp
     .await;
 
     cx.update_window(window, |_, window, cx| {
-        window.click("new-request-button", cx);
+        window.render_frame(cx);
+        window.click("new-item-button", cx);
+        window.render_frame(cx);
+        window.within("popup-menu").click(0usize, cx);
     })
     .expect("create request for focus recovery test");
 
@@ -4101,8 +4120,15 @@ async fn sidebar_virtualizes_large_collection_and_supports_keyboard_shortcuts(
             summaries.push(req.summary.clone());
             requests.push(req);
         }
-        disk.save_collection(&collection, &summaries, &requests, &[])
-            .expect("seed 120 requests");
+        disk.save_collection(
+            &collection,
+            CollectionWrite {
+                changed_summaries: &summaries,
+                changed_requests: &requests,
+                ..CollectionWrite::default()
+            },
+        )
+        .expect("seed 120 requests");
         disk.mark_collection_opened(collection.id)
             .expect("mark Large opened");
     });
@@ -4138,30 +4164,20 @@ async fn sidebar_virtualizes_large_collection_and_supports_keyboard_shortcuts(
         );
         assert_eq!(store.read(cx).active_request_id(), Some(first_id));
 
-        // Focus the virtualized list and navigate down + Enter to activate the second request.
-        let list_focus = sidebar.read(cx).list_state().focus_handle(cx);
-        list_focus.focus(window, cx);
+        // Focus the virtualized tree and navigate down + Enter to activate the second request.
+        sidebar.update(cx, |s, cx| s.focus_tree(window, cx));
         window.render_frame(cx);
-        assert!(
-            list_focus.is_focused(window),
-            "list focus handle must be focused"
-        );
         window.press("down", cx);
         window.render_frame(cx);
         assert_eq!(
-            sidebar
-                .read(cx)
-                .list_state()
-                .read(cx)
-                .selected_index()
-                .map(|ix| ix.row),
+            sidebar.read(cx).tree_state().read(cx).selected_index(),
             Some(1),
-            "Down key should advance ListState selection from row 0 to row 1"
+            "Down key should advance TreeState selection from row 0 to row 1"
         );
         window.press("enter", cx);
         window.render_frame(cx);
     })
-    .expect("verify virtualization and list keyboard navigation");
+    .expect("verify virtualization and tree keyboard navigation");
 
     cx.wait_for(window, Duration::from_secs(2), {
         let store = store.clone();
@@ -4174,12 +4190,11 @@ async fn sidebar_virtualizes_large_collection_and_supports_keyboard_shortcuts(
 
     // F2 opens the Rename request dialog for the focused sidebar item.
     cx.update_window(window, |_, window, cx| {
-        let list_focus = sidebar.read(cx).list_state().focus_handle(cx);
-        list_focus.focus(window, cx);
+        sidebar.update(cx, |s, cx| s.focus_tree(window, cx));
         window.render_frame(cx);
         window.press("f2", cx);
     })
-    .expect("press F2 on focused sidebar list");
+    .expect("press F2 on focused sidebar tree");
 
     cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
@@ -4190,12 +4205,11 @@ async fn sidebar_virtualizes_large_collection_and_supports_keyboard_shortcuts(
         assert!(!window.has_active_dialog(cx));
 
         // Delete opens the destructive AlertDialog confirmation.
-        let list_focus = sidebar.read(cx).list_state().focus_handle(cx);
-        list_focus.focus(window, cx);
+        sidebar.update(cx, |s, cx| s.focus_tree(window, cx));
         window.render_frame(cx);
         window.press("delete", cx);
     })
-    .expect("dismiss rename dialog and press Delete on focused sidebar list");
+    .expect("dismiss rename dialog and press Delete on focused sidebar tree");
 
     cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
@@ -4206,13 +4220,12 @@ async fn sidebar_virtualizes_large_collection_and_supports_keyboard_shortcuts(
         assert!(!window.has_active_dialog(cx));
 
         // Ctrl+D duplicates the selected request.
-        let list_focus = sidebar.read(cx).list_state().focus_handle(cx);
-        list_focus.focus(window, cx);
+        sidebar.update(cx, |s, cx| s.focus_tree(window, cx));
         window.render_frame(cx);
         window.press("ctrl-d", cx);
         window.render_frame(cx);
     })
-    .expect("dismiss delete dialog and press Ctrl+D on focused sidebar list");
+    .expect("dismiss delete dialog and press Ctrl+D on focused sidebar tree");
 
     cx.wait_for(window, Duration::from_secs(5), {
         let store = store.clone();
@@ -4262,7 +4275,7 @@ async fn response_headers_collapsible_sections_expose_aria_expanded_and_toggle_v
     .await;
 
     cx.update_window(window, |_, window, cx| {
-        window.click("new-request-button", cx);
+        window.dispatch_action(NewRequest.boxed_clone(), cx);
     })
     .expect("create request for collapsible headers test");
 
@@ -4374,7 +4387,7 @@ async fn response_pane_shows_loading_state_and_disables_actions_while_in_flight(
     .await;
 
     cx.update_window(window, |_, window, cx| {
-        window.click("new-request-button", cx);
+        window.dispatch_action(NewRequest.boxed_clone(), cx);
     })
     .expect("create request for loading state test");
 
@@ -4470,4 +4483,804 @@ async fn header_collection_menu_dispatches_shared_new_collection_action(cx: &mut
         assert!(!window.has_active_dialog(cx));
     })
     .expect("verify header collection menu NewCollection action opened Create collection dialog");
+}
+
+#[gpui_kit::test]
+async fn folder_create_and_rename_via_f2_persists_across_sqlite_reopen(cx: &mut TestAppContext) {
+    let (_dir, db_path, window, workspace) = open_test_workspace(cx);
+    let store = workspace.read_with(cx, |view, _| view.store().clone());
+    let sidebar = workspace.read_with(cx, |view, _| view.sidebar().clone());
+
+    cx.wait_for(window, Duration::from_secs(5), {
+        let store = store.clone();
+        move |_, cx| {
+            let s = store.read(cx);
+            s.active_collection_name() == Some("Personal") && !s.is_collection_busy()
+        }
+    })
+    .await;
+
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("new-item-button", cx);
+        window.render_frame(cx);
+        let new_folder_item = window.within("popup-menu").find_by_label("New Folder");
+        assert!(new_folder_item.visible());
+        window.within("popup-menu").click(1usize, cx);
+        window.render_frame(cx);
+    })
+    .expect("open New Folder dialog from + dropdown");
+
+    cx.wait_for(window, Duration::from_secs(2), |window, cx| {
+        window.has_active_dialog(cx)
+    })
+    .await;
+
+    cx.update_window(window, |_, window, cx| {
+        assert!(window.try_find("confirm-create-folder").is_some());
+        window.input("Auth", cx);
+        window.render_frame(cx);
+        window.click("confirm-create-folder", cx);
+        window.render_frame(cx);
+    })
+    .expect("submit Auth folder name");
+
+    cx.wait_for(window, Duration::from_secs(5), {
+        let store = store.clone();
+        move |_, cx| {
+            let s = store.read(cx);
+            !s.is_collection_busy() && !s.is_dirty() && s.active_collection_folder_count() == 1
+        }
+    })
+    .await;
+
+    let folder_id = store
+        .read_with(cx, |store, _| {
+            store
+                .session()
+                .and_then(|s| s.folder_items().next().map(|f| f.id))
+        })
+        .expect("created folder id");
+
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.click(folder_row_id(folder_id), cx);
+        window.render_frame(cx);
+        sidebar.update(cx, |s, cx| s.focus_tree(window, cx));
+        window.render_frame(cx);
+        window.press("f2", cx);
+        window.render_frame(cx);
+    })
+    .expect("press F2 on selected folder");
+
+    cx.wait_for(window, Duration::from_secs(2), |window, cx| {
+        window.has_active_dialog(cx)
+    })
+    .await;
+
+    cx.update_window(window, |_, window, cx| {
+        assert!(window.try_find("confirm-rename-folder").is_some());
+        window.press("ctrl-a", cx);
+        window.input("Authentication", cx);
+        window.render_frame(cx);
+        window.click("confirm-rename-folder", cx);
+        window.render_frame(cx);
+    })
+    .expect("confirm folder rename");
+
+    cx.wait_for(window, Duration::from_secs(5), {
+        let store = store.clone();
+        move |_, cx| {
+            let s = store.read(cx);
+            !s.is_collection_busy()
+                && !s.is_dirty()
+                && s.folder_name(folder_id) == Some("Authentication")
+        }
+    })
+    .await;
+
+    let collection_id = store
+        .read_with(cx, |store, _| store.active_collection_id())
+        .expect("active collection id");
+    let reopened = CollectionStore::open(&db_path).expect("reopen sqlite");
+    let persisted_folders = reopened.list_folders(collection_id).expect("list folders");
+    assert_eq!(
+        persisted_folders
+            .iter()
+            .map(|f| f.name.as_str())
+            .collect::<Vec<_>>(),
+        ["Authentication"]
+    );
+}
+
+#[gpui_kit::test]
+async fn duplicating_folder_via_ctrl_d_copies_lazy_unloaded_requests_to_sqlite(
+    cx: &mut TestAppContext,
+) {
+    let collection = CollectionSummary::new("DuplicateFolder");
+    let first_folder = FolderSummary::new(collection.id, "Active", 0);
+    let auth = FolderSummary::new(collection.id, "Authentication", 1);
+    let active_req = CollectionRequest::new(collection.id, "Health", 0, Request::default())
+        .with_folder(Some(first_folder.id));
+    let token = CollectionRequest::new(
+        collection.id,
+        "Get Token",
+        0,
+        Request {
+            method: Method::POST,
+            url: "https://auth.example.test/token".to_owned(),
+            body: RequestBody::Json(r#"{"grant":"client"}"#.to_owned()),
+            ..Request::default()
+        },
+    )
+    .with_folder(Some(auth.id));
+    let (auth_id, active_id, child_id) = (auth.id, active_req.summary.id, token.summary.id);
+
+    let (_dir, db_path, window, workspace) = open_test_workspace_with_seed(cx, |disk| {
+        disk.save_collection(
+            &collection,
+            CollectionWrite {
+                changed_folders: &[first_folder, auth],
+                changed_requests: &[active_req, token],
+                ..CollectionWrite::default()
+            },
+        )
+        .expect("seed duplicate folder collection");
+        disk.mark_collection_opened(collection.id)
+            .expect("mark DuplicateFolder opened");
+    });
+
+    let store = workspace.read_with(cx, |view, _| view.store().clone());
+    let sidebar = workspace.read_with(cx, |view, _| view.sidebar().clone());
+
+    cx.wait_for(window, Duration::from_secs(5), {
+        let store = store.clone();
+        move |_, cx| {
+            let s = store.read(cx);
+            s.active_request_id() == Some(active_id) && !s.is_collection_busy()
+        }
+    })
+    .await;
+
+    store.read_with(cx, |store, _| {
+        let session = store.session().unwrap();
+        let (_, loaded) = &session.folder_request_sources(auth_id)[0];
+        assert!(loaded.is_none(), "inactive saved child should start lazy");
+    });
+
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.click(folder_row_id(auth_id), cx);
+        window.render_frame(cx);
+        sidebar.update(cx, |s, cx| s.focus_tree(window, cx));
+        window.render_frame(cx);
+        window.press("ctrl-d", cx);
+        window.render_frame(cx);
+    })
+    .expect("duplicate folder via Ctrl+D");
+
+    cx.wait_for(window, Duration::from_secs(5), {
+        let store = store.clone();
+        move |_, cx| {
+            let s = store.read(cx);
+            !s.is_collection_busy()
+                && !s.is_dirty()
+                && s.active_collection_folder_count() == 3
+                && s.active_collection_request_count() == 3
+        }
+    })
+    .await;
+
+    let reopened = CollectionStore::open(&db_path).expect("reopen sqlite");
+    let persisted_folders = reopened.list_folders(collection.id).expect("list folders");
+    assert_eq!(
+        persisted_folders
+            .iter()
+            .map(|f| f.name.as_str())
+            .collect::<Vec<_>>(),
+        ["Active", "Authentication", "Authentication copy"]
+    );
+    let copy_folder_id = persisted_folders[2].id;
+    let copied_child = reopened
+        .list_requests(collection.id)
+        .expect("list requests")
+        .into_iter()
+        .find(|req| req.folder_id == Some(copy_folder_id))
+        .expect("duplicated child persisted inside copy folder");
+    assert_ne!(copied_child.id, child_id);
+    assert_eq!(copied_child.name, "Get Token");
+    let loaded_copy = reopened
+        .load_request(copied_child.id)
+        .expect("load duplicated child");
+    assert_eq!(loaded_copy.request.url, "https://auth.example.test/token");
+    assert_eq!(
+        loaded_copy.request.body,
+        RequestBody::Json(r#"{"grant":"client"}"#.to_owned())
+    );
+}
+
+#[gpui_kit::test]
+async fn folder_requests_expand_collapse_individually_and_via_more_menu(cx: &mut TestAppContext) {
+    let collection = CollectionSummary::new("Tree");
+    let auth = FolderSummary::new(collection.id, "Auth", 0);
+    let users = FolderSummary::new(collection.id, "Users", 1);
+    let auth_req = CollectionRequest::new(collection.id, "Login", 0, Request::default())
+        .with_folder(Some(auth.id));
+    let users_req = CollectionRequest::new(collection.id, "List Users", 0, Request::default())
+        .with_folder(Some(users.id));
+    let root_req = CollectionRequest::new(collection.id, "Health", 0, Request::default());
+    let (auth_id, users_id) = (auth.id, users.id);
+    let (auth_req_id, users_req_id, root_req_id) = (
+        auth_req.summary.id,
+        users_req.summary.id,
+        root_req.summary.id,
+    );
+
+    let (_dir, _db_path, window, workspace) = open_test_workspace_with_seed(cx, |disk| {
+        disk.save_collection(
+            &collection,
+            CollectionWrite {
+                changed_folders: &[auth, users],
+                changed_summaries: &[
+                    auth_req.summary.clone(),
+                    users_req.summary.clone(),
+                    root_req.summary.clone(),
+                ],
+                changed_requests: &[auth_req, users_req, root_req],
+                ..CollectionWrite::default()
+            },
+        )
+        .expect("seed tree collection");
+        disk.mark_collection_opened(collection.id)
+            .expect("mark Tree opened");
+    });
+
+    let store = workspace.read_with(cx, |view, _| view.store().clone());
+    let sidebar = workspace.read_with(cx, |view, _| view.sidebar().clone());
+
+    cx.wait_for(window, Duration::from_secs(5), {
+        let store = store.clone();
+        move |_, cx| {
+            let s = store.read(cx);
+            s.active_collection_name() == Some("Tree")
+                && s.active_request_id() == Some(auth_req_id)
+                && !s.is_collection_busy()
+        }
+    })
+    .await;
+
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        // Auth auto-expanded because active request is inside it; Users starts collapsed.
+        assert!(window.try_find(folder_row_id(auth_id)).is_some());
+        assert!(window.try_find(request_row_id(auth_req_id)).is_some());
+        assert!(window.try_find(folder_row_id(users_id)).is_some());
+        assert!(window.try_find(request_row_id(users_req_id)).is_none());
+        assert!(window.try_find(request_row_id(root_req_id)).is_some());
+
+        // Click Users folder row to expand it.
+        window.click(folder_row_id(users_id), cx);
+        window.render_frame(cx);
+        assert!(window.try_find(request_row_id(users_req_id)).is_some());
+
+        // Left arrow collapses, Right arrow expands, Enter toggles collapsed.
+        sidebar.update(cx, |s, cx| s.focus_tree(window, cx));
+        window.render_frame(cx);
+        window.press("left", cx);
+        window.render_frame(cx);
+        assert!(window.try_find(request_row_id(users_req_id)).is_none());
+
+        window.press("right", cx);
+        window.render_frame(cx);
+        assert!(window.try_find(request_row_id(users_req_id)).is_some());
+
+        window.press("enter", cx);
+        window.render_frame(cx);
+        assert!(window.try_find(request_row_id(users_req_id)).is_none());
+
+        // Expand All Folders via the `⋮` three-dot menu.
+        window.click("sidebar-more-button", cx);
+        window.render_frame(cx);
+        window.within("popup-menu").click(0usize, cx);
+        window.render_frame(cx);
+        assert!(window.try_find(request_row_id(auth_req_id)).is_some());
+        assert!(window.try_find(request_row_id(users_req_id)).is_some());
+    })
+    .expect("verify folder click, keyboard, and expand-all");
+    cx.run_until_parked();
+
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        // Collapse All Folders via the `⋮` three-dot menu.
+        window.click("sidebar-more-button", cx);
+        window.render_frame(cx);
+        window.within("popup-menu").click(1usize, cx);
+        window.render_frame(cx);
+        assert!(window.try_find(request_row_id(auth_req_id)).is_none());
+        assert!(window.try_find(request_row_id(users_req_id)).is_none());
+        assert!(window.try_find(request_row_id(root_req_id)).is_some());
+    })
+    .expect("verify collapse-all");
+}
+
+#[gpui_kit::test]
+async fn drag_and_drop_moves_requests_into_between_and_out_of_folders(cx: &mut TestAppContext) {
+    let collection = CollectionSummary::new("DnD");
+    let auth = FolderSummary::new(collection.id, "Auth", 0);
+    let billing = FolderSummary::new(collection.id, "Billing", 1);
+    let health = CollectionRequest::new(collection.id, "Health", 0, Request::default());
+    let (auth_id, billing_id, health_id) = (auth.id, billing.id, health.summary.id);
+
+    let (_dir, db_path, window, workspace) = open_test_workspace_with_seed(cx, |disk| {
+        disk.save_collection(
+            &collection,
+            CollectionWrite {
+                changed_folders: &[auth, billing],
+                changed_summaries: std::slice::from_ref(&health.summary),
+                changed_requests: std::slice::from_ref(&health),
+                ..CollectionWrite::default()
+            },
+        )
+        .expect("seed DnD collection");
+        disk.mark_collection_opened(collection.id)
+            .expect("mark DnD opened");
+    });
+
+    let store = workspace.read_with(cx, |view, _| view.store().clone());
+
+    cx.wait_for(window, Duration::from_secs(5), {
+        let store = store.clone();
+        move |_, cx| {
+            let s = store.read(cx);
+            s.active_collection_name() == Some("DnD")
+                && s.active_request_id() == Some(health_id)
+                && !s.is_collection_busy()
+        }
+    })
+    .await;
+
+    // 1. Drag root request onto Auth folder -> moves inside, auto-expands, persists.
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.drag_to(request_row_id(health_id), folder_row_id(auth_id), cx);
+        window.render_frame(cx);
+    })
+    .expect("drag Health onto Auth folder");
+
+    cx.wait_for(window, Duration::from_secs(5), {
+        let store = store.clone();
+        move |_, cx| {
+            let s = store.read(cx);
+            !s.is_collection_busy() && !s.is_dirty() && s.folder_request_count(auth_id) == 1
+        }
+    })
+    .await;
+
+    {
+        let disk = CollectionStore::open(&db_path).expect("reopen sqlite");
+        assert_eq!(
+            disk.load_request(health_id).unwrap().summary.folder_id,
+            Some(auth_id)
+        );
+    }
+
+    // 2. Drag from Auth folder onto Billing folder -> moves between folders.
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find(request_row_id(health_id)).is_some(),
+            "Auth folder should auto-expand after drop"
+        );
+        window.drag_to(request_row_id(health_id), folder_row_id(billing_id), cx);
+        window.render_frame(cx);
+    })
+    .expect("drag Health from Auth onto Billing folder");
+
+    cx.wait_for(window, Duration::from_secs(5), {
+        let store = store.clone();
+        move |_, cx| {
+            let s = store.read(cx);
+            !s.is_collection_busy() && !s.is_dirty() && s.folder_request_count(billing_id) == 1
+        }
+    })
+    .await;
+
+    // 3. Drag from Billing folder back to collection root via top sidebar toolbar.
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.drag_to(request_row_id(health_id), "sidebar-search", cx);
+        window.render_frame(cx);
+    })
+    .expect("drag Health from Billing back to root toolbar");
+
+    cx.wait_for(window, Duration::from_secs(5), {
+        let store = store.clone();
+        move |_, cx| {
+            let s = store.read(cx);
+            !s.is_collection_busy() && !s.is_dirty() && s.folder_request_count(billing_id) == 0
+        }
+    })
+    .await;
+
+    let disk = CollectionStore::open(&db_path).expect("reopen sqlite");
+    assert_eq!(
+        disk.load_request(health_id).unwrap().summary.folder_id,
+        None
+    );
+}
+
+#[gpui_kit::test]
+async fn cascade_deleting_non_empty_folder_removes_children_and_falls_back_to_root(
+    cx: &mut TestAppContext,
+) {
+    let collection = CollectionSummary::new("DeleteFolder");
+    let auth = FolderSummary::new(collection.id, "Auth", 0);
+    let login = CollectionRequest::new(collection.id, "Login", 0, Request::default())
+        .with_folder(Some(auth.id));
+    let refresh = CollectionRequest::new(collection.id, "Refresh", 1, Request::default())
+        .with_folder(Some(auth.id));
+    let health = CollectionRequest::new(collection.id, "Health", 0, Request::default());
+    let (auth_id, login_id, health_id) = (auth.id, login.summary.id, health.summary.id);
+
+    let (_dir, db_path, window, workspace) = open_test_workspace_with_seed(cx, |disk| {
+        disk.save_collection(
+            &collection,
+            CollectionWrite {
+                changed_folders: std::slice::from_ref(&auth),
+                changed_summaries: &[
+                    login.summary.clone(),
+                    refresh.summary.clone(),
+                    health.summary.clone(),
+                ],
+                changed_requests: &[login, refresh, health],
+                ..CollectionWrite::default()
+            },
+        )
+        .expect("seed delete folder collection");
+        disk.mark_collection_opened(collection.id)
+            .expect("mark DeleteFolder opened");
+    });
+
+    let store = workspace.read_with(cx, |view, _| view.store().clone());
+    let sidebar = workspace.read_with(cx, |view, _| view.sidebar().clone());
+
+    cx.wait_for(window, Duration::from_secs(5), {
+        let store = store.clone();
+        move |_, cx| {
+            let s = store.read(cx);
+            s.active_request_id() == Some(login_id) && !s.is_collection_busy()
+        }
+    })
+    .await;
+
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.click(folder_row_id(auth_id), cx);
+        window.render_frame(cx);
+        sidebar.update(cx, |s, cx| s.focus_tree(window, cx));
+        window.render_frame(cx);
+        window.press("delete", cx);
+    })
+    .expect("press Delete on selected folder");
+
+    cx.wait_for(window, Duration::from_secs(2), |window, cx| {
+        window.has_active_dialog(cx)
+    })
+    .await;
+
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.has_active_dialog(cx));
+        window.click("ok", cx);
+        window.render_frame(cx);
+    })
+    .expect("confirm cascade folder deletion");
+
+    cx.wait_for(window, Duration::from_secs(5), {
+        let store = store.clone();
+        move |_, cx| {
+            let s = store.read(cx);
+            !s.is_collection_busy()
+                && !s.is_dirty()
+                && s.active_collection_folder_count() == 0
+                && s.active_collection_request_count() == 1
+                && s.active_request_id() == Some(health_id)
+        }
+    })
+    .await;
+
+    let disk = CollectionStore::open(&db_path).expect("reopen sqlite");
+    assert_eq!(
+        disk.list_folders(collection.id).unwrap(),
+        Vec::<FolderSummary>::new()
+    );
+    let remaining = disk.list_requests(collection.id).unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].id, health_id);
+}
+
+#[gpui_kit::test]
+async fn sidebar_search_auto_expands_matching_folders_and_restores_collapse_state(
+    cx: &mut TestAppContext,
+) {
+    let collection = CollectionSummary::new("SearchFolders");
+    let auth = FolderSummary::new(collection.id, "Auth", 0);
+    let billing = FolderSummary::new(collection.id, "Billing", 1);
+    let token = CollectionRequest::new(collection.id, "OAuth Token", 0, Request::default())
+        .with_folder(Some(auth.id));
+    let invoice = CollectionRequest::new(collection.id, "Create Invoice", 0, Request::default())
+        .with_folder(Some(billing.id));
+    let health = CollectionRequest::new(collection.id, "Health", 0, Request::default());
+    let (auth_id, billing_id) = (auth.id, billing.id);
+    let (token_id, invoice_id, health_id) =
+        (token.summary.id, invoice.summary.id, health.summary.id);
+
+    let (_dir, _db_path, window, workspace) = open_test_workspace_with_seed(cx, |disk| {
+        disk.save_collection(
+            &collection,
+            CollectionWrite {
+                changed_folders: &[auth, billing],
+                changed_summaries: &[
+                    token.summary.clone(),
+                    invoice.summary.clone(),
+                    health.summary.clone(),
+                ],
+                changed_requests: &[token, invoice, health],
+                ..CollectionWrite::default()
+            },
+        )
+        .expect("seed search folders");
+        disk.mark_collection_opened(collection.id)
+            .expect("mark SearchFolders opened");
+    });
+
+    let store = workspace.read_with(cx, |view, _| view.store().clone());
+    let sidebar = workspace.read_with(cx, |view, _| view.sidebar().clone());
+
+    cx.wait_for(window, Duration::from_secs(5), {
+        let store = store.clone();
+        move |_, cx| {
+            let s = store.read(cx);
+            s.active_collection_name() == Some("SearchFolders") && !s.is_collection_busy()
+        }
+    })
+    .await;
+
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        // Collapse all folders first.
+        window.click("sidebar-more-button", cx);
+        window.render_frame(cx);
+        window.within("popup-menu").click(1usize, cx);
+        window.render_frame(cx);
+        assert!(window.try_find(request_row_id(token_id)).is_none());
+        assert!(window.try_find(request_row_id(invoice_id)).is_none());
+
+        // Search by child request name -> parent Billing folder auto-expands.
+        let search = sidebar.read(cx).search_input().clone();
+        search.read(cx).focus_handle(cx).focus(window, cx);
+        window.render_frame(cx);
+        window.input("invoice", cx);
+        window.render_frame(cx);
+        window.press("enter", cx);
+    })
+    .expect("search for invoice");
+    cx.run_until_parked();
+
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find(folder_row_id(billing_id)).is_some());
+        assert!(window.try_find(request_row_id(invoice_id)).is_some());
+        assert!(window.try_find(folder_row_id(auth_id)).is_none());
+        assert!(window.try_find(request_row_id(health_id)).is_none());
+
+        // Search by folder name -> Auth folder auto-expands showing its children.
+        window.press("ctrl-a", cx);
+        window.input("auth", cx);
+        window.render_frame(cx);
+        window.press("enter", cx);
+    })
+    .expect("search for auth folder");
+    cx.run_until_parked();
+
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find(folder_row_id(auth_id)).is_some());
+        assert!(window.try_find(request_row_id(token_id)).is_some());
+        assert!(window.try_find(folder_row_id(billing_id)).is_none());
+
+        // Clear search -> original collapsed state is restored.
+        window.press("ctrl-a", cx);
+        window.press("backspace", cx);
+        window.render_frame(cx);
+        window.press("enter", cx);
+    })
+    .expect("clear folder search");
+    cx.run_until_parked();
+
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find(folder_row_id(auth_id)).is_some());
+        assert!(window.try_find(folder_row_id(billing_id)).is_some());
+        assert!(window.try_find(request_row_id(token_id)).is_none());
+        assert!(window.try_find(request_row_id(invoice_id)).is_none());
+        assert!(window.try_find(request_row_id(health_id)).is_some());
+    })
+    .expect("verify folder search auto-expand and collapse restoration");
+}
+
+#[gpui_kit::test]
+async fn import_dialog_preview_shows_folder_count_for_postman_and_renders_folder(
+    cx: &mut TestAppContext,
+) {
+    let (_dir, _db_path, window, workspace) = open_test_workspace(cx);
+    let store = workspace.read_with(cx, |view, _| view.store().clone());
+
+    cx.wait_for(window, Duration::from_secs(5), {
+        let store = store.clone();
+        move |_, cx| {
+            let s = store.read(cx);
+            s.active_collection_name() == Some("Personal") && !s.is_collection_busy()
+        }
+    })
+    .await;
+
+    let postman_json = format!(
+        r#"{{
+            "info": {{"name": "Postman Folded", "schema": "{}"}},
+            "item": [
+                {{"name": "Users", "item": [
+                    {{"name": "List Users", "request": {{"method": "GET", "url": "https://api.example.test/users"}}}}
+                ]}},
+                {{"name": "Ping", "request": {{"method": "GET", "url": "https://api.example.test/ping"}}}}
+            ]
+        }}"#,
+        pakpos::config::POSTMAN_COLLECTION_SCHEMA
+    );
+    let dialog = cx
+        .update_window(window, |_, window, cx| {
+            let dialog = workspace.update(cx, |_, cx| {
+                WorkspaceView::open_import_collection_dialog_for_test(window, cx)
+            });
+            dialog.update(cx, |view, cx| {
+                view.select_tab(ImportSourceTab::Paste, window, cx);
+                view.paste_input().update(cx, |input, cx| {
+                    input.set_value(postman_json, window, cx);
+                });
+                view.inspect_pasted_now(window, cx);
+            });
+            dialog
+        })
+        .expect("open import dialog for Postman");
+
+    cx.wait_for(window, Duration::from_secs(5), {
+        let dialog = dialog.clone();
+        move |_, cx| dialog.read(cx).parsed_spec().is_some()
+    })
+    .await;
+
+    cx.update_window(window, |_, window, cx| {
+        let preview = dialog.read(cx).parsed_spec().unwrap().preview();
+        assert_eq!(preview.folder_count, 1);
+        assert_eq!(preview.request_count, 2);
+        window.render_frame(cx);
+        window.click("confirm-import-collection", cx);
+        window.render_frame(cx);
+    })
+    .expect("confirm Postman folder import");
+
+    cx.wait_for(window, Duration::from_secs(5), {
+        let store = store.clone();
+        move |_, cx| {
+            let s = store.read(cx);
+            s.active_collection_name() == Some("Postman Folded")
+                && s.active_collection_folder_count() == 1
+                && !s.is_collection_busy()
+        }
+    })
+    .await;
+
+    let postman_folder_id = store
+        .read_with(cx, |store, _| {
+            store
+                .session()
+                .and_then(|s| s.folder_items().next().map(|f| f.id))
+        })
+        .expect("imported Postman folder id");
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find(folder_row_id(postman_folder_id)).is_some());
+    })
+    .expect("verify imported Postman folder rendered");
+}
+
+#[gpui_kit::test]
+async fn import_dialog_preview_shows_folder_count_for_openapi_and_renders_folders(
+    cx: &mut TestAppContext,
+) {
+    let (_dir, _db_path, window, workspace) = open_test_workspace(cx);
+    let store = workspace.read_with(cx, |view, _| view.store().clone());
+
+    cx.wait_for(window, Duration::from_secs(5), {
+        let store = store.clone();
+        move |_, cx| {
+            let s = store.read(cx);
+            s.active_collection_name() == Some("Personal") && !s.is_collection_busy()
+        }
+    })
+    .await;
+
+    let openapi_yaml = r"
+openapi: 3.1.0
+info:
+  title: Tagged OpenAPI
+  version: 1.0.0
+servers:
+  - url: https://api.example.test
+paths:
+  /pets:
+    get:
+      tags: [Pets]
+      summary: List Pets
+  /orders:
+    post:
+      tags: [Orders]
+      summary: Create Order
+";
+    let dialog = cx
+        .update_window(window, |_, window, cx| {
+            let dialog = workspace.update(cx, |_, cx| {
+                WorkspaceView::open_import_collection_dialog_for_test(window, cx)
+            });
+            dialog.update(cx, |view, cx| {
+                view.select_tab(ImportSourceTab::Paste, window, cx);
+                view.paste_input().update(cx, |input, cx| {
+                    input.set_value(openapi_yaml, window, cx);
+                });
+                view.inspect_pasted_now(window, cx);
+            });
+            dialog
+        })
+        .expect("open import dialog for OpenAPI");
+
+    cx.wait_for(window, Duration::from_secs(5), {
+        let dialog = dialog.clone();
+        move |_, cx| dialog.read(cx).parsed_spec().is_some()
+    })
+    .await;
+
+    cx.update_window(window, |_, window, cx| {
+        let preview = dialog.read(cx).parsed_spec().unwrap().preview();
+        assert_eq!(preview.folder_count, 2);
+        assert_eq!(preview.request_count, 2);
+        window.render_frame(cx);
+        window.click("confirm-import-collection", cx);
+        window.render_frame(cx);
+    })
+    .expect("confirm OpenAPI folder import");
+
+    cx.wait_for(window, Duration::from_secs(5), {
+        let store = store.clone();
+        move |_, cx| {
+            let s = store.read(cx);
+            s.active_collection_name() == Some("Tagged OpenAPI")
+                && s.active_collection_folder_count() == 2
+                && !s.is_collection_busy()
+        }
+    })
+    .await;
+
+    let openapi_folder_ids: Vec<Uuid> = store.read_with(cx, |store, _| {
+        store
+            .session()
+            .map_or_default(|s| s.folder_items().map(|f| f.id).collect())
+    });
+    assert_eq!(openapi_folder_ids.len(), 2);
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        for folder_id in openapi_folder_ids {
+            assert!(window.try_find(folder_row_id(folder_id)).is_some());
+        }
+    })
+    .expect("verify imported OpenAPI tag folders rendered");
 }

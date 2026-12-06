@@ -30,15 +30,21 @@ const fn export_format_id(format: ExportFormat) -> &'static str {
 pub(crate) struct ExportCollectionDialogView {
     collection_name: String,
     request_count: usize,
+    folder_count: usize,
     format: ExportFormat,
     encoding: TextEncoding,
 }
 
 impl ExportCollectionDialogView {
-    pub(crate) const fn new(collection_name: String, request_count: usize) -> Self {
+    pub(crate) const fn new(
+        collection_name: String,
+        request_count: usize,
+        folder_count: usize,
+    ) -> Self {
         Self {
             collection_name,
             request_count,
+            folder_count,
             format: ExportFormat::PostmanV21,
             encoding: TextEncoding::Json,
         }
@@ -152,15 +158,27 @@ impl Render for ExportCollectionDialogView {
         let secondary_bg = theme.secondary;
         let mono_font = theme.mono_font_family.clone();
 
-        let noun = if self.request_count == 1 {
+        let req_noun = if self.request_count == 1 {
             "request"
         } else {
             "requests"
         };
-        let summary = format!(
-            "Exporting “{}” ({} {noun})",
-            self.collection_name, self.request_count
-        );
+        let summary = if self.folder_count > 0 {
+            let folder_noun = if self.folder_count == 1 {
+                "folder"
+            } else {
+                "folders"
+            };
+            format!(
+                "Exporting “{}” ({} {req_noun}, {} {folder_noun})",
+                self.collection_name, self.request_count, self.folder_count
+            )
+        } else {
+            format!(
+                "Exporting “{}” ({} {req_noun})",
+                self.collection_name, self.request_count
+            )
+        };
         let suggested = self.suggested_filename();
 
         v_flex()

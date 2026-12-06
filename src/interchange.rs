@@ -19,7 +19,7 @@ use thiserror::Error;
 use url::Url;
 
 use crate::{
-    collections::{CollectionRequest, CollectionSummary},
+    collections::{CollectionRequest, CollectionSummary, FolderSummary},
     config::SPEC_IMPORT_MAX_BYTES,
     openapi::{
         self, OpenApiError, OpenApiExportVersion, OpenApiImportOptions, OpenApiVersion,
@@ -198,6 +198,8 @@ pub struct ImportPreview {
     pub spec_version: Option<String>,
     /// Suggested collection name derived from document metadata.
     pub default_collection_name: String,
+    /// Number of single-level folders that will be created on import.
+    pub folder_count: usize,
     /// Number of supported requests that will be imported.
     pub request_count: usize,
     /// Number of requests skipped due to unsupported HTTP methods.
@@ -340,6 +342,7 @@ pub fn inspect_spec(
             encoding,
             spec_version: Some(raw_version),
             default_collection_name: inspection.title,
+            folder_count: inspection.folder_count,
             request_count: inspection.request_count,
             skipped_method_count: inspection.skipped_method_count,
             servers: inspection.servers,
@@ -373,6 +376,7 @@ pub fn inspect_spec(
             encoding,
             spec_version: Some("v2.1".to_owned()),
             default_collection_name: inspection.name,
+            folder_count: inspection.folder_count,
             request_count: inspection.request_count,
             skipped_method_count: inspection.skipped_method_count,
             servers: Vec::new(),
@@ -449,7 +453,8 @@ pub fn import_spec(
     convert_parsed_spec(&parsed, options)
 }
 
-/// Exports a Pakpos collection in the selected format and encoding.
+/// Exports a Pakpos collection, its folders, and its requests in the selected
+/// format and encoding.
 ///
 /// # Errors
 ///
@@ -457,6 +462,7 @@ pub fn import_spec(
 /// generated OpenAPI document as JSON or YAML fails.
 pub fn export_collection(
     collection: &CollectionSummary,
+    folders: &[FolderSummary],
     requests: &[CollectionRequest],
     format: ExportFormat,
     encoding: TextEncoding,
@@ -465,7 +471,8 @@ pub fn export_collection(
     let effective_encoding = format.effective_encoding(encoding);
     let openapi_target = match format {
         ExportFormat::PostmanV21 => {
-            let content = postman::export_collection(collection, requests, destination_directory)?;
+            let content =
+                postman::export_collection(collection, folders, requests, destination_directory)?;
             return Ok(ExportOutcome {
                 content,
                 format,
@@ -476,7 +483,7 @@ pub fn export_collection(
         ExportFormat::OpenApi30 => OpenApiExportVersion::V30,
         ExportFormat::OpenApi31 => OpenApiExportVersion::V31,
     };
-    let exported = openapi::export_document(collection, requests, openapi_target);
+    let exported = openapi::export_document(collection, folders, requests, openapi_target);
     let content = match effective_encoding {
         TextEncoding::Json => serde_json::to_string_pretty(&exported.value)
             .map_err(|error| InterchangeError::new(format!("Could not create JSON: {error}")))?,
@@ -833,21 +840,26 @@ paths:
     #[test]
     fn exports_openapi_yaml_and_round_trips_back_cleanly() {
         let collection = CollectionSummary::new("YAML Export API");
-        let requests = vec![CollectionRequest::new(
-            collection.id,
-            "Create Item",
-            0,
-            Arc::new(Request {
-                method: Method::POST,
-                url: "https://items.example.test/v1/items".to_owned(),
-                params: Vec::new(),
-                headers: Vec::new(),
-                body: RequestBody::Json(r#"{"title":"Book","count":3}"#.to_owned()),
-            }),
-        )];
+        let items_folder = FolderSummary::new(collection.id, "Items", 0);
+        let requests = vec![
+            CollectionRequest::new(
+                collection.id,
+                "Create Item",
+                0,
+                Arc::new(Request {
+                    method: Method::POST,
+                    url: "https://items.example.test/v1/items".to_owned(),
+                    params: Vec::new(),
+                    headers: Vec::new(),
+                    body: RequestBody::Json(r#"{"title":"Book","count":3}"#.to_owned()),
+                }),
+            )
+            .with_folder(Some(items_folder.id)),
+        ];
 
         let exported = export_collection(
             &collection,
+            &[items_folder],
             &requests,
             ExportFormat::OpenApi31,
             TextEncoding::Yaml,
@@ -869,7 +881,13 @@ paths:
         .unwrap();
         assert_eq!(reimported.format, SpecFormat::OpenApi31);
         assert_eq!(reimported.collection.summary.name, "YAML Export API");
+        assert_eq!(reimported.collection.folders.len(), 1);
+        assert_eq!(reimported.collection.folders[0].name, "Items");
         assert_eq!(reimported.collection.requests.len(), 1);
+        assert_eq!(
+            reimported.collection.requests[0].summary.folder_id,
+            Some(reimported.collection.folders[0].id)
+        );
         assert_eq!(
             reimported.collection.requests[0].request.url,
             "https://items.example.test/v1/items"

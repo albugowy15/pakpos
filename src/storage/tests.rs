@@ -50,9 +50,11 @@ fn saves_lists_and_loads_a_request() {
     store
         .save_collection(
             &collection,
-            std::slice::from_ref(&request.summary),
-            std::slice::from_ref(&request),
-            &[],
+            CollectionWrite {
+                changed_summaries: std::slice::from_ref(&request.summary),
+                changed_requests: std::slice::from_ref(&request),
+                ..CollectionWrite::default()
+            },
         )
         .unwrap();
 
@@ -76,9 +78,11 @@ fn stores_only_the_latest_text_response_and_cascades_on_request_delete() {
     store
         .save_collection(
             &collection,
-            std::slice::from_ref(&request.summary),
-            std::slice::from_ref(&request),
-            &[],
+            CollectionWrite {
+                changed_summaries: std::slice::from_ref(&request.summary),
+                changed_requests: std::slice::from_ref(&request),
+                ..CollectionWrite::default()
+            },
         )
         .unwrap();
     let response = ResponseData {
@@ -197,7 +201,13 @@ fn stores_only_the_latest_text_response_and_cascades_on_request_delete() {
         )
         .unwrap();
     store
-        .save_collection(&collection, &[], &[], &[request.summary.id])
+        .save_collection(
+            &collection,
+            CollectionWrite {
+                deleted_requests: &[request.summary.id],
+                ..CollectionWrite::default()
+            },
+        )
         .unwrap();
     assert!(store.load_response(request.summary.id).unwrap().is_none());
 }
@@ -207,7 +217,9 @@ fn stores_only_the_latest_text_response_and_cascades_on_request_delete() {
 fn profiles_sql_statements_for_one_operation() {
     let mut store = CollectionStore::open_in_memory().unwrap();
     let collection = collection("Profiled");
-    store.save_collection(&collection, &[], &[], &[]).unwrap();
+    store
+        .save_collection(&collection, CollectionWrite::default())
+        .unwrap();
 
     let profile = store.profile(|store| store.list_collections()).unwrap();
 
@@ -220,8 +232,12 @@ fn tracks_the_most_recently_opened_collection() {
     let mut store = CollectionStore::open_in_memory().unwrap();
     let first = collection("First");
     let second = collection("Second");
-    store.save_collection(&first, &[], &[], &[]).unwrap();
-    store.save_collection(&second, &[], &[], &[]).unwrap();
+    store
+        .save_collection(&first, CollectionWrite::default())
+        .unwrap();
+    store
+        .save_collection(&second, CollectionWrite::default())
+        .unwrap();
 
     assert_eq!(store.most_recently_opened_collection().unwrap(), None);
     store.mark_collection_opened(first.id).unwrap();
@@ -264,9 +280,11 @@ fn saves_multipart_paths_and_order_losslessly() {
     store
         .save_collection(
             &collection,
-            std::slice::from_ref(&request.summary),
-            std::slice::from_ref(&request),
-            &[],
+            CollectionWrite {
+                changed_summaries: std::slice::from_ref(&request.summary),
+                changed_requests: std::slice::from_ref(&request),
+                ..CollectionWrite::default()
+            },
         )
         .unwrap();
     assert_eq!(store.load_request(request.summary.id).unwrap(), request);
@@ -315,13 +333,15 @@ fn saves_textual_body_modes_losslessly() {
     store
         .save_collection(
             &collection,
-            &[
-                form.summary.clone(),
-                text.summary.clone(),
-                xml.summary.clone(),
-            ],
-            &[form.clone(), text.clone(), xml.clone()],
-            &[],
+            CollectionWrite {
+                changed_summaries: &[
+                    form.summary.clone(),
+                    text.summary.clone(),
+                    xml.summary.clone(),
+                ],
+                changed_requests: &[form.clone(), text.clone(), xml.clone()],
+                ..CollectionWrite::default()
+            },
         )
         .unwrap();
 
@@ -347,9 +367,18 @@ fn switching_body_modes_preserves_every_mode_in_sqlite_and_cascades_on_delete() 
         },
     );
     let id = req.summary.id;
-    store
-        .save_collection(&collection, &[], std::slice::from_ref(&req), &[])
-        .unwrap();
+    let save_req = |store: &mut CollectionStore, req: &CollectionRequest| {
+        store
+            .save_collection(
+                &collection,
+                CollectionWrite {
+                    changed_requests: std::slice::from_ref(req),
+                    ..CollectionWrite::default()
+                },
+            )
+            .unwrap();
+    };
+    save_req(&mut store, &req);
 
     // Switch to XML (starts empty), save XML.
     assert_eq!(
@@ -357,9 +386,7 @@ fn switching_body_modes_preserves_every_mode_in_sqlite_and_cascades_on_delete() 
         RequestBody::Xml(String::new())
     );
     std::sync::Arc::make_mut(&mut req.request).body = RequestBody::Xml("<root/>".to_owned());
-    store
-        .save_collection(&collection, &[], std::slice::from_ref(&req), &[])
-        .unwrap();
+    save_req(&mut store, &req);
 
     // Switch to Text, save Text.
     assert_eq!(
@@ -367,9 +394,7 @@ fn switching_body_modes_preserves_every_mode_in_sqlite_and_cascades_on_delete() 
         RequestBody::Text(String::new())
     );
     std::sync::Arc::make_mut(&mut req.request).body = RequestBody::Text("plain note".to_owned());
-    store
-        .save_collection(&collection, &[], std::slice::from_ref(&req), &[])
-        .unwrap();
+    save_req(&mut store, &req);
 
     // Switch to FormUrlEncoded, save form fields.
     assert_eq!(
@@ -381,16 +406,12 @@ fn switching_body_modes_preserves_every_mode_in_sqlite_and_cascades_on_delete() 
     let form_fields = vec![KeyValue::enabled("k", "v")];
     std::sync::Arc::make_mut(&mut req.request).body =
         RequestBody::FormUrlEncoded(form_fields.clone());
-    store
-        .save_collection(&collection, &[], std::slice::from_ref(&req), &[])
-        .unwrap();
+    save_req(&mut store, &req);
 
     // Switch to Multipart, save multipart fields.
     let mp_fields = vec![MultipartField::text("part", "data")];
     std::sync::Arc::make_mut(&mut req.request).body = RequestBody::Multipart(mp_fields.clone());
-    store
-        .save_collection(&collection, &[], std::slice::from_ref(&req), &[])
-        .unwrap();
+    save_req(&mut store, &req);
 
     // Switch to None, then back through every previously saved mode.
     assert_eq!(
@@ -423,7 +444,15 @@ fn switching_body_modes_preserves_every_mode_in_sqlite_and_cascades_on_delete() 
     );
 
     // Deleting the request cascades all saved per-mode bodies and fields.
-    store.save_collection(&collection, &[], &[], &[id]).unwrap();
+    store
+        .save_collection(
+            &collection,
+            CollectionWrite {
+                deleted_requests: &[id],
+                ..CollectionWrite::default()
+            },
+        )
+        .unwrap();
     let body_rows: i64 = store
         .connection()
         .query_row("SELECT COUNT(*) FROM request_bodies", [], |row| row.get(0))
@@ -452,9 +481,11 @@ fn saves_non_utf8_linux_file_paths_losslessly() {
     store
         .save_collection(
             &collection,
-            std::slice::from_ref(&request.summary),
-            std::slice::from_ref(&request),
-            &[],
+            CollectionWrite {
+                changed_summaries: std::slice::from_ref(&request.summary),
+                changed_requests: std::slice::from_ref(&request),
+                ..CollectionWrite::default()
+            },
         )
         .unwrap();
     assert_eq!(store.load_request(request.summary.id).unwrap(), request);
@@ -473,9 +504,11 @@ fn request_listing_does_not_deserialize_request_details() {
     store
         .save_collection(
             &collection,
-            std::slice::from_ref(&request.summary),
-            std::slice::from_ref(&request),
-            &[],
+            CollectionWrite {
+                changed_summaries: std::slice::from_ref(&request.summary),
+                changed_requests: std::slice::from_ref(&request),
+                ..CollectionWrite::default()
+            },
         )
         .unwrap();
     // Corrupt the active body_mode column to an invalid value bypass-tested via
@@ -521,14 +554,22 @@ fn updating_one_request_does_not_rewrite_another() {
     store
         .save_collection(
             &collection,
-            &[first.summary.clone(), second.summary.clone()],
-            &[first.clone(), second.clone()],
-            &[],
+            CollectionWrite {
+                changed_summaries: &[first.summary.clone(), second.summary.clone()],
+                changed_requests: &[first.clone(), second.clone()],
+                ..CollectionWrite::default()
+            },
         )
         .unwrap();
     std::sync::Arc::make_mut(&mut first.request).url = "https://example.com/changed".to_owned();
     store
-        .save_collection(&collection, &[], std::slice::from_ref(&first), &[])
+        .save_collection(
+            &collection,
+            CollectionWrite {
+                changed_requests: std::slice::from_ref(&first),
+                ..CollectionWrite::default()
+            },
+        )
         .unwrap();
 
     assert_eq!(store.load_request(second.summary.id).unwrap(), second);
@@ -547,15 +588,23 @@ fn renaming_a_request_updates_only_its_metadata() {
     store
         .save_collection(
             &collection,
-            std::slice::from_ref(&request.summary),
-            std::slice::from_ref(&request),
-            &[],
+            CollectionWrite {
+                changed_summaries: std::slice::from_ref(&request.summary),
+                changed_requests: std::slice::from_ref(&request),
+                ..CollectionWrite::default()
+            },
         )
         .unwrap();
     let mut renamed = request.summary.clone();
     renamed.name = "After".to_owned();
     store
-        .save_collection(&collection, std::slice::from_ref(&renamed), &[], &[])
+        .save_collection(
+            &collection,
+            CollectionWrite {
+                changed_summaries: std::slice::from_ref(&renamed),
+                ..CollectionWrite::default()
+            },
+        )
         .unwrap();
 
     let loaded = store.load_request(request.summary.id).unwrap();
@@ -571,7 +620,13 @@ fn failed_save_rolls_back_all_changes() {
     // Updating metadata for a missing request fails after the collection insert
     // and must roll back the entire transaction.
     assert_matches!(
-        store.save_collection(&collection, std::slice::from_ref(&missing), &[], &[]),
+        store.save_collection(
+            &collection,
+            CollectionWrite {
+                changed_summaries: std::slice::from_ref(&missing),
+                ..CollectionWrite::default()
+            },
+        ),
         Err(StorageError::RequestNotFound(_))
     );
     assert_eq!(
@@ -593,13 +648,21 @@ fn deletion_cascades_to_request_details() {
     store
         .save_collection(
             &collection,
-            std::slice::from_ref(&request.summary),
-            std::slice::from_ref(&request),
-            &[],
+            CollectionWrite {
+                changed_summaries: std::slice::from_ref(&request.summary),
+                changed_requests: std::slice::from_ref(&request),
+                ..CollectionWrite::default()
+            },
         )
         .unwrap();
     store
-        .save_collection(&collection, &[], &[], &[request.summary.id])
+        .save_collection(
+            &collection,
+            CollectionWrite {
+                deleted_requests: &[request.summary.id],
+                ..CollectionWrite::default()
+            },
+        )
         .unwrap();
 
     assert_eq!(
@@ -645,9 +708,11 @@ fn persists_across_reopen() {
         store
             .save_collection(
                 &collection,
-                std::slice::from_ref(&request.summary),
-                std::slice::from_ref(&request),
-                &[],
+                CollectionWrite {
+                    changed_summaries: std::slice::from_ref(&request.summary),
+                    changed_requests: std::slice::from_ref(&request),
+                    ..CollectionWrite::default()
+                },
             )
             .unwrap();
         store
@@ -693,36 +758,44 @@ fn managed_database_uses_private_linux_permissions() {
 fn loads_a_complete_collection_snapshot_for_export() {
     let mut store = CollectionStore::open_in_memory().unwrap();
     let collection = collection("Export");
+    let folder = FolderSummary::new(collection.id, "Items", 0);
     let first = CollectionRequest::new(
         collection.id,
         "First",
         0,
         request("https://example.com/first"),
-    );
+    )
+    .with_folder(Some(folder.id));
     let second = CollectionRequest::new(
         collection.id,
         "Second",
-        1,
+        0,
         request("https://example.com/second"),
     );
     store
         .save_collection(
             &collection,
-            &[first.summary.clone(), second.summary.clone()],
-            &[first.clone(), second.clone()],
-            &[],
+            CollectionWrite {
+                changed_folders: std::slice::from_ref(&folder),
+                changed_summaries: &[first.summary.clone(), second.summary.clone()],
+                changed_requests: &[first.clone(), second.clone()],
+                ..CollectionWrite::default()
+            },
         )
         .unwrap();
 
-    let (loaded_collection, loaded_requests) =
+    let (loaded_collection, loaded_folders, loaded_requests) =
         store.load_collection_for_export(collection.id).unwrap();
 
     assert_eq!(loaded_collection, collection);
-    assert_eq!(loaded_requests, [first, second]);
+    assert_eq!(loaded_folders, [folder]);
+    assert_eq!(loaded_requests.len(), 2);
+    assert!(loaded_requests.contains(&first));
+    assert!(loaded_requests.contains(&second));
 }
 
 #[test]
-fn initializes_the_six_table_schema_directly() {
+fn initializes_the_seven_table_schema_directly() {
     let store = CollectionStore::open_in_memory().unwrap();
     let mut tables = store
         .connection()
@@ -738,6 +811,7 @@ fn initializes_the_six_table_schema_directly() {
         [
             "application_settings",
             "collections",
+            "folders",
             "request_bodies",
             "request_fields",
             "requests",
@@ -759,6 +833,7 @@ fn initializes_the_six_table_schema_directly() {
         [
             "id",
             "collection_id",
+            "folder_id",
             "name",
             "position",
             "method",
@@ -868,9 +943,11 @@ fn drops_orphaned_legacy_tables_so_foreign_key_writes_succeed() {
     store
         .save_collection(
             &imported,
-            std::slice::from_ref(&req.summary),
-            std::slice::from_ref(&req),
-            &[],
+            CollectionWrite {
+                changed_summaries: std::slice::from_ref(&req.summary),
+                changed_requests: std::slice::from_ref(&req),
+                ..CollectionWrite::default()
+            },
         )
         .unwrap();
     assert_eq!(store.list_requests(imported.id).unwrap().len(), 1);
@@ -1036,7 +1113,13 @@ fn migrates_request_fields_check_constraint_to_allow_params_without_losing_rows(
         name: "Legacy".to_owned(),
     };
     store
-        .save_collection(&collection, &[], std::slice::from_ref(&loaded), &[])
+        .save_collection(
+            &collection,
+            CollectionWrite {
+                changed_requests: std::slice::from_ref(&loaded),
+                ..CollectionWrite::default()
+            },
+        )
         .unwrap();
     let reloaded = store.load_request(request_id).unwrap();
     assert_eq!(reloaded.request.params, loaded.request.params);
@@ -1184,4 +1267,339 @@ fn upgrades_legacy_responses_table_without_losing_saved_responses() {
 
     drop(store);
     fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn migrates_legacy_six_table_database_to_folders_without_losing_requests_or_responses() {
+    let path = env::temp_dir().join(format!(
+        "pakpos-folders-migration-{}.sqlite3",
+        Uuid::new_v4()
+    ));
+    let collection_id = Uuid::new_v4();
+    let request_id = Uuid::new_v4();
+    seed_legacy_responses_schema(&path, collection_id, request_id);
+    {
+        let connection = Connection::open(&path).unwrap();
+        connection
+            .execute(
+                "INSERT INTO request_bodies (request_id, mode, content)
+                 VALUES (?1, 'json', '{\"migrated\":true}')",
+                [SqlId::new(request_id)],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO request_fields (request_id, section, position, enabled, name, value_kind, value)
+                 VALUES (?1, 'header', 0, 1, 'X-Keep', 'text', 'yes')",
+                [SqlId::new(request_id)],
+            )
+            .unwrap();
+    }
+
+    let mut store = CollectionStore::open(&path).unwrap();
+    assert_eq!(
+        store.list_folders(collection_id).unwrap(),
+        Vec::<FolderSummary>::new()
+    );
+    let listed = store.list_requests(collection_id).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].folder_id, None);
+    let loaded = store.load_request(request_id).unwrap();
+    assert_eq!(loaded.summary.folder_id, None);
+    assert_eq!(
+        loaded.request.headers,
+        vec![KeyValue::enabled("X-Keep", "yes")]
+    );
+    assert_eq!(
+        store
+            .switch_request_body_mode(request_id, BodyMode::Json)
+            .unwrap(),
+        RequestBody::Json("{\"migrated\":true}".to_owned())
+    );
+    assert!(store.load_response(request_id).unwrap().is_some());
+
+    // Create a folder and move the migrated request into it via summary-only update.
+    let collection = CollectionSummary {
+        id: collection_id,
+        name: "Legacy".to_owned(),
+    };
+    let folder = FolderSummary::new(collection_id, "Health", 0);
+    let mut moved_summary = loaded.summary;
+    moved_summary.folder_id = Some(folder.id);
+    store
+        .save_collection(
+            &collection,
+            CollectionWrite {
+                changed_folders: std::slice::from_ref(&folder),
+                changed_summaries: std::slice::from_ref(&moved_summary),
+                ..CollectionWrite::default()
+            },
+        )
+        .unwrap();
+
+    assert_eq!(
+        store.list_folders(collection_id).unwrap(),
+        vec![folder.clone()]
+    );
+    assert_eq!(
+        store.list_requests(collection_id).unwrap()[0].folder_id,
+        Some(folder.id)
+    );
+    assert_eq!(
+        store.load_request(request_id).unwrap().summary.folder_id,
+        Some(folder.id)
+    );
+
+    drop(store);
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn persists_folder_crud_and_ordering_across_reopen() {
+    let path = env::temp_dir().join(format!("pakpos-folder-crud-{}.sqlite3", Uuid::new_v4()));
+    let collection = collection("Folders");
+    let mut auth = FolderSummary::new(collection.id, "Auth", 0);
+    let billing = FolderSummary::new(collection.id, "Billing", 1);
+    {
+        let mut store = CollectionStore::open(&path).unwrap();
+        store
+            .save_collection(
+                &collection,
+                CollectionWrite {
+                    changed_folders: &[billing.clone(), auth.clone()],
+                    ..CollectionWrite::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            store.list_folders(collection.id).unwrap(),
+            vec![auth.clone(), billing.clone()]
+        );
+
+        auth.name = "Authentication".to_owned();
+        store
+            .save_collection(
+                &collection,
+                CollectionWrite {
+                    changed_folders: std::slice::from_ref(&auth),
+                    ..CollectionWrite::default()
+                },
+            )
+            .unwrap();
+    }
+    {
+        let store = CollectionStore::open(&path).unwrap();
+        assert_eq!(
+            store.list_folders(collection.id).unwrap(),
+            vec![auth, billing]
+        );
+    }
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn deleting_a_folder_cascades_child_requests_bodies_fields_and_responses() {
+    let mut store = CollectionStore::open_in_memory().unwrap();
+    let collection = collection("Cascade");
+    let folder = FolderSummary::new(collection.id, "Users", 0);
+    let child = CollectionRequest::new(
+        collection.id,
+        "Create user",
+        0,
+        request("https://example.com/users"),
+    )
+    .with_folder(Some(folder.id));
+    let root = CollectionRequest::new(
+        collection.id,
+        "Health",
+        0,
+        request("https://example.com/health"),
+    );
+
+    store
+        .save_collection(
+            &collection,
+            CollectionWrite {
+                changed_folders: std::slice::from_ref(&folder),
+                changed_requests: &[child.clone(), root.clone()],
+                ..CollectionWrite::default()
+            },
+        )
+        .unwrap();
+    let response = ResponseData {
+        status: 200,
+        reason: "OK".into(),
+        elapsed: Duration::from_millis(12),
+        body_size: 0,
+        info: ResponseInfo::default(),
+        request_headers: Vec::new(),
+        headers: Vec::new(),
+        body: ResponseBody::Empty,
+    };
+    store
+        .replace_response(child.summary.id, Some(&response))
+        .unwrap();
+    store
+        .replace_response(root.summary.id, Some(&response))
+        .unwrap();
+
+    // Deleting only the folder cascades to the child request and all of its dependent rows.
+    store
+        .save_collection(
+            &collection,
+            CollectionWrite {
+                deleted_folders: &[folder.id],
+                ..CollectionWrite::default()
+            },
+        )
+        .unwrap();
+
+    assert_eq!(
+        store.list_folders(collection.id).unwrap(),
+        Vec::<FolderSummary>::new()
+    );
+    assert_eq!(
+        store.list_requests(collection.id).unwrap(),
+        vec![root.summary.clone()]
+    );
+    assert_matches!(
+        store.load_request(child.summary.id),
+        Err(StorageError::RequestNotFound(_))
+    );
+    assert!(store.load_response(child.summary.id).unwrap().is_none());
+    assert!(store.load_response(root.summary.id).unwrap().is_some());
+
+    let child_bodies: i64 = store
+        .connection()
+        .query_row(
+            "SELECT COUNT(*) FROM request_bodies WHERE request_id = ?1",
+            [SqlId::new(child.summary.id)],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let child_fields: i64 = store
+        .connection()
+        .query_row(
+            "SELECT COUNT(*) FROM request_fields WHERE request_id = ?1",
+            [SqlId::new(child.summary.id)],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(child_bodies, 0);
+    assert_eq!(child_fields, 0);
+}
+
+#[test]
+fn rejects_cross_collection_folder_references_and_empty_folder_names_atomically() {
+    let mut store = CollectionStore::open_in_memory().unwrap();
+    let first = collection("First");
+    let second = collection("Second");
+    let first_folder = FolderSummary::new(first.id, "Shared", 0);
+    store
+        .save_collection(
+            &first,
+            CollectionWrite {
+                changed_folders: std::slice::from_ref(&first_folder),
+                ..CollectionWrite::default()
+            },
+        )
+        .unwrap();
+
+    // Empty folder name is rejected and rolls back / never commits.
+    let blank_folder = FolderSummary::new(second.id, "   ", 0);
+    let blank_err = store
+        .save_collection(
+            &second,
+            CollectionWrite {
+                changed_folders: std::slice::from_ref(&blank_folder),
+                ..CollectionWrite::default()
+            },
+        )
+        .unwrap_err();
+    assert_matches!(blank_err, StorageError::InvalidData { .. });
+    assert!(blank_err.to_string().contains("empty name"));
+    assert_eq!(store.list_collections().unwrap(), vec![first.clone()]);
+
+    // Request in `second` referencing `first_folder` is rejected and rolls back `second`.
+    let cross_req =
+        CollectionRequest::new(second.id, "Cross", 0, request("https://example.com/cross"))
+            .with_folder(Some(first_folder.id));
+    let cross_err = store
+        .save_collection(
+            &second,
+            CollectionWrite {
+                changed_requests: std::slice::from_ref(&cross_req),
+                ..CollectionWrite::default()
+            },
+        )
+        .unwrap_err();
+    assert_matches!(cross_err, StorageError::InvalidData { .. });
+    assert!(
+        cross_err
+            .to_string()
+            .contains("does not belong to this collection")
+    );
+    assert_eq!(store.list_collections().unwrap(), vec![first.clone()]);
+
+    // Request targeting a folder deleted in the same write is rejected.
+    let doomed_req =
+        CollectionRequest::new(first.id, "Doomed", 0, request("https://example.com/doomed"))
+            .with_folder(Some(first_folder.id));
+    let doomed_err = store
+        .save_collection(
+            &first,
+            CollectionWrite {
+                deleted_folders: &[first_folder.id],
+                changed_requests: std::slice::from_ref(&doomed_req),
+                ..CollectionWrite::default()
+            },
+        )
+        .unwrap_err();
+    assert_matches!(doomed_err, StorageError::InvalidData { .. });
+    assert!(doomed_err.to_string().contains("deleted folder"));
+    assert_eq!(store.list_folders(first.id).unwrap(), vec![first_folder]);
+}
+
+#[test]
+fn lazy_folder_and_request_listing_reads_folder_id_without_touching_details() {
+    let mut store = CollectionStore::open_in_memory().unwrap();
+    let collection = collection("LazyFolders");
+    let folder = FolderSummary::new(collection.id, "Auth", 0);
+    let req = CollectionRequest::new(
+        collection.id,
+        "Login",
+        0,
+        request("https://example.com/login"),
+    )
+    .with_folder(Some(folder.id));
+    store
+        .save_collection(
+            &collection,
+            CollectionWrite {
+                changed_folders: std::slice::from_ref(&folder),
+                changed_requests: std::slice::from_ref(&req),
+                ..CollectionWrite::default()
+            },
+        )
+        .unwrap();
+
+    store
+        .connection()
+        .execute("PRAGMA ignore_check_constraints = ON", [])
+        .unwrap();
+    store
+        .connection()
+        .execute(
+            "UPDATE requests SET body_mode = 'corrupt' WHERE id = ?1",
+            [SqlId::new(req.summary.id)],
+        )
+        .unwrap();
+
+    assert_eq!(
+        store.list_folders(collection.id).unwrap(),
+        vec![folder.clone()]
+    );
+    let summaries = store.list_requests(collection.id).unwrap();
+    assert_eq!(summaries, vec![req.summary]);
+    assert_eq!(summaries[0].folder_id, Some(folder.id));
 }

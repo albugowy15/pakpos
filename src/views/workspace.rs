@@ -22,12 +22,13 @@ use crate::{
         WorkspaceStore,
     },
     views::{
-        FocusCollections, NewCollection, NewRequest, SendRequest, TOAST_PLACEMENT,
+        FocusCollections, NewCollection, NewFolder, NewRequest, SendRequest, TOAST_PLACEMENT,
         WORKSPACE_KEY_CONTEXT,
         dialogs::{
-            open_create_collection_dialog, open_delete_request_dialog,
-            open_export_collection_dialog, open_import_collection_dialog,
-            open_rename_request_dialog, prompt_export_file,
+            open_create_collection_dialog, open_create_folder_dialog, open_delete_folder_dialog,
+            open_delete_request_dialog, open_export_collection_dialog,
+            open_import_collection_dialog, open_rename_folder_dialog, open_rename_request_dialog,
+            prompt_export_file,
         },
         header::{HeaderBarView, HeaderEvent},
         push_toast,
@@ -209,6 +210,7 @@ impl WorkspaceView {
             }
             WorkspaceEvent::CollectionsUpdated
             | WorkspaceEvent::CollectionOpened
+            | WorkspaceEvent::FolderCreated(_)
             | WorkspaceEvent::RequestActivated(_)
             | WorkspaceEvent::ResponseUpdated => {}
         }
@@ -252,7 +254,9 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         match event {
-            SidebarEvent::NewRequest => self.trigger_new_request(cx),
+            SidebarEvent::NewRequest(folder_id) => {
+                self.trigger_new_request_in_folder(*folder_id, cx);
+            }
             SidebarEvent::SelectRequest(id) => {
                 let active = self.capture_editor_if_active(cx);
                 self.store.update(cx, |store, cx| {
@@ -273,6 +277,22 @@ impl WorkspaceView {
                 });
             }
             SidebarEvent::DeleteRequest(id) => self.open_delete_request(*id, window, cx),
+            SidebarEvent::RenameFolder(id) => self.open_rename_folder(*id, window, cx),
+            SidebarEvent::DuplicateFolder(id) => {
+                let active = self.capture_editor_if_active(cx);
+                self.store.update(cx, |store, cx| {
+                    store.duplicate_folder(*id, active, cx);
+                });
+            }
+            SidebarEvent::DeleteFolder(id) => self.open_delete_folder(*id, window, cx),
+            SidebarEvent::MoveRequestToFolder {
+                request_id,
+                target_folder_id,
+            } => {
+                self.store.update(cx, |store, cx| {
+                    store.move_request_to_folder(*request_id, *target_folder_id, cx);
+                });
+            }
         }
     }
 
@@ -353,9 +373,13 @@ impl WorkspaceView {
     }
 
     fn trigger_new_request(&self, cx: &mut Context<Self>) {
+        self.trigger_new_request_in_folder(None, cx);
+    }
+
+    fn trigger_new_request_in_folder(&self, folder_id: Option<Uuid>, cx: &mut Context<Self>) {
         let active = self.capture_editor_if_active(cx);
         self.store.update(cx, |store, cx| {
-            store.add_request(active, cx);
+            store.add_request_in_folder(folder_id, active, cx);
         });
     }
 
@@ -404,18 +428,23 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Entity<crate::views::export_dialog::ExportCollectionDialogView>> {
-        let (collection_name, request_count) = {
+        let (collection_name, request_count, folder_count) = {
             let store = self.store.read(cx);
             let Some(name) = store.active_collection_name().map(str::to_owned) else {
                 push_toast(window, cx, "Create or select a collection first.", true);
                 return None;
             };
-            (name, store.active_collection_request_count())
+            (
+                name,
+                store.active_collection_request_count(),
+                store.active_collection_folder_count(),
+            )
         };
         let weak = cx.entity().downgrade();
         Some(open_export_collection_dialog(
             collection_name,
             request_count,
+            folder_count,
             window,
             cx,
             move |format, encoding, suggested, window, cx| {
@@ -443,6 +472,53 @@ impl WorkspaceView {
         let store = self.store.clone();
         open_create_collection_dialog(window, cx, move |name, _, cx| {
             store.update(cx, |store, cx| store.create_collection(&name, cx));
+        });
+    }
+
+    fn open_create_folder(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.store.read(cx).active_collection_id().is_none() {
+            push_toast(window, cx, "Create or select a collection first.", true);
+            return;
+        }
+        let store = self.store.clone();
+        open_create_folder_dialog(window, cx, move |name, _, cx| {
+            store.update(cx, |store, cx| store.add_folder(&name, cx));
+        });
+    }
+
+    fn open_rename_folder(&self, folder_id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(current_name) = self
+            .store
+            .read(cx)
+            .folder_name(folder_id)
+            .map(str::to_owned)
+        else {
+            return;
+        };
+        let store = self.store.clone();
+        open_rename_folder_dialog(current_name, window, cx, move |new_name, _, cx| {
+            store.update(cx, |store, cx| {
+                store.rename_folder(folder_id, &new_name, cx);
+            });
+        });
+    }
+
+    fn open_delete_folder(&self, folder_id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        let (folder_name, request_count) = {
+            let store = self.store.read(cx);
+            let Some(name) = store.folder_name(folder_id).map(str::to_owned) else {
+                return;
+            };
+            (name, store.folder_request_count(folder_id))
+        };
+        let weak = cx.entity().downgrade();
+        open_delete_folder_dialog(&folder_name, request_count, window, cx, move |_, cx| {
+            let _ = weak.update(cx, |this, cx| {
+                let active = this.capture_editor_if_active(cx);
+                this.store.update(cx, |store, cx| {
+                    store.remove_folder(folder_id, active, cx);
+                });
+            });
         });
     }
 
@@ -624,6 +700,11 @@ impl Render for WorkspaceView {
                     this.trigger_new_request(cx);
                 }
             }))
+            .on_action(cx.listener(|this, _: &NewFolder, window, cx| {
+                if !window.has_active_dialog(cx) {
+                    this.open_create_folder(window, cx);
+                }
+            }))
             .child(self.header.clone())
             .child(
                 gpui_kit::div().flex_1().min_h_0().w_full().child(
@@ -655,7 +736,7 @@ mod tests {
     use pakpos::{
         collections::CollectionSummary,
         models::{Method, Request, RequestBody},
-        storage::CollectionStore,
+        storage::{CollectionStore, CollectionWrite},
     };
     use uuid::Uuid;
 
@@ -696,7 +777,10 @@ mod tests {
         {
             let mut store = CollectionStore::open(&db_path).expect("seed test sqlite db");
             store
-                .save_collection(&CollectionSummary::new("Personal"), &[], &[], &[])
+                .save_collection(
+                    &CollectionSummary::new("Personal"),
+                    CollectionWrite::default(),
+                )
                 .expect("seed default Personal collection");
         }
         let target = StoreTarget::Path(db_path);
@@ -799,7 +883,7 @@ mod tests {
             assert_eq!(sizes[0], SIDEBAR_INITIAL_WIDTH);
             assert_eq!(split_state.read(cx).container_size(), px(1000.));
 
-            let initial_btn_right = window.find("new-request-button").bounds().right();
+            let initial_btn_right = window.find("sidebar-more-button").bounds().right();
             assert!(
                 initial_btn_right <= SIDEBAR_INITIAL_WIDTH,
                 "initial button right {initial_btn_right:?} should fit inside initial sidebar"
@@ -811,7 +895,7 @@ mod tests {
             assert_eq!(split_state.read(cx).sizes()[0], px(700.));
 
             // Confirm the laid-out sidebar actually expanded to ~700px (not stuck at 440px).
-            let expanded_btn_right = window.find("new-request-button").bounds().right();
+            let expanded_btn_right = window.find("sidebar-more-button").bounds().right();
             assert!(
                 expanded_btn_right > px(650.) && expanded_btn_right <= px(700.),
                 "expected sidebar button right near 700px, got {expanded_btn_right:?}"
@@ -840,7 +924,7 @@ mod tests {
             assert_eq!(split_state.read(cx).sizes()[0], px(700.));
 
             // Verify actual rendered sidebar width in side-by-side layout too.
-            let side_by_side_btn_right = window.find("new-request-button").bounds().right();
+            let side_by_side_btn_right = window.find("sidebar-more-button").bounds().right();
             assert!(
                 side_by_side_btn_right > px(650.) && side_by_side_btn_right <= px(700.),
                 "expected side-by-side sidebar button right near 700px, got {side_by_side_btn_right:?}"
