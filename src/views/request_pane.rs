@@ -5,9 +5,8 @@
 use std::{borrow::Cow, path::PathBuf};
 
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, Div, Entity, EventEmitter, Focusable as _,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString, Styled as _,
-    Subscription, Window,
+    AnyElement, App, AppContext as _, Context, Div, Entity, EventEmitter, InteractiveElement as _,
+    IntoElement, ParentElement as _, Render, SharedString, Styled as _, Subscription, Window,
     assets::IconName as LucideIcon,
     component::{
         ActiveTheme as _, Disableable as _, IconName, Sizable as _,
@@ -305,7 +304,6 @@ pub(crate) enum RequestPaneEvent {
 pub(crate) struct RequestPaneView {
     store: Entity<WorkspaceStore>,
     last_is_running: bool,
-    last_is_collection_busy: bool,
     method_select: Entity<SelectState<SearchableVec<MethodChoice>>>,
     url_input: Entity<InputState>,
     active_tab: RequestTab,
@@ -423,15 +421,11 @@ impl RequestPaneView {
             cx,
         );
 
-        let (initial_is_running, initial_is_collection_busy) = {
-            let s = store.read(cx);
-            (s.is_request_running(), s.is_collection_busy())
-        };
+        let initial_is_running = store.read(cx).is_request_running();
 
         let mut view = Self {
             store,
             last_is_running: initial_is_running,
-            last_is_collection_busy: initial_is_collection_busy,
             method_select,
             url_input,
             active_tab: RequestTab::Params,
@@ -450,10 +444,6 @@ impl RequestPaneView {
         view.push_kv_row(Self::params_mut, true, "", "", window, cx);
         view.push_kv_row(Self::headers_mut, true, "", "", window, cx);
         view
-    }
-
-    pub(crate) fn focus_url(&self, window: &mut Window, cx: &mut Context<Self>) {
-        self.url_input.focus_handle(cx).focus(window, cx);
     }
 
     const fn alloc_row_id(&mut self) -> usize {
@@ -492,7 +482,6 @@ impl RequestPaneView {
                         cx.notify();
                     }
                 }
-                InputEvent::Blur => cx.emit(RequestPaneEvent::AutosaveRequested),
                 InputEvent::PressEnter {
                     secondary: true, ..
                 } => cx.emit(RequestPaneEvent::SendRequested),
@@ -586,7 +575,6 @@ impl RequestPaneView {
                     item.row.value.update(cx, |input, cx| {
                         input.set_placeholder(placeholder, window, cx);
                     });
-                    cx.emit(RequestPaneEvent::AutosaveRequested);
                     cx.notify();
                 }
             },
@@ -820,6 +808,14 @@ impl RequestPaneView {
     }
 
     #[cfg(test)]
+    pub(crate) fn first_header_inputs(&self) -> Option<(Entity<InputState>, Entity<InputState>)> {
+        self.headers
+            .rows
+            .first()
+            .map(|row| (row.name.clone(), row.value.clone()))
+    }
+
+    #[cfg(test)]
     pub(crate) fn set_body_mode_for_test(
         &mut self,
         mode: BodyMode,
@@ -843,13 +839,9 @@ impl RequestPaneView {
     ) -> Vec<Subscription> {
         vec![
             cx.observe(store, |this, store, cx| {
-                let (is_running, is_busy) = {
-                    let s = store.read(cx);
-                    (s.is_request_running(), s.is_collection_busy())
-                };
-                if is_running != this.last_is_running || is_busy != this.last_is_collection_busy {
+                let is_running = store.read(cx).is_request_running();
+                if is_running != this.last_is_running {
                     this.last_is_running = is_running;
-                    this.last_is_collection_busy = is_busy;
                     cx.notify();
                 }
             }),
@@ -902,7 +894,6 @@ impl RequestPaneView {
                         this.body_folds.refresh_after_edit(Self::body_folds_mut, cx);
                         cx.notify();
                     }
-                    InputEvent::Blur => cx.emit(RequestPaneEvent::AutosaveRequested),
                     InputEvent::PressEnter {
                         secondary: true, ..
                     } => cx.emit(RequestPaneEvent::SendRequested),
@@ -945,7 +936,6 @@ impl RequestPaneView {
                                     get_list(this).rows.iter_mut().find(|r| r.id == row_id)
                                 {
                                     item.enabled = *checked;
-                                    cx.emit(RequestPaneEvent::AutosaveRequested);
                                     cx.notify();
                                 }
                             })),
@@ -972,7 +962,6 @@ impl RequestPaneView {
                             .accessibility_label(spec.remove_label)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 get_list(this).rows.retain(|r| r.id != row_id);
-                                cx.emit(RequestPaneEvent::AutosaveRequested);
                                 cx.notify();
                             })),
                     )
@@ -983,7 +972,6 @@ impl RequestPaneView {
                 .label(spec.add_label)
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.push_kv_row(get_list, true, "", "", window, cx);
-                    cx.emit(RequestPaneEvent::AutosaveRequested);
                     cx.notify();
                 })),
         )
@@ -1145,7 +1133,6 @@ impl RequestPaneView {
                             this.multipart_rows.iter_mut().find(|r| r.row.id == row_id)
                         {
                             entry.row.enabled = *checked;
-                            cx.emit(RequestPaneEvent::AutosaveRequested);
                             cx.notify();
                         }
                     })),
@@ -1191,7 +1178,6 @@ impl RequestPaneView {
                                             cx,
                                         );
                                     });
-                                    cx.emit(RequestPaneEvent::AutosaveRequested);
                                 },
                             );
                         })),
@@ -1205,7 +1191,6 @@ impl RequestPaneView {
                     .accessibility_label("Remove multipart field")
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.multipart_rows.retain(|r| r.row.id != row_id);
-                        cx.emit(RequestPaneEvent::AutosaveRequested);
                         cx.notify();
                     })),
             )
@@ -1226,7 +1211,6 @@ impl RequestPaneView {
                 .label("Add field")
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.push_multipart_row(true, "", MultipartKind::Text, "", window, cx);
-                    cx.emit(RequestPaneEvent::AutosaveRequested);
                     cx.notify();
                 })),
         )
@@ -1336,10 +1320,7 @@ fn build_body_editor(
 
 impl RequestPaneView {
     fn render_url_bar(&self, cx: &Context<Self>) -> impl IntoElement {
-        let (is_running, is_collection_busy) = {
-            let store = self.store.read(cx);
-            (store.is_request_running(), store.is_collection_busy())
-        };
+        let is_running = self.store.read(cx).is_request_running();
         let weak = cx.entity().downgrade();
         let mono_font = cx.theme().mono_font_family.clone();
 
@@ -1381,7 +1362,6 @@ impl RequestPaneView {
                     .button(
                         Button::new("send-request")
                             .label("Send")
-                            .disabled(is_collection_busy)
                             .tooltip_with_action(
                                 "Send request",
                                 &SendRequest,
@@ -1448,12 +1428,16 @@ impl Render for RequestPaneView {
                             .underline()
                             .selected_index(selected_tab)
                             .on_click(cx.listener(|this, index, _, cx| {
-                                this.active_tab = match *index {
+                                let next_tab = match *index {
                                     1 => RequestTab::Headers,
                                     2 => RequestTab::Body,
                                     _ => RequestTab::Params,
                                 };
-                                cx.notify();
+                                if next_tab != this.active_tab {
+                                    this.active_tab = next_tab;
+                                    cx.emit(RequestPaneEvent::AutosaveRequested);
+                                    cx.notify();
+                                }
                             }))
                             .child(Tab::new().label("Params"))
                             .child(Tab::new().label("Headers"))

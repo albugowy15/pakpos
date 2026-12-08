@@ -136,7 +136,7 @@ impl WorkspaceView {
         );
 
         store.update(cx, WorkspaceStore::refresh_collections);
-        request_pane.update(cx, |pane, cx| pane.focus_url(window, cx));
+        focus_handle.focus(window, cx);
 
         Self {
             store,
@@ -385,8 +385,11 @@ impl WorkspaceView {
 
     fn trigger_copy_curl(&self, cx: &mut Context<Self>) {
         let request = self.request_pane.read(cx).collect_request(cx);
-        self.store.update(cx, |_, cx| {
+        self.store.update(cx, |store, cx| {
             WorkspaceStore::export_current_as_curl(&request, cx);
+            if store.active_request_id().is_some() {
+                store.capture_and_autosave(request, cx);
+            }
         });
     }
 

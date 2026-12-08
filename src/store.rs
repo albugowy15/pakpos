@@ -107,6 +107,30 @@ pub enum PendingTransition {
 
 const BUSY_COLLECTION_OP_MESSAGE: &str = "Wait for the current collection operation to finish.";
 
+/// Classifies asynchronous collection tasks so non-blocking background work
+/// (autosaving edits or loading a cached response) can defer new user
+/// transitions instead of rejecting them with a busy toast.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CollectionOpKind {
+    Autosave,
+    LoadResponse,
+    Blocking,
+}
+
+impl CollectionOpKind {
+    const fn is_blocking(self) -> bool {
+        match self {
+            Self::Autosave | Self::LoadResponse => false,
+            Self::Blocking => true,
+        }
+    }
+}
+
+struct ActiveCollectionOp {
+    kind: CollectionOpKind,
+    _task: Task<()>,
+}
+
 struct InFlightRequest {
     generation: u64,
     request_id: Uuid,
@@ -151,7 +175,7 @@ pub struct WorkspaceStore {
     side_by_side: bool,
     request_generation: u64,
     in_flight: Option<InFlightRequest>,
-    collection_op: Option<Task<()>>,
+    collection_op: Option<ActiveCollectionOp>,
     autosave_pending: bool,
     pending_transition: Option<PendingTransition>,
 }
@@ -266,6 +290,10 @@ impl WorkspaceStore {
         self.collection_op.is_some()
     }
 
+    const fn is_blocking_collection_op(&self) -> bool {
+        matches!(&self.collection_op, Some(op) if op.kind.is_blocking())
+    }
+
     pub fn is_dirty(&self) -> bool {
         self.session
             .as_ref()
@@ -296,19 +324,21 @@ impl WorkspaceStore {
 
     fn run_collection_op<T: Send + 'static>(
         &mut self,
+        kind: CollectionOpKind,
         cx: &Context<Self>,
         work: impl FnOnce(StoreTarget) -> Result<T, String> + Send + 'static,
         on_done: impl FnOnce(&mut Self, Result<T, String>, &mut Context<Self>) + 'static,
     ) {
         let target = self.target.clone();
         let bg = cx.background_executor().spawn(async move { work(target) });
-        self.collection_op = Some(cx.spawn(async move |this, cx| {
+        let task = cx.spawn(async move |this, cx| {
             let result = bg.await;
             let _ = this.update(cx, |this, cx| {
                 this.collection_op = None;
                 on_done(this, result, cx);
             });
-        }));
+        });
+        self.collection_op = Some(ActiveCollectionOp { kind, _task: task });
     }
 
     /// Loads collection metadata and opens the last-opened (or first) collection
@@ -319,6 +349,7 @@ impl WorkspaceStore {
         }
         cx.notify();
         self.run_collection_op(
+            CollectionOpKind::Blocking,
             cx,
             |target| {
                 let store = target.open().map_err(|error| error.to_string())?;
@@ -410,6 +441,9 @@ impl WorkspaceStore {
         if self.collection_op.is_some() {
             if is_close {
                 self.pending_transition = Some(transition);
+            } else if !self.is_blocking_collection_op() && self.pending_transition.is_none() {
+                self.pending_transition = Some(transition);
+                cx.notify();
             } else {
                 Self::emit_toast(BUSY_COLLECTION_OP_MESSAGE, true, cx);
                 if is_body_switch {
@@ -487,6 +521,7 @@ impl WorkspaceStore {
         cx.notify();
 
         self.run_collection_op(
+            CollectionOpKind::Autosave,
             cx,
             move |target| {
                 let mut store = target.open().map_err(|error| error.to_string())?;
@@ -541,6 +576,7 @@ impl WorkspaceStore {
         cx.notify();
 
         self.run_collection_op(
+            CollectionOpKind::Blocking,
             cx,
             move |target| {
                 let mut store = target.open().map_err(|error| error.to_string())?;
@@ -578,6 +614,7 @@ impl WorkspaceStore {
         cx.notify();
 
         self.run_collection_op(
+            CollectionOpKind::Blocking,
             cx,
             move |target| {
                 let mut store = target.open().map_err(|error| error.to_string())?;
@@ -656,6 +693,9 @@ impl WorkspaceStore {
                 .and_then(|session| session.shared_request(request_id));
             cx.emit(WorkspaceEvent::RequestActivated(request));
             self.load_response_only(request_id, cx);
+            if self.is_dirty() {
+                self.request_autosave(cx);
+            }
         } else {
             self.load_request_and_response(request_id, cx);
         }
@@ -669,6 +709,7 @@ impl WorkspaceStore {
         cx.notify();
 
         self.run_collection_op(
+            CollectionOpKind::Blocking,
             cx,
             move |target| {
                 let store = target.open().map_err(|error| error.to_string())?;
@@ -721,6 +762,7 @@ impl WorkspaceStore {
             return;
         }
         self.run_collection_op(
+            CollectionOpKind::LoadResponse,
             cx,
             move |target| {
                 let store = target.open().map_err(|error| error.to_string())?;
@@ -730,7 +772,11 @@ impl WorkspaceStore {
             },
             move |this, result, cx| {
                 let still_active = this.active_request_id() == Some(request_id)
-                    && !this.is_request_running_for(request_id);
+                    && !this.is_request_running_for(request_id)
+                    && !matches!(
+                        this.pending_transition,
+                        Some(PendingTransition::SendRequest(_))
+                    );
                 if still_active {
                     match result {
                         Ok(response) => {
@@ -758,6 +804,7 @@ impl WorkspaceStore {
         cx.notify();
 
         self.run_collection_op(
+            CollectionOpKind::Blocking,
             cx,
             move |target| {
                 let mut store = target.open().map_err(|error| error.to_string())?;
@@ -819,6 +866,7 @@ impl WorkspaceStore {
         cx.notify();
 
         self.run_collection_op(
+            CollectionOpKind::Blocking,
             cx,
             move |target| {
                 let store = target.open().map_err(|error| error.to_string())?;
@@ -911,6 +959,7 @@ impl WorkspaceStore {
         cx.notify();
 
         self.run_collection_op(
+            CollectionOpKind::Blocking,
             cx,
             move |target| {
                 let store = target.open().map_err(|error| error.to_string())?;
@@ -1135,10 +1184,14 @@ impl WorkspaceStore {
     }
 
     pub fn send_request(&mut self, request: Request, cx: &mut Context<Self>) {
-        if self.in_flight.is_some() {
+        let is_send_pending = matches!(
+            self.pending_transition,
+            Some(PendingTransition::SendRequest(_))
+        );
+        if self.in_flight.is_some() || is_send_pending {
             return;
         }
-        if self.collection_op.is_some() {
+        if self.is_blocking_collection_op() || self.pending_transition.is_some() {
             Self::emit_toast(BUSY_COLLECTION_OP_MESSAGE, true, cx);
             return;
         }
@@ -1165,6 +1218,12 @@ impl WorkspaceStore {
         self.bump_session_revision();
 
         self.set_active_response(None, cx);
+
+        if self.collection_op.is_some() {
+            self.pending_transition = Some(PendingTransition::SendRequest(request));
+            cx.notify();
+            return;
+        }
 
         if request_added || self.is_dirty() {
             self.pending_transition = Some(PendingTransition::SendRequest(request));
@@ -1354,6 +1413,7 @@ impl WorkspaceStore {
         cx.notify();
 
         self.run_collection_op(
+            CollectionOpKind::Blocking,
             cx,
             move |target| {
                 let mut store = target.open().map_err(|error| error.to_string())?;
@@ -1431,6 +1491,7 @@ impl WorkspaceStore {
         cx.notify();
 
         self.run_collection_op(
+            CollectionOpKind::Blocking,
             cx,
             move |target| {
                 let store = target.open().map_err(|error| error.to_string())?;
@@ -1606,8 +1667,8 @@ fn write_atomic(destination: &Path, contents: &[u8]) -> Result<(), String> {
 mod tests {
     use std::{cell::RefCell, rc::Rc};
 
-    use gpui_kit::{AppContext as _, TestAppContext};
-    use pakpos::collections::CollectionSummary;
+    use gpui_kit::{AppContext as _, Entity, TestAppContext};
+    use pakpos::{collections::CollectionSummary, models::KeyValue};
 
     use super::*;
 
@@ -1772,36 +1833,107 @@ mod tests {
         );
     }
 
-    #[gpui_kit::test]
-    fn select_request_defers_while_collection_op_is_busy_and_completes_after(
+    struct SeededStore {
+        _dir: TempDir,
+        db_path: PathBuf,
+        store: Entity<WorkspaceStore>,
+        request_ids: Vec<Uuid>,
+        toasts: Rc<RefCell<Vec<(String, bool)>>>,
+    }
+
+    fn open_seeded_store(
         cx: &mut TestAppContext,
-    ) {
+        prefix: &str,
+        request_names: &[&str],
+    ) -> SeededStore {
         cx.background_executor.allow_parking();
-        let dir = TempDir::new("pakpos-store-deferred-select");
+        let dir = TempDir::new(prefix);
         let db_path = dir.path().join("pakpos.sqlite3");
         let collection = CollectionSummary::new("Personal");
-        let first = CollectionRequest::new(collection.id, "First", 0, Request::default());
-        let second = CollectionRequest::new(collection.id, "Second", 1, Request::default());
-        let (first_id, second_id) = (first.summary.id, second.summary.id);
+        let requests: Vec<CollectionRequest> = request_names
+            .iter()
+            .enumerate()
+            .map(|(position, name)| {
+                CollectionRequest::new(
+                    collection.id,
+                    *name,
+                    u32::try_from(position).expect("test index fits u32"),
+                    Request::default(),
+                )
+            })
+            .collect();
+        let summaries: Vec<RequestSummary> =
+            requests.iter().map(|req| req.summary.clone()).collect();
+        let request_ids: Vec<Uuid> = summaries.iter().map(|summary| summary.id).collect();
         {
             let mut db = CollectionStore::open(&db_path).expect("seed test sqlite db");
             db.save_collection(
                 &collection,
                 CollectionWrite {
-                    changed_summaries: &[first.summary.clone(), second.summary.clone()],
-                    changed_requests: &[first, second],
+                    changed_summaries: &summaries,
+                    changed_requests: &requests,
                     ..CollectionWrite::default()
                 },
             )
-            .expect("save seeded requests");
+            .expect("save seeded collection");
         }
 
+        let toasts: Rc<RefCell<Vec<(String, bool)>>> = Rc::new(RefCell::new(Vec::new()));
         let store = cx.update(|cx| {
-            let store = cx.new(|_| WorkspaceStore::new(StoreTarget::Path(db_path)));
+            let store = cx.new(|_| WorkspaceStore::new(StoreTarget::Path(db_path.clone())));
+            let toasts = Rc::clone(&toasts);
+            cx.subscribe(&store, move |_, event: &WorkspaceEvent, _| {
+                if let WorkspaceEvent::Toast { message, is_error } = event {
+                    toasts.borrow_mut().push((message.to_string(), *is_error));
+                }
+            })
+            .detach();
             store.update(cx, WorkspaceStore::refresh_collections);
             store
         });
         cx.run_until_parked();
+        toasts.borrow_mut().clear();
+
+        SeededStore {
+            _dir: dir,
+            db_path,
+            store,
+            request_ids,
+            toasts,
+        }
+    }
+
+    fn wait_until_send_finishes(
+        cx: &mut TestAppContext,
+        store: &Entity<WorkspaceStore>,
+        toasts: &Rc<RefCell<Vec<(String, bool)>>>,
+    ) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            cx.run_until_parked();
+            let done = store.read_with(cx, |store, _| {
+                !store.is_collection_busy() && !store.is_request_running()
+            }) && !toasts.borrow().is_empty();
+            if done {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "queued send_request timed out; toasts={:?}",
+                toasts.borrow()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    #[gpui_kit::test]
+    fn select_request_defers_while_collection_op_is_busy_and_completes_after(
+        cx: &mut TestAppContext,
+    ) {
+        let seeded = open_seeded_store(cx, "pakpos-store-deferred-select", &["First", "Second"]);
+        let (first_id, second_id) = (seeded.request_ids[0], seeded.request_ids[1]);
+        let store = &seeded.store;
+
         assert_eq!(
             store.read_with(cx, |store, _| store.active_request_id()),
             Some(first_id)
@@ -1823,5 +1955,340 @@ mod tests {
             store.read_with(cx, |store, _| store.active_request_id()),
             Some(second_id)
         );
+    }
+
+    #[gpui_kit::test]
+    fn send_request_defers_while_autosave_is_in_flight_without_busy_toast(cx: &mut TestAppContext) {
+        let seeded = open_seeded_store(cx, "pakpos-store-send-during-autosave", &["First"]);
+        let request_id = seeded.request_ids[0];
+        let store = &seeded.store;
+
+        let edited = Request {
+            url: "https://autosave-first.test/items".to_owned(),
+            ..Request::default()
+        };
+        let sent = Request {
+            url: "ftp://unsupported.example.test/items".to_owned(),
+            ..Request::default()
+        };
+
+        cx.update(|cx| {
+            store.update(cx, |store, cx| {
+                store.capture_and_autosave(edited, cx);
+                assert!(store.is_collection_busy());
+                assert!(!store.is_blocking_collection_op());
+                store.send_request(sent.clone(), cx);
+            });
+        });
+
+        wait_until_send_finishes(cx, store, &seeded.toasts);
+
+        assert!(!store.read_with(cx, |store, _| store.is_collection_busy()));
+        assert!(!store.read_with(cx, |store, _| store.is_dirty()));
+        let recorded = seeded.toasts.borrow();
+        assert!(
+            recorded
+                .iter()
+                .all(|(message, _)| message != BUSY_COLLECTION_OP_MESSAGE),
+            "send_request during autosave must not emit busy toast: {recorded:?}"
+        );
+        assert!(
+            recorded.iter().any(|(_, is_error)| *is_error),
+            "expected queued send_request to execute and emit validation toast, got {recorded:?}"
+        );
+
+        let disk = CollectionStore::open(&seeded.db_path).expect("reopen sqlite db");
+        assert_eq!(
+            *disk
+                .load_request(request_id)
+                .expect("load sent request")
+                .request,
+            sent
+        );
+    }
+
+    #[gpui_kit::test]
+    fn select_request_persists_dirty_edits_when_switching(cx: &mut TestAppContext) {
+        let seeded = open_seeded_store(cx, "pakpos-store-select-saves-dirty", &["First", "Second"]);
+        let (first_id, second_id) = (seeded.request_ids[0], seeded.request_ids[1]);
+        let store = &seeded.store;
+
+        // Load second into session memory, then switch back to first.
+        cx.update(|cx| {
+            store.update(cx, |store, cx| {
+                store.select_request(second_id, None, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            store.update(cx, |store, cx| {
+                store.select_request(first_id, None, cx);
+            });
+        });
+        cx.run_until_parked();
+
+        let edited_first = Request {
+            url: "https://edited-before-switch.test".to_owned(),
+            params: vec![KeyValue::enabled("tab", "params")],
+            ..Request::default()
+        };
+
+        cx.update(|cx| {
+            store.update(cx, |store, cx| {
+                store.select_request(second_id, Some(edited_first.clone()), cx);
+            });
+        });
+        cx.run_until_parked();
+
+        assert!(!store.read_with(cx, |store, _| store.is_collection_busy()));
+        assert!(!store.read_with(cx, |store, _| store.is_dirty()));
+        assert_eq!(
+            store.read_with(cx, |store, _| store.active_request_id()),
+            Some(second_id)
+        );
+
+        let disk = CollectionStore::open(&seeded.db_path).expect("reopen sqlite db");
+        assert_eq!(
+            *disk
+                .load_request(first_id)
+                .expect("load persisted first request")
+                .request,
+            edited_first
+        );
+    }
+
+    #[gpui_kit::test]
+    fn flush_and_transition_defers_during_autosave(cx: &mut TestAppContext) {
+        let seeded = open_seeded_store(cx, "pakpos-store-defer-transition", &["First"]);
+        let store = &seeded.store;
+        let dialog_opened = Rc::new(RefCell::new(false));
+        cx.update(|cx| {
+            let dialog_opened = Rc::clone(&dialog_opened);
+            cx.subscribe(store, move |_, event: &WorkspaceEvent, _| {
+                if matches!(event, WorkspaceEvent::OpenCreateCollectionDialog) {
+                    *dialog_opened.borrow_mut() = true;
+                }
+            })
+            .detach();
+        });
+
+        let edited = Request {
+            url: "https://autosave-before-dialog.test".to_owned(),
+            ..Request::default()
+        };
+
+        cx.update(|cx| {
+            store.update(cx, |store, cx| {
+                store.capture_and_autosave(edited, cx);
+                assert!(store.is_collection_busy());
+                assert!(!store.is_blocking_collection_op());
+                store.flush_and_transition(None, PendingTransition::CreateCollection, cx);
+            });
+        });
+        cx.run_until_parked();
+
+        assert!(*dialog_opened.borrow());
+        assert!(
+            seeded
+                .toasts
+                .borrow()
+                .iter()
+                .all(|(message, _)| message != BUSY_COLLECTION_OP_MESSAGE)
+        );
+    }
+
+    #[gpui_kit::test]
+    fn flush_and_transition_rejects_second_transition_while_one_is_pending(
+        cx: &mut TestAppContext,
+    ) {
+        let seeded = open_seeded_store(cx, "pakpos-store-reject-second-transition", &["First"]);
+        let store = &seeded.store;
+
+        let edited = Request {
+            url: "https://autosave-queued.test".to_owned(),
+            ..Request::default()
+        };
+
+        cx.update(|cx| {
+            store.update(cx, |store, cx| {
+                store.capture_and_autosave(edited, cx);
+                store.flush_and_transition(None, PendingTransition::CreateCollection, cx);
+                store.flush_and_transition(None, PendingTransition::CreateCollection, cx);
+            });
+        });
+
+        assert_eq!(
+            seeded.toasts.borrow().as_slice(),
+            &[(BUSY_COLLECTION_OP_MESSAGE.to_owned(), true)]
+        );
+        cx.run_until_parked();
+    }
+
+    #[gpui_kit::test]
+    fn send_request_rejects_with_busy_toast_during_blocking_op(cx: &mut TestAppContext) {
+        let seeded = open_seeded_store(
+            cx,
+            "pakpos-store-send-during-blocking",
+            &["First", "Second"],
+        );
+        let second_id = seeded.request_ids[1];
+        let store = &seeded.store;
+
+        cx.update(|cx| {
+            store.update(cx, |store, cx| {
+                store.select_request(second_id, None, cx);
+                assert!(store.is_blocking_collection_op());
+                store.send_request(
+                    Request {
+                        url: "ftp://unsupported.example.test/items".to_owned(),
+                        ..Request::default()
+                    },
+                    cx,
+                );
+            });
+        });
+
+        assert_eq!(
+            seeded.toasts.borrow().as_slice(),
+            &[(BUSY_COLLECTION_OP_MESSAGE.to_owned(), true)]
+        );
+        cx.run_until_parked();
+    }
+
+    #[gpui_kit::test]
+    fn send_request_rejects_with_busy_toast_when_another_transition_is_pending(
+        cx: &mut TestAppContext,
+    ) {
+        let seeded = open_seeded_store(cx, "pakpos-store-send-pending-transition", &["First"]);
+        let store = &seeded.store;
+
+        cx.update(|cx| {
+            store.update(cx, |store, cx| {
+                store.capture_and_autosave(
+                    Request {
+                        url: "https://autosave.test".to_owned(),
+                        ..Request::default()
+                    },
+                    cx,
+                );
+                store.flush_and_transition(None, PendingTransition::CreateCollection, cx);
+                store.send_request(
+                    Request {
+                        url: "ftp://unsupported.example.test/items".to_owned(),
+                        ..Request::default()
+                    },
+                    cx,
+                );
+            });
+        });
+
+        assert_eq!(
+            seeded.toasts.borrow().as_slice(),
+            &[(BUSY_COLLECTION_OP_MESSAGE.to_owned(), true)]
+        );
+        cx.run_until_parked();
+    }
+
+    #[gpui_kit::test]
+    fn send_request_ignores_duplicate_call_while_send_is_pending(cx: &mut TestAppContext) {
+        let seeded = open_seeded_store(cx, "pakpos-store-ignore-dup-send", &["First"]);
+        let request_id = seeded.request_ids[0];
+        let store = &seeded.store;
+
+        let first = Request {
+            url: "ftp://first-queued.example.test/items".to_owned(),
+            ..Request::default()
+        };
+        let second = Request {
+            url: "ftp://second-ignored.example.test/items".to_owned(),
+            ..Request::default()
+        };
+
+        cx.update(|cx| {
+            store.update(cx, |store, cx| {
+                store.capture_and_autosave(
+                    Request {
+                        url: "https://autosave-first.test".to_owned(),
+                        ..Request::default()
+                    },
+                    cx,
+                );
+                store.send_request(first.clone(), cx);
+                store.send_request(second, cx);
+            });
+        });
+
+        wait_until_send_finishes(cx, store, &seeded.toasts);
+
+        assert!(
+            seeded
+                .toasts
+                .borrow()
+                .iter()
+                .all(|(message, _)| message != BUSY_COLLECTION_OP_MESSAGE)
+        );
+        let disk = CollectionStore::open(&seeded.db_path).expect("reopen sqlite db");
+        assert_eq!(
+            *disk
+                .load_request(request_id)
+                .expect("load persisted request")
+                .request,
+            first
+        );
+    }
+
+    #[gpui_kit::test]
+    fn load_response_only_skips_stale_response_when_send_is_pending(cx: &mut TestAppContext) {
+        let seeded = open_seeded_store(cx, "pakpos-store-skip-stale-response-on-send", &["First"]);
+        let first_id = seeded.request_ids[0];
+        let store = &seeded.store;
+
+        let stored_response = ResponseData {
+            status: 200,
+            reason: "OK".to_owned(),
+            elapsed: std::time::Duration::from_millis(5),
+            body_size: 0,
+            info: pakpos::response::ResponseInfo::default(),
+            request_headers: Vec::new(),
+            headers: Vec::new(),
+            body: pakpos::response::ResponseBody::Empty,
+        };
+        CollectionStore::open(&seeded.db_path)
+            .expect("reopen sqlite db")
+            .replace_response(first_id, Some(&stored_response))
+            .expect("seed stored response");
+
+        let saw_non_empty_response = Rc::new(RefCell::new(false));
+        cx.update(|cx| {
+            let saw_non_empty_response = Rc::clone(&saw_non_empty_response);
+            cx.subscribe(store, move |store, event: &WorkspaceEvent, cx| {
+                if matches!(event, WorkspaceEvent::ResponseUpdated)
+                    && store.read(cx).active_response().is_some()
+                {
+                    *saw_non_empty_response.borrow_mut() = true;
+                }
+            })
+            .detach();
+        });
+
+        // Re-selecting the already-loaded active request triggers LoadResponse without blocking.
+        cx.update(|cx| {
+            store.update(cx, |store, cx| {
+                store.select_request(first_id, None, cx);
+                assert!(store.is_collection_busy());
+                assert!(!store.is_blocking_collection_op());
+                store.send_request(
+                    Request {
+                        url: "ftp://unsupported.example.test/items".to_owned(),
+                        ..Request::default()
+                    },
+                    cx,
+                );
+            });
+        });
+
+        wait_until_send_finishes(cx, store, &seeded.toasts);
+        assert!(!*saw_non_empty_response.borrow());
+        assert!(store.read_with(cx, |store, _| store.active_response().is_none()));
     }
 }

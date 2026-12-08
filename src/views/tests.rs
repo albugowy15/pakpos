@@ -2247,6 +2247,11 @@ async fn request_pane_interactive_rows_and_in_session_body_mode_preservation(
         .url
         .clone();
     assert_eq!(saved_url, "https://blur-autosave.test/items");
+    assert_eq!(
+        *autosave_count.borrow(),
+        1,
+        "only URL blur should have emitted autosave so far"
+    );
 
     // 1. Params is the default first tab: add, edit, toggle, and remove param rows without syncing URL input.
     cx.update_window(window, |_, window, cx| {
@@ -2284,6 +2289,11 @@ async fn request_pane_interactive_rows_and_in_session_body_mode_preservation(
         window.click(("param-enabled", first_param_id), cx);
         window.render_frame(cx);
         assert!(!request_pane.read(cx).collect_request(cx).params[0].enabled);
+        assert_ne!(
+            window.find("send-request").disabled(),
+            Some(true),
+            "toggling param checkbox must not disable Send button"
+        );
 
         window.click(("param-remove", first_param_id), cx);
         window.render_frame(cx);
@@ -2314,6 +2324,11 @@ async fn request_pane_interactive_rows_and_in_session_body_mode_preservation(
         window.click(("header-enabled", first_id), cx);
         window.render_frame(cx);
         assert!(!request_pane.read(cx).collect_request(cx).headers[0].enabled);
+        assert_ne!(
+            window.find("send-request").disabled(),
+            Some(true),
+            "toggling header checkbox must not disable Send button"
+        );
 
         // Remove the first header row.
         window.click(("header-remove", first_id), cx);
@@ -2322,10 +2337,28 @@ async fn request_pane_interactive_rows_and_in_session_body_mode_preservation(
     })
     .expect("interact with header rows");
     cx.run_until_parked();
-    assert!(
-        *autosave_count.borrow() >= 3,
-        "discrete add/toggle/remove clicks must emit autosave, got {}",
-        *autosave_count.borrow()
+    assert_eq!(
+        *autosave_count.borrow(),
+        1,
+        "discrete row add/toggle/remove/blur clicks must not emit autosave"
+    );
+
+    // 1c. Clicking back to Params tab emits autosave without disabling the Send button.
+    cx.update_window(window, |_, window, cx| {
+        window.within("request-tabs").click(0usize, cx);
+        window.render_frame(cx);
+        assert_ne!(
+            window.find("send-request").disabled(),
+            Some(true),
+            "switching request tabs must not disable Send button"
+        );
+    })
+    .expect("click back to Params tab");
+    wait_idle(cx, window, &store).await;
+    assert_eq!(
+        *autosave_count.borrow(),
+        2,
+        "switching request tabs must emit autosave"
     );
 
     // 2. Switching body modes persists each mode in SQLite (no in-memory draft cache),
@@ -5283,4 +5316,205 @@ paths:
         }
     })
     .expect("verify imported OpenAPI tag folders rendered");
+}
+
+#[gpui_kit::test]
+async fn startup_focuses_workspace_root_instead_of_url_input(cx: &mut TestAppContext) {
+    let (_dir, _db_path, window, workspace) = open_test_workspace(cx);
+    let store = workspace.read_with(cx, |view, _| view.store().clone());
+    let request_pane = workspace.read_with(cx, |view, _| view.request_pane().clone());
+    wait_idle(cx, window, &store).await;
+
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            workspace.read(cx).focus_handle(cx).is_focused(window),
+            "startup should focus the workspace root so shortcuts work immediately"
+        );
+        assert!(
+            !request_pane
+                .read(cx)
+                .url_input()
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window),
+            "startup should not auto-focus the URL input"
+        );
+    })
+    .expect("verify initial startup focus");
+}
+
+#[gpui_kit::test]
+async fn tab_switch_persists_param_edits_without_disabling_send(cx: &mut TestAppContext) {
+    let (_dir, db_path, window, workspace) = open_test_workspace(cx);
+    let store = workspace.read_with(cx, |view, _| view.store().clone());
+    let request_pane = workspace.read_with(cx, |view, _| view.request_pane().clone());
+    let autosave_count = Rc::new(RefCell::new(0usize));
+
+    cx.wait_for(window, Duration::from_secs(5), {
+        let store = store.clone();
+        move |_, cx| {
+            let s = store.read(cx);
+            s.active_collection_name() == Some("Personal") && !s.is_collection_busy()
+        }
+    })
+    .await;
+
+    cx.update(|cx| {
+        store.update(cx, |store, cx| store.add_request(None, cx));
+    });
+    wait_idle(cx, window, &store).await;
+    let request_id = store
+        .read_with(cx, |store, _| store.active_request_id())
+        .expect("active request");
+
+    let (first_param_id, param_value) = cx
+        .update_window(window, |_, window, cx| {
+            let url_input = request_pane.read(cx).url_input().clone();
+            url_input.update(cx, |input, cx| {
+                input.set_value("https://tab-switch.test/items", window, cx);
+            });
+            let first_param_id = request_pane
+                .read(cx)
+                .first_param_row_id()
+                .expect("initial param row");
+            let (param_name, param_value) = request_pane
+                .read(cx)
+                .first_param_inputs()
+                .expect("initial param inputs");
+            param_name.focus_handle(cx).focus(window, cx);
+            window.render_frame(cx);
+            (first_param_id, param_value)
+        })
+        .expect("focus initial param input");
+    wait_idle(cx, window, &store).await;
+
+    cx.update(|cx| {
+        let autosave_count = Rc::clone(&autosave_count);
+        cx.subscribe(&request_pane, move |_, event: &RequestPaneEvent, _| {
+            if matches!(event, RequestPaneEvent::AutosaveRequested) {
+                *autosave_count.borrow_mut() += 1;
+            }
+        })
+        .detach();
+    });
+
+    cx.update_window(window, |_, window, cx| {
+        window.input("env", cx);
+        param_value.focus_handle(cx).focus(window, cx);
+        window.render_frame(cx);
+        window.input("staging", cx);
+        window.render_frame(cx);
+        window.click(("param-enabled", first_param_id), cx);
+        window.render_frame(cx);
+        assert_ne!(window.find("send-request").disabled(), Some(true));
+    })
+    .expect("edit param and toggle checkbox");
+    cx.run_until_parked();
+    assert_eq!(*autosave_count.borrow(), 0);
+
+    cx.update_window(window, |_, window, cx| {
+        window.within("request-tabs").click(1usize, cx);
+        window.render_frame(cx);
+        assert_ne!(window.find("send-request").disabled(), Some(true));
+    })
+    .expect("switch to Headers tab");
+    assert_eq!(*autosave_count.borrow(), 1);
+    wait_idle(cx, window, &store).await;
+
+    let saved_after_tab = CollectionStore::open(&db_path)
+        .expect("reopen sqlite")
+        .load_request(request_id)
+        .expect("load request after tab switch")
+        .request;
+    assert_eq!(
+        saved_after_tab.params,
+        vec![KeyValue {
+            enabled: false,
+            name: "env".to_owned(),
+            value: "staging".to_owned(),
+        }]
+    );
+}
+
+#[gpui_kit::test]
+async fn copy_as_curl_exports_and_persists_header_edits_without_disabling_send(
+    cx: &mut TestAppContext,
+) {
+    let (_dir, db_path, window, workspace) = open_test_workspace(cx);
+    let store = workspace.read_with(cx, |view, _| view.store().clone());
+    let request_pane = workspace.read_with(cx, |view, _| view.request_pane().clone());
+    let clipboard_events: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+
+    cx.wait_for(window, Duration::from_secs(5), {
+        let store = store.clone();
+        move |_, cx| {
+            let s = store.read(cx);
+            s.active_collection_name() == Some("Personal") && !s.is_collection_busy()
+        }
+    })
+    .await;
+
+    cx.update(|cx| {
+        store.update(cx, |store, cx| store.add_request(None, cx));
+    });
+    wait_idle(cx, window, &store).await;
+    let request_id = store
+        .read_with(cx, |store, _| store.active_request_id())
+        .expect("active request");
+
+    cx.update(|cx| {
+        let clipboard_events = Rc::clone(&clipboard_events);
+        cx.subscribe(&store, move |_, event: &WorkspaceEvent, _| {
+            if let WorkspaceEvent::CopyToClipboard { text, .. } = event {
+                clipboard_events.borrow_mut().push(text.clone());
+            }
+        })
+        .detach();
+    });
+
+    cx.update_window(window, |_, window, cx| {
+        let url_input = request_pane.read(cx).url_input().clone();
+        url_input.update(cx, |input, cx| {
+            input.set_value("https://copy-curl.test/items", window, cx);
+        });
+        request_pane.update(cx, RequestPaneView::show_headers_tab);
+        window.render_frame(cx);
+
+        let (header_name, header_value) = request_pane
+            .read(cx)
+            .first_header_inputs()
+            .expect("initial header inputs");
+        header_name.focus_handle(cx).focus(window, cx);
+        window.render_frame(cx);
+        window.input("X-Api-Key", cx);
+        header_value.focus_handle(cx).focus(window, cx);
+        window.render_frame(cx);
+        window.input("secret", cx);
+        window.render_frame(cx);
+
+        request_pane.update(cx, |_, cx| cx.emit(RequestPaneEvent::CopyCurl));
+        window.render_frame(cx);
+        assert_ne!(window.find("send-request").disabled(), Some(true));
+    })
+    .expect("edit header and copy as cURL");
+    wait_idle(cx, window, &store).await;
+
+    assert!(
+        clipboard_events
+            .borrow()
+            .iter()
+            .any(|cmd| cmd.contains("X-Api-Key: secret")),
+        "expected copied cURL to include edited header, got {:?}",
+        clipboard_events.borrow()
+    );
+    let saved_after_copy = CollectionStore::open(&db_path)
+        .expect("reopen sqlite")
+        .load_request(request_id)
+        .expect("load request after Copy as cURL")
+        .request;
+    assert_eq!(
+        saved_after_copy.headers,
+        vec![KeyValue::enabled("X-Api-Key", "secret")]
+    );
 }
