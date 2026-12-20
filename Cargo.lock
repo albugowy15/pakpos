@@ -5313,6 +5313,7 @@ dependencies = [
  "gpui-kit",
  "html5gum",
  "jsonschema",
+ "lsp-types",
  "mime_guess",
  "percent-encoding",
  "reqwest",

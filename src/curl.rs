@@ -14,9 +14,12 @@ use std::borrow::{Borrow, Cow};
 
 use thiserror::Error;
 
-use crate::models::{
-    KeyValue, Method, MultipartField, MultipartFileCheck, MultipartValue, Request, RequestBody,
-    ValidationError, parse_supported_method, split_url_and_query_params,
+use crate::{
+    models::{
+        KeyValue, Method, MultipartField, MultipartFileCheck, MultipartValue, Request, RequestBody,
+        ValidationError, parse_supported_method, split_url_and_query_params,
+    },
+    variables::{CollectionVariable, SecretResolutionMode, resolve_request_cloned},
 };
 
 /// Result of parsing a cURL command into a native [`Request`].
@@ -49,6 +52,20 @@ impl CurlError {
 enum FormFieldMode {
     Parsed,
     Literal,
+}
+
+/// Resolves enabled collection variables (including secrets) across `request`
+/// and converts the resulting request into a shell-quoted `curl` command string.
+///
+/// # Errors
+///
+/// Returns [`CurlError`] if the resolved request fails send-time validation or URL resolution.
+pub fn to_command_with_variables(
+    request: &Request,
+    variables: &[CollectionVariable],
+) -> Result<String, CurlError> {
+    let resolved = resolve_request_cloned(request, variables, SecretResolutionMode::Expand);
+    to_command(resolved.as_ref())
 }
 
 /// Converts a Pakpos [`Request`] into a shell-quoted `curl` command string.
@@ -797,6 +814,27 @@ mod tests {
     fn rejects_insecure_and_file_backed_data() {
         assert!(from_command("curl -k https://example.com").is_err());
         assert!(from_command("curl -d @body.json https://example.com").is_err());
+    }
+
+    #[test]
+    fn exports_curl_command_with_resolved_collection_variables() {
+        let vars = vec![
+            CollectionVariable::enabled("host", "api.example.test"),
+            CollectionVariable::secret("token", "s3cr3t"),
+            CollectionVariable::enabled("tag", "alpha"),
+            CollectionVariable::enabled("count", "7"),
+        ];
+        let request = Request {
+            method: Method::POST,
+            url: "https://{{host}}/items".to_owned(),
+            params: vec![KeyValue::enabled("tag", "{{tag}}")],
+            headers: vec![KeyValue::enabled("Authorization", "Bearer {{token}}")],
+            body: RequestBody::Json(r#"{"count":{{count}}}"#.to_owned()),
+        };
+        let command = to_command_with_variables(&request, &vars).unwrap();
+        assert!(command.contains("https://api.example.test/items?tag=alpha"));
+        assert!(command.contains("Authorization: Bearer s3cr3t"));
+        assert!(command.contains(r#"{"count":7}"#));
     }
 
     #[test]

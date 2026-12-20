@@ -4,8 +4,9 @@
 use gpui_kit::{
     AppContext as _, Context, Entity, EventEmitter, FocusHandle, IntoElement, ParentElement as _,
     Render, SharedString, Styled as _, Subscription, Window,
+    assets::IconName as LucideIcon,
     component::{
-        IconName, IndexPath, Selectable as _, TitleBar,
+        Disableable as _, IconName, IndexPath, Selectable as _, TitleBar,
         button::{Button, ButtonVariants as _},
         h_flex,
         menu::{DropdownMenu as _, PopupMenuItem},
@@ -18,7 +19,7 @@ use uuid::Uuid;
 
 use crate::{
     store::{WorkspaceEvent, WorkspaceStore},
-    views::NewCollection,
+    views::{NewCollection, OpenVariables, WORKSPACE_KEY_CONTEXT},
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -40,6 +41,7 @@ impl SelectItem for CollectionChoice {
 pub(crate) enum HeaderEvent {
     ImportCollection,
     ExportCollection,
+    OpenVariables,
     SelectCollection(CollectionSummary),
     CloseWindow,
 }
@@ -111,7 +113,7 @@ impl HeaderBarView {
                     this.sync_selected(window, cx);
                     cx.notify();
                 }
-                WorkspaceEvent::LayoutChanged => cx.notify(),
+                WorkspaceEvent::LayoutChanged | WorkspaceEvent::VariablesUpdated => cx.notify(),
                 _ => {}
             },
         );
@@ -186,6 +188,12 @@ impl HeaderBarView {
                             .icon(IconName::Plus)
                             .action(Box::new(NewCollection)),
                     )
+                    .item(
+                        PopupMenuItem::new("Collection variables…")
+                            .icon(LucideIcon::Braces)
+                            .disabled(!has_active_collection)
+                            .action(Box::new(OpenVariables)),
+                    )
                     .separator()
                     .item(
                         PopupMenuItem::new("Import collection…")
@@ -259,18 +267,36 @@ impl Render for HeaderBarView {
                         ),
                     )
                     .child(
-                        h_flex().items_center().gap_2().child(
-                            Button::new("layout-toggle")
-                                .ghost()
-                                .selected(side_by_side)
-                                .toggled(side_by_side)
-                                .icon(layout_icon)
-                                .tooltip(layout_tooltip)
-                                .accessibility_label(layout_tooltip)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.store.update(cx, WorkspaceStore::toggle_layout);
-                                })),
-                        ),
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Button::new("collection-variables-button")
+                                    .ghost()
+                                    .icon(LucideIcon::Braces)
+                                    .disabled(!has_active_collection)
+                                    .tooltip_with_action(
+                                        "Collection variables",
+                                        &OpenVariables,
+                                        Some(WORKSPACE_KEY_CONTEXT),
+                                    )
+                                    .accessibility_label("Collection variables")
+                                    .on_click(cx.listener(|_, _, _, cx| {
+                                        cx.emit(HeaderEvent::OpenVariables);
+                                    })),
+                            )
+                            .child(
+                                Button::new("layout-toggle")
+                                    .ghost()
+                                    .selected(side_by_side)
+                                    .toggled(side_by_side)
+                                    .icon(layout_icon)
+                                    .tooltip(layout_tooltip)
+                                    .accessibility_label(layout_tooltip)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.store.update(cx, WorkspaceStore::toggle_layout);
+                                    })),
+                            ),
                     ),
             )
     }

@@ -1,10 +1,10 @@
 //! Current SQLite schema initialization.
 //!
-//! Startup creates the 7-table strict schema directly in one transaction:
+//! Startup creates the 8-table strict schema directly in one transaction:
 //! initialization either leaves a complete usable schema or rolls back all
 //! partial changes. Foreign-key cascades keep folders, child requests,
-//! per-mode request bodies, fields, and latest responses aligned with their
-//! owning collections and folders.
+//! collection variables, per-mode request bodies, fields, and latest responses
+//! aligned with their owning collections and folders.
 
 use std::collections::HashSet;
 
@@ -110,6 +110,16 @@ fn create_base_tables(transaction: &Transaction<'_>) -> Result<(), StorageError>
         CREATE TABLE IF NOT EXISTS application_settings (
             key TEXT PRIMARY KEY NOT NULL,
             value TEXT NOT NULL
+        ) STRICT;
+
+        CREATE TABLE IF NOT EXISTS collection_variables (
+            collection_id TEXT NOT NULL REFERENCES collections(id) ON DELETE CASCADE,
+            position INTEGER NOT NULL CHECK (position >= 0),
+            enabled INTEGER NOT NULL CHECK (enabled IN (0, 1)),
+            name TEXT NOT NULL,
+            value TEXT NOT NULL,
+            secret INTEGER NOT NULL DEFAULT 0 CHECK (secret IN (0, 1)),
+            PRIMARY KEY (collection_id, position)
         ) STRICT;
         ",
     )?;

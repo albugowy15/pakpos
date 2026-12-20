@@ -22,11 +22,11 @@ use crate::{
         WorkspaceStore,
     },
     views::{
-        FocusCollections, NewCollection, NewFolder, NewRequest, SendRequest, TOAST_PLACEMENT,
-        WORKSPACE_KEY_CONTEXT,
+        FocusCollections, NewCollection, NewFolder, NewRequest, OpenVariables, SendRequest,
+        TOAST_PLACEMENT, WORKSPACE_KEY_CONTEXT,
         dialogs::{
-            open_create_collection_dialog, open_create_folder_dialog, open_delete_folder_dialog,
-            open_delete_request_dialog, open_export_collection_dialog,
+            ExportDialogMetadata, open_create_collection_dialog, open_create_folder_dialog,
+            open_delete_folder_dialog, open_delete_request_dialog, open_export_collection_dialog,
             open_import_collection_dialog, open_rename_folder_dialog, open_rename_request_dialog,
             prompt_export_file,
         },
@@ -35,6 +35,7 @@ use crate::{
         request_pane::{RequestPaneEvent, RequestPaneView},
         response_pane::ResponsePaneView,
         sidebar::{SidebarEvent, SidebarView},
+        variables_sheet::open_variables_sheet,
     },
 };
 
@@ -160,10 +161,12 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<Subscription> {
+        let request_pane_for_theme = request_pane.clone();
         vec![
             cx.observe(root_split_state, |_, _, cx| cx.notify()),
-            window.observe_window_appearance(|window, cx| {
+            window.observe_window_appearance(move |window, cx| {
                 Theme::sync_system_appearance(Some(window), cx);
+                request_pane_for_theme.update(cx, RequestPaneView::refresh_variable_decorations);
             }),
             cx.on_focus_lost(window, |this, window, cx| {
                 let target = window
@@ -212,7 +215,8 @@ impl WorkspaceView {
             | WorkspaceEvent::CollectionOpened
             | WorkspaceEvent::FolderCreated(_)
             | WorkspaceEvent::RequestActivated(_)
-            | WorkspaceEvent::ResponseUpdated => {}
+            | WorkspaceEvent::ResponseUpdated
+            | WorkspaceEvent::VariablesUpdated => {}
         }
     }
 
@@ -228,6 +232,9 @@ impl WorkspaceView {
             }
             HeaderEvent::ExportCollection => {
                 let _ = self.open_export_collection(window, cx);
+            }
+            HeaderEvent::OpenVariables => {
+                self.toggle_variables_sheet(window, cx);
             }
             HeaderEvent::SelectCollection(collection) => {
                 let active = self.capture_editor_if_active(cx);
@@ -327,6 +334,7 @@ impl WorkspaceView {
             }
             RequestPaneEvent::CopyCurl => self.trigger_copy_curl(cx),
             RequestPaneEvent::PasteCurl => self.trigger_paste_curl(window, cx),
+            RequestPaneEvent::OpenVariables => self.toggle_variables_sheet(window, cx),
         }
     }
 
@@ -386,11 +394,26 @@ impl WorkspaceView {
     fn trigger_copy_curl(&self, cx: &mut Context<Self>) {
         let request = self.request_pane.read(cx).collect_request(cx);
         self.store.update(cx, |store, cx| {
-            WorkspaceStore::export_current_as_curl(&request, cx);
+            store.export_current_as_curl(&request, cx);
             if store.active_request_id().is_some() {
                 store.capture_and_autosave(request, cx);
             }
         });
+    }
+
+    fn toggle_variables_sheet(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if window.has_active_sheet(cx) {
+            window.close_sheet(cx);
+            return;
+        }
+        if window.has_active_dialog(cx) {
+            return;
+        }
+        if self.store.read(cx).active_collection_id().is_none() {
+            push_toast(window, cx, "Create or select a collection first.", true);
+            return;
+        }
+        let _ = open_variables_sheet(self.store.clone(), window, cx);
     }
 
     fn trigger_paste_curl(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -431,7 +454,7 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Entity<crate::views::export_dialog::ExportCollectionDialogView>> {
-        let (collection_name, request_count, folder_count) = {
+        let (collection_name, request_count, folder_count, variable_count, secret_variable_count) = {
             let store = self.store.read(cx);
             let Some(name) = store.active_collection_name().map(str::to_owned) else {
                 push_toast(window, cx, "Create or select a collection first.", true);
@@ -441,16 +464,22 @@ impl WorkspaceView {
                 name,
                 store.active_collection_request_count(),
                 store.active_collection_folder_count(),
+                store.active_variable_count(),
+                store.active_secret_variable_count(),
             )
         };
         let weak = cx.entity().downgrade();
         Some(open_export_collection_dialog(
-            collection_name,
-            request_count,
-            folder_count,
+            ExportDialogMetadata {
+                collection_name,
+                request_count,
+                folder_count,
+                variable_count,
+                secret_variable_count,
+            },
             window,
             cx,
-            move |format, encoding, suggested, window, cx| {
+            move |format, encoding, include_secrets, suggested, window, cx| {
                 let _ = weak.update(cx, |_, cx| {
                     prompt_export_file(&suggested, window, cx, move |this, destination, _, cx| {
                         let active = this.capture_editor_if_active(cx);
@@ -461,6 +490,7 @@ impl WorkspaceView {
                                     destination,
                                     format,
                                     encoding,
+                                    include_secrets,
                                 }),
                                 cx,
                             );
@@ -707,6 +737,9 @@ impl Render for WorkspaceView {
                 if !window.has_active_dialog(cx) {
                     this.open_create_folder(window, cx);
                 }
+            }))
+            .on_action(cx.listener(|this, _: &OpenVariables, window, cx| {
+                this.toggle_variables_sheet(window, cx);
             }))
             .child(self.header.clone())
             .child(
@@ -1103,8 +1136,8 @@ mod tests {
             body: RequestBody::None,
         };
         cx.update(|cx| {
-            store.update(cx, |_, cx| {
-                WorkspaceStore::export_current_as_curl(&sample, cx);
+            store.update(cx, |store, cx| {
+                store.export_current_as_curl(&sample, cx);
             });
         });
         settle_toast_frames(cx, window);

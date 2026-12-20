@@ -784,18 +784,21 @@ fn loads_a_complete_collection_snapshot_for_export() {
         )
         .unwrap();
 
-    let (loaded_collection, loaded_folders, loaded_requests) =
-        store.load_collection_for_export(collection.id).unwrap();
+    let snapshot = store.load_collection_for_export(collection.id).unwrap();
 
-    assert_eq!(loaded_collection, collection);
-    assert_eq!(loaded_folders, [folder]);
-    assert_eq!(loaded_requests.len(), 2);
-    assert!(loaded_requests.contains(&first));
-    assert!(loaded_requests.contains(&second));
+    assert_eq!(snapshot.summary, collection);
+    assert_eq!(snapshot.folders, [folder]);
+    assert_eq!(snapshot.requests.len(), 2);
+    assert!(snapshot.requests.contains(&first));
+    assert!(snapshot.requests.contains(&second));
+    assert_eq!(
+        snapshot.variables,
+        [] as [crate::variables::CollectionVariable; 0]
+    );
 }
 
 #[test]
-fn initializes_the_seven_table_schema_directly() {
+fn initializes_the_eight_table_schema_directly() {
     let store = CollectionStore::open_in_memory().unwrap();
     let mut tables = store
         .connection()
@@ -810,6 +813,7 @@ fn initializes_the_seven_table_schema_directly() {
         table_names,
         [
             "application_settings",
+            "collection_variables",
             "collections",
             "folders",
             "request_bodies",
@@ -1602,4 +1606,154 @@ fn lazy_folder_and_request_listing_reads_folder_id_without_touching_details() {
     let summaries = store.list_requests(collection.id).unwrap();
     assert_eq!(summaries, vec![req.summary]);
     assert_eq!(summaries[0].folder_id, Some(folder.id));
+}
+
+#[test]
+fn persists_updates_clears_and_cascades_collection_variables_and_loads_for_export() {
+    use crate::variables::CollectionVariable;
+
+    let mut store = CollectionStore::open_in_memory().unwrap();
+    let collection = collection("Vars");
+    let vars = vec![
+        CollectionVariable::enabled("host", "api.example.test"),
+        CollectionVariable::secret("token", "s3cr3t"),
+        CollectionVariable {
+            enabled: false,
+            name: "debug".to_owned(),
+            value: "1".to_owned(),
+            secret: false,
+        },
+    ];
+    store
+        .save_collection(
+            &collection,
+            CollectionWrite {
+                variables: Some(&vars),
+                ..CollectionWrite::default()
+            },
+        )
+        .unwrap();
+
+    assert_eq!(store.list_variables(collection.id).unwrap(), vars);
+    let snapshot = store.load_collection_for_export(collection.id).unwrap();
+    assert_eq!(snapshot.variables, vars);
+
+    // Saving with `variables: None` leaves existing rows untouched.
+    store
+        .save_collection(&collection, CollectionWrite::default())
+        .unwrap();
+    assert_eq!(store.list_variables(collection.id).unwrap(), vars);
+
+    // Saving with `variables: Some(&[])` clears them.
+    store
+        .save_collection(
+            &collection,
+            CollectionWrite {
+                variables: Some(&[]),
+                ..CollectionWrite::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        store.list_variables(collection.id).unwrap(),
+        [] as [CollectionVariable; 0]
+    );
+
+    // Re-insert and verify ON DELETE CASCADE with parent collection.
+    store
+        .save_collection(
+            &collection,
+            CollectionWrite {
+                variables: Some(&vars),
+                ..CollectionWrite::default()
+            },
+        )
+        .unwrap();
+    store
+        .connection()
+        .execute(
+            "DELETE FROM collections WHERE id = ?1",
+            [SqlId::new(collection.id)],
+        )
+        .unwrap();
+    assert_eq!(
+        store.list_variables(collection.id).unwrap(),
+        [] as [CollectionVariable; 0]
+    );
+}
+
+#[test]
+fn migrates_seven_table_database_to_include_collection_variables() {
+    let dir = std::env::temp_dir().join(format!("pakpos-migrate-vars-{}", Uuid::new_v4()));
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("legacy.sqlite3");
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "
+            CREATE TABLE collections (id TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL) STRICT;
+            CREATE TABLE folders (
+                id TEXT PRIMARY KEY NOT NULL,
+                collection_id TEXT NOT NULL REFERENCES collections(id) ON DELETE CASCADE,
+                name TEXT NOT NULL,
+                position INTEGER NOT NULL CHECK (position >= 0)
+            ) STRICT;
+            CREATE TABLE requests (
+                id TEXT PRIMARY KEY NOT NULL,
+                collection_id TEXT NOT NULL REFERENCES collections(id) ON DELETE CASCADE,
+                folder_id TEXT REFERENCES folders(id) ON DELETE CASCADE,
+                name TEXT NOT NULL,
+                position INTEGER NOT NULL CHECK (position >= 0),
+                method TEXT NOT NULL,
+                url TEXT NOT NULL,
+                body_mode TEXT NOT NULL
+            ) STRICT;
+            CREATE TABLE request_bodies (
+                request_id TEXT NOT NULL REFERENCES requests(id) ON DELETE CASCADE,
+                mode TEXT NOT NULL,
+                content TEXT NOT NULL,
+                PRIMARY KEY (request_id, mode)
+            ) STRICT;
+            CREATE TABLE request_fields (
+                request_id TEXT NOT NULL REFERENCES requests(id) ON DELETE CASCADE,
+                section TEXT NOT NULL CHECK (section IN ('param', 'header', 'form_urlencoded', 'multipart')),
+                position INTEGER NOT NULL,
+                enabled INTEGER NOT NULL,
+                name TEXT NOT NULL,
+                value_kind TEXT NOT NULL DEFAULT 'text',
+                value ANY NOT NULL,
+                PRIMARY KEY (request_id, section, position)
+            ) STRICT;
+            CREATE TABLE responses (
+                request_id TEXT PRIMARY KEY NOT NULL REFERENCES requests(id) ON DELETE CASCADE,
+                status INTEGER NOT NULL,
+                reason TEXT NOT NULL,
+                elapsed_micros INTEGER NOT NULL,
+                body_size INTEGER NOT NULL,
+                body_kind TEXT NOT NULL,
+                body_text TEXT,
+                truncated INTEGER NOT NULL,
+                headers_json TEXT NOT NULL DEFAULT '[]',
+                notices_json TEXT NOT NULL DEFAULT '[]'
+            ) STRICT;
+            CREATE TABLE application_settings (key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL) STRICT;
+            ",
+        )
+        .unwrap();
+    }
+    let mut store = CollectionStore::open(&path).unwrap();
+    let col = collection("Migrated");
+    let vars = vec![crate::variables::CollectionVariable::enabled("k", "v")];
+    store
+        .save_collection(
+            &col,
+            CollectionWrite {
+                variables: Some(&vars),
+                ..CollectionWrite::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(store.list_variables(col.id).unwrap(), vars);
+    drop(store);
+    let _ = fs::remove_dir_all(&dir);
 }

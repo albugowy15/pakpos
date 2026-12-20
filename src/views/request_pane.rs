@@ -2,11 +2,12 @@
 //! button, Params tab, Headers tab, and Body tab (None, JSON, XML, Form URL
 //! Encoded, Multipart, Plain Text).
 
-use std::{borrow::Cow, path::PathBuf};
+use std::{borrow::Cow, path::PathBuf, rc::Rc, sync::Arc};
 
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, Div, Entity, EventEmitter, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, SharedString, Styled as _, Subscription, Window,
+    Anchor, AnyElement, App, AppContext as _, Context, Div, Entity, EventEmitter,
+    InteractiveElement as _, IntoElement, MouseMoveEvent, ParentElement as _, Render, Role,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window,
     assets::IconName as LucideIcon,
     component::{
         ActiveTheme as _, Disableable as _, IconName, Sizable as _,
@@ -14,8 +15,10 @@ use gpui_kit::{
         checkbox::Checkbox,
         collapsible::Collapsible,
         h_flex,
-        input::{Editor, EditorState, Input, InputEvent, InputState, TabSize},
+        input::{Editor, EditorState, InputEvent, InputState, TabSize},
+        list::ListState,
         menu::PopupMenuItem,
+        popover::Popover,
         scroll::{Scrollable, ScrollableElement as _, Scrollbar},
         select::{SearchableVec, Select, SelectEvent, SelectItem, SelectState},
         tab::{Tab, TabBar},
@@ -32,6 +35,10 @@ use pakpos::{
         BodyMode, DefaultHeader, KeyValue, Method, MultipartField, MultipartValue, Request,
         RequestBody, default_headers,
     },
+    variables::{
+        CollectionVariable, PlaceholderSpan, VariableStatus, inspect_request_variables,
+        preview_resolved_url,
+    },
 };
 
 use crate::{
@@ -44,6 +51,12 @@ use crate::{
             configure_foldable_editor,
         },
         method_shared_label, push_toast,
+        variable_editor::{
+            HoverOrigin, HoverTarget, VariableBodyDecorations, VariableCompletionDelegate,
+            VariableCompletionProvider, VariableHoverCard, VariableHoverCardEvent,
+            VariableInputContext, content_with_variable_tokens, status_colors,
+            sync_variable_tokens, variable_input,
+        },
     },
 };
 
@@ -123,7 +136,9 @@ struct KeyValueRow {
     id: usize,
     enabled: bool,
     name: Entity<InputState>,
+    name_completion: Entity<ListState<VariableCompletionDelegate>>,
     value: Entity<InputState>,
+    value_completion: Entity<ListState<VariableCompletionDelegate>>,
     _subscriptions: [Subscription; 2],
 }
 
@@ -133,6 +148,7 @@ impl KeyValueRow {
         enabled: bool,
         placeholders: (&'static str, &'static str),
         initial: (&str, &str),
+        store: &Entity<WorkspaceStore>,
         window: &mut Window,
         cx: &mut Context<RequestPaneView>,
     ) -> Self {
@@ -141,16 +157,31 @@ impl KeyValueRow {
         let name = cx.new(|cx| {
             let mut input = InputState::new(window, cx).placeholder(name_placeholder);
             if !name_text.is_empty() {
-                input.set_value(name_text.to_owned(), window, cx);
+                input.set_value(content_with_variable_tokens(name_text), window, cx);
             }
             input
         });
         let value = cx.new(|cx| {
             let mut input = InputState::new(window, cx).placeholder(value_placeholder);
             if !value_text.is_empty() {
-                input.set_value(value_text.to_owned(), window, cx);
+                input.set_value(content_with_variable_tokens(value_text), window, cx);
             }
             input
+        });
+        let weak_store = store.downgrade();
+        let name_completion = cx.new(|cx| {
+            ListState::new(
+                VariableCompletionDelegate::new(name.downgrade(), weak_store.clone()),
+                window,
+                cx,
+            )
+        });
+        let value_completion = cx.new(|cx| {
+            ListState::new(
+                VariableCompletionDelegate::new(value.downgrade(), weak_store),
+                window,
+                cx,
+            )
         });
         let subscriptions = [
             RequestPaneView::subscribe_row_input(&name, window, cx),
@@ -160,7 +191,9 @@ impl KeyValueRow {
             id,
             enabled,
             name,
+            name_completion,
             value,
+            value_completion,
             _subscriptions: subscriptions,
         }
     }
@@ -245,12 +278,17 @@ impl KeyValueList {
         }
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal row constructor threads UI metadata and owning store"
+    )]
     fn push_row(
         &mut self,
         id: usize,
         enabled: bool,
         name_text: &str,
         value_text: &str,
+        store: &Entity<WorkspaceStore>,
         window: &mut Window,
         cx: &mut Context<RequestPaneView>,
     ) {
@@ -259,6 +297,7 @@ impl KeyValueList {
             enabled,
             (self.spec.name_placeholder, "Value"),
             (name_text, value_text),
+            store,
             window,
             cx,
         ));
@@ -299,6 +338,7 @@ pub(crate) enum RequestPaneEvent {
     SendRequested,
     CopyCurl,
     PasteCurl,
+    OpenVariables,
 }
 
 pub(crate) struct RequestPaneView {
@@ -306,6 +346,7 @@ pub(crate) struct RequestPaneView {
     last_is_running: bool,
     method_select: Entity<SelectState<SearchableVec<MethodChoice>>>,
     url_input: Entity<InputState>,
+    url_completion: Entity<ListState<VariableCompletionDelegate>>,
     active_tab: RequestTab,
     next_row_id: usize,
     params: KeyValueList,
@@ -315,6 +356,10 @@ pub(crate) struct RequestPaneView {
     body_mode: BodyMode,
     body_editor: Entity<EditorState>,
     body_folds: FoldSync,
+    body_var_decorations: VariableBodyDecorations,
+    body_var_spans: Vec<PlaceholderSpan>,
+    hover_card: Entity<VariableHoverCard>,
+    variables_popover_open: bool,
     form_rows: KeyValueList,
     multipart_rows: Vec<MultipartRow>,
     _subscriptions: Vec<Subscription>,
@@ -395,6 +440,13 @@ impl RequestPaneView {
 
         let url_input = cx
             .new(|cx| InputState::new(window, cx).placeholder("https://api.example.com/resource"));
+        let url_completion = cx.new(|cx| {
+            ListState::new(
+                VariableCompletionDelegate::new(url_input.downgrade(), store.downgrade()),
+                window,
+                cx,
+            )
+        });
 
         let body_mode_items = SearchableVec::new(
             BodyMode::ALL
@@ -409,14 +461,17 @@ impl RequestPaneView {
             state
         });
 
-        let body_editor = build_body_editor("text", window, cx);
+        let body_editor = build_body_editor("text", &store, window, cx);
         let body_folds = FoldSync::new(body_editor.clone());
+        let body_var_decorations = VariableBodyDecorations::new(&body_editor, cx);
+        let hover_card = cx.new(|cx| VariableHoverCard::new(store.clone(), window, cx));
         let subscriptions = Self::wire_subscriptions(
             &store,
             &method_select,
             &url_input,
             &body_mode_select,
             &body_editor,
+            &hover_card,
             window,
             cx,
         );
@@ -428,6 +483,7 @@ impl RequestPaneView {
             last_is_running: initial_is_running,
             method_select,
             url_input,
+            url_completion,
             active_tab: RequestTab::Params,
             next_row_id: 1,
             params: KeyValueList::new(&PARAMS_SPEC),
@@ -437,6 +493,10 @@ impl RequestPaneView {
             body_mode: BodyMode::None,
             body_editor,
             body_folds,
+            body_var_decorations,
+            body_var_spans: Vec::new(),
+            hover_card,
+            variables_popover_open: false,
             form_rows: KeyValueList::new(&FORM_SPEC),
             multipart_rows: Vec::new(),
             _subscriptions: subscriptions,
@@ -444,6 +504,13 @@ impl RequestPaneView {
         view.push_kv_row(Self::params_mut, true, "", "", window, cx);
         view.push_kv_row(Self::headers_mut, true, "", "", window, cx);
         view
+    }
+
+    pub(crate) fn refresh_variable_decorations(&mut self, cx: &mut Context<Self>) {
+        let variables = self.store.read(cx).shared_active_variables();
+        self.body_var_spans = self
+            .body_var_decorations
+            .sync(&self.body_editor, &variables, cx);
     }
 
     const fn alloc_row_id(&mut self) -> usize {
@@ -476,11 +543,10 @@ impl RequestPaneView {
         cx.subscribe_in(
             input,
             window,
-            |this, _, event: &InputEvent, _, cx| match event {
+            |_, entity, event: &InputEvent, _, cx| match event {
                 InputEvent::Change => {
-                    if this.active_tab == RequestTab::Headers {
-                        cx.notify();
-                    }
+                    sync_variable_tokens(entity, cx);
+                    cx.notify();
                 }
                 InputEvent::PressEnter {
                     secondary: true, ..
@@ -516,7 +582,8 @@ impl RequestPaneView {
         cx: &mut Context<Self>,
     ) {
         let id = self.alloc_row_id();
-        get_list(self).push_row(id, enabled, name_text, value_text, window, cx);
+        let store = self.store.clone();
+        get_list(self).push_row(id, enabled, name_text, value_text, &store, window, cx);
     }
 
     fn apply_kv_list(
@@ -546,11 +613,13 @@ impl RequestPaneView {
         cx: &mut Context<Self>,
     ) {
         let id = self.alloc_row_id();
+        let store = self.store.clone();
         let row = KeyValueRow::new(
             id,
             enabled,
             ("Field name", kind.value_placeholder()),
             (name_text, value_text),
+            &store,
             window,
             cx,
         );
@@ -685,7 +754,7 @@ impl RequestPaneView {
             select.set_selected_value(&request.method, window, cx);
         });
         self.url_input.update(cx, |input, cx| {
-            input.set_value(request.url.clone(), window, cx);
+            input.set_value(content_with_variable_tokens(&request.url), window, cx);
         });
 
         self.apply_kv_list(Self::params_mut, &request.params, window, cx);
@@ -712,6 +781,7 @@ impl RequestPaneView {
         });
         self.body_folds
             .refresh_after_programmatic_update(Self::body_folds_mut, cx);
+        self.refresh_variable_decorations(cx);
 
         match &request.body {
             RequestBody::FormUrlEncoded(fields) => {
@@ -790,6 +860,11 @@ impl RequestPaneView {
     }
 
     #[cfg(test)]
+    pub(crate) const fn hover_card(&self) -> &Entity<VariableHoverCard> {
+        &self.hover_card
+    }
+
+    #[cfg(test)]
     pub(crate) fn first_param_row_id(&self) -> Option<usize> {
         self.params.rows.first().map(|row| row.id)
     }
@@ -828,12 +903,17 @@ impl RequestPaneView {
         self.handle_body_mode_selected(mode, window, cx);
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "wires initial entity subscriptions before RequestPaneView is constructed"
+    )]
     fn wire_subscriptions(
         store: &Entity<WorkspaceStore>,
         method_select: &Entity<SelectState<SearchableVec<MethodChoice>>>,
         url_input: &Entity<InputState>,
         body_mode_select: &Entity<SelectState<SearchableVec<BodyModeChoice>>>,
         body_editor: &Entity<EditorState>,
+        hover_card: &Entity<VariableHoverCard>,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Vec<Subscription> {
@@ -848,13 +928,24 @@ impl RequestPaneView {
             cx.subscribe_in(
                 store,
                 window,
-                |this, _, event: &WorkspaceEvent, window, cx| {
-                    if let WorkspaceEvent::RequestActivated(request) = event {
-                        match request {
-                            Some(request) => this.apply_request(request, window, cx),
-                            None => this.apply_request(&Request::default(), window, cx),
-                        }
+                |this, _, event: &WorkspaceEvent, window, cx| match event {
+                    WorkspaceEvent::RequestActivated(request) => match request {
+                        Some(request) => this.apply_request(request, window, cx),
+                        None => this.apply_request(&Request::default(), window, cx),
+                    },
+                    WorkspaceEvent::CollectionOpened | WorkspaceEvent::VariablesUpdated => {
+                        this.refresh_variable_decorations(cx);
+                        cx.notify();
                     }
+                    _ => {}
+                },
+            ),
+            cx.subscribe_in(
+                hover_card,
+                window,
+                |_, _, event: &VariableHoverCardEvent, _, cx| {
+                    let VariableHoverCardEvent::OpenVariables = event;
+                    cx.emit(RequestPaneEvent::OpenVariables);
                 },
             ),
             cx.subscribe_in(
@@ -869,7 +960,11 @@ impl RequestPaneView {
             cx.subscribe_in(
                 url_input,
                 window,
-                |_, _, event: &InputEvent, _, cx| match event {
+                |_, entity, event: &InputEvent, _, cx| match event {
+                    InputEvent::Change => {
+                        sync_variable_tokens(entity, cx);
+                        cx.notify();
+                    }
                     InputEvent::Blur => cx.emit(RequestPaneEvent::AutosaveRequested),
                     InputEvent::PressEnter {
                         secondary: true, ..
@@ -892,6 +987,7 @@ impl RequestPaneView {
                 |this, _, event: &InputEvent, _, cx| match event {
                     InputEvent::Change => {
                         this.body_folds.refresh_after_edit(Self::body_folds_mut, cx);
+                        this.refresh_variable_decorations(cx);
                         cx.notify();
                     }
                     InputEvent::PressEnter {
@@ -910,6 +1006,8 @@ impl RequestPaneView {
         get_list: fn(&mut Self) -> &mut KeyValueList,
         list: &KeyValueList,
         header: Option<AnyElement>,
+        variables: &Arc<Vec<CollectionVariable>>,
+        hover_card: &gpui_kit::WeakEntity<VariableHoverCard>,
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let spec = list.spec;
@@ -940,20 +1038,26 @@ impl RequestPaneView {
                                 }
                             })),
                     )
-                    .child(
-                        div().flex_1().min_w_0().child(
-                            Input::new(&row.name)
-                                .font_family(mono_font.clone())
-                                .aria_label(spec.name_aria),
-                        ),
-                    )
-                    .child(
-                        div().flex_1().min_w_0().child(
-                            Input::new(&row.value)
-                                .font_family(mono_font.clone())
-                                .aria_label(spec.value_aria),
-                        ),
-                    )
+                    .child(div().flex_1().min_w_0().child(variable_input(
+                        &row.name,
+                        VariableInputContext {
+                            variables,
+                            completion: &row.name_completion,
+                            hover_card,
+                            mono_font: mono_font.clone(),
+                            aria_label: spec.name_aria,
+                        },
+                    )))
+                    .child(div().flex_1().min_w_0().child(variable_input(
+                        &row.value,
+                        VariableInputContext {
+                            variables,
+                            completion: &row.value_completion,
+                            hover_card,
+                            mono_font: mono_font.clone(),
+                            aria_label: spec.value_aria,
+                        },
+                    )))
                     .child(
                         Button::new((spec.remove_prefix, row_id))
                             .ghost()
@@ -1071,6 +1175,10 @@ impl RequestPaneView {
         let config = text_mode.config();
         let is_empty = self.body_editor.read(cx).value().is_empty();
         let menu_editor = self.body_editor.clone();
+        let hover_editor = self.body_editor.clone();
+        let hover_card = self.hover_card.clone();
+        let spans = self.body_var_spans.clone();
+
         div()
             .flex_1()
             .min_h_0()
@@ -1080,6 +1188,35 @@ impl RequestPaneView {
             .pt_1()
             .child(
                 attach_fold_actions(div().relative().size_full(), &self.body_editor)
+                    .on_mouse_move(move |event: &MouseMoveEvent, window, cx| {
+                        let position = event.position;
+                        let hit = hover_editor.read_with(cx, |editor, _| {
+                            spans.iter().find_map(|span| {
+                                let bounds = editor.range_to_bounds(&span.range)?;
+                                bounds
+                                    .contains(&position)
+                                    .then(|| (span.name.clone(), bounds))
+                            })
+                        });
+                        if let Some((name, anchor)) = hit {
+                            let origin = HoverOrigin::Body(hover_editor.downgrade());
+                            hover_card.update(cx, |card, cx| {
+                                card.on_trigger_hover(
+                                    HoverTarget {
+                                        name,
+                                        anchor,
+                                        origin,
+                                    },
+                                    window,
+                                    cx,
+                                );
+                            });
+                        } else {
+                            hover_card.update(cx, |card, cx| {
+                                card.on_trigger_leave(cx);
+                            });
+                        }
+                    })
                     .child(
                         Editor::new(&self.body_editor)
                             .h_full()
@@ -1112,6 +1249,8 @@ impl RequestPaneView {
     fn render_multipart_row(
         item: &MultipartRow,
         mono_font: &SharedString,
+        variables: &Arc<Vec<CollectionVariable>>,
+        hover_card: &gpui_kit::WeakEntity<VariableHoverCard>,
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let row_id = item.row.id;
@@ -1137,13 +1276,16 @@ impl RequestPaneView {
                         }
                     })),
             )
-            .child(
-                div().flex_1().min_w_0().child(
-                    Input::new(&item.row.name)
-                        .font_family(mono_font.clone())
-                        .aria_label("Multipart field name"),
-                ),
-            )
+            .child(div().flex_1().min_w_0().child(variable_input(
+                &item.row.name,
+                VariableInputContext {
+                    variables,
+                    completion: &item.row.name_completion,
+                    hover_card,
+                    mono_font: mono_font.clone(),
+                    aria_label: "Multipart field name",
+                },
+            )))
             .child(
                 div().w_24().flex_shrink_0().child(
                     Select::new(&item.kind_select)
@@ -1151,13 +1293,16 @@ impl RequestPaneView {
                         .accessibility_label("Multipart field type"),
                 ),
             )
-            .child(
-                div().flex_1().min_w_0().child(
-                    Input::new(&item.row.value)
-                        .font_family(mono_font.clone())
-                        .aria_label("Multipart field value"),
-                ),
-            )
+            .child(div().flex_1().min_w_0().child(variable_input(
+                &item.row.value,
+                VariableInputContext {
+                    variables,
+                    completion: &item.row.value_completion,
+                    hover_card,
+                    mono_font: mono_font.clone(),
+                    aria_label: "Multipart field value",
+                },
+            )))
             .when(is_file, |this| {
                 this.child(
                     Button::new(("multipart-choose", row_id))
@@ -1171,9 +1316,10 @@ impl RequestPaneView {
                                 window,
                                 cx,
                                 move |_, path, window, cx| {
+                                    let raw_path = path.to_string_lossy().into_owned();
                                     value_input.update(cx, |input, cx| {
                                         input.set_value(
-                                            path.to_string_lossy().into_owned(),
+                                            content_with_variable_tokens(&raw_path),
                                             window,
                                             cx,
                                         );
@@ -1196,15 +1342,20 @@ impl RequestPaneView {
             )
     }
 
-    fn render_multipart_tab(&self, cx: &Context<Self>) -> impl IntoElement {
+    fn render_multipart_tab(
+        &self,
+        variables: &Arc<Vec<CollectionVariable>>,
+        hover_card: &gpui_kit::WeakEntity<VariableHoverCard>,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
         let mono_font = cx.theme().mono_font_family.clone();
         render_key_value_list(
             "multipart-rows-scroll",
             ListTopPadding::Compact,
             None,
-            self.multipart_rows
-                .iter()
-                .map(|item| Self::render_multipart_row(item, &mono_font, cx)),
+            self.multipart_rows.iter().map(|item| {
+                Self::render_multipart_row(item, &mono_font, variables, hover_card, cx)
+            }),
             Button::new("add-multipart-field")
                 .outline()
                 .icon(IconName::Plus)
@@ -1216,7 +1367,12 @@ impl RequestPaneView {
         )
     }
 
-    fn render_body_tab(&self, cx: &Context<Self>) -> impl IntoElement {
+    fn render_body_tab(
+        &self,
+        variables: &Arc<Vec<CollectionVariable>>,
+        hover_card: &gpui_kit::WeakEntity<VariableHoverCard>,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
         let muted_fg = cx.theme().muted_foreground;
         v_flex()
             .size_full()
@@ -1248,11 +1404,18 @@ impl RequestPaneView {
                 BodyMode::Text => self
                     .render_body_editor(TextBodyMode::Text, cx)
                     .into_any_element(),
-                BodyMode::FormUrlEncoded => {
-                    Self::render_key_value_tab(Self::form_rows_mut, &self.form_rows, None, cx)
-                        .into_any_element()
-                }
-                BodyMode::Multipart => self.render_multipart_tab(cx).into_any_element(),
+                BodyMode::FormUrlEncoded => Self::render_key_value_tab(
+                    Self::form_rows_mut,
+                    &self.form_rows,
+                    None,
+                    variables,
+                    hover_card,
+                    cx,
+                )
+                .into_any_element(),
+                BodyMode::Multipart => self
+                    .render_multipart_tab(variables, hover_card, cx)
+                    .into_any_element(),
             })
     }
 }
@@ -1299,9 +1462,11 @@ where
 
 fn build_body_editor(
     language: &'static str,
+    store: &Entity<WorkspaceStore>,
     window: &mut Window,
     cx: &mut Context<RequestPaneView>,
 ) -> Entity<EditorState> {
+    let weak_store = store.downgrade();
     cx.new(|cx| {
         let mut editor = EditorState::new(window, cx)
             .language(language)
@@ -1313,13 +1478,20 @@ fn build_body_editor(
             })
             .folding(true)
             .searchable(false);
+        editor.lsp_mut().completion_provider =
+            Some(Rc::new(VariableCompletionProvider::new(weak_store)));
         configure_foldable_editor(&mut editor, cx);
         editor
     })
 }
 
 impl RequestPaneView {
-    fn render_url_bar(&self, cx: &Context<Self>) -> impl IntoElement {
+    fn render_url_bar(
+        &self,
+        variables: &Arc<Vec<CollectionVariable>>,
+        hover_card: &gpui_kit::WeakEntity<VariableHoverCard>,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
         let is_running = self.store.read(cx).is_request_running();
         let weak = cx.entity().downgrade();
         let mono_font = cx.theme().mono_font_family.clone();
@@ -1340,10 +1512,17 @@ impl RequestPaneView {
             )
             .child(
                 div().flex_1().min_w_0().child(
-                    Input::new(&self.url_input)
-                        .id("url-input")
-                        .font_family(mono_font)
-                        .aria_label("Request URL"),
+                    variable_input(
+                        &self.url_input,
+                        VariableInputContext {
+                            variables,
+                            completion: &self.url_completion,
+                            hover_card,
+                            mono_font,
+                            aria_label: "Request URL",
+                        },
+                    )
+                    .id("url-input"),
                 ),
             )
             .child(if is_running {
@@ -1396,6 +1575,225 @@ impl RequestPaneView {
                     .into_any_element()
             })
     }
+    fn render_resolved_url_preview(
+        preview: String,
+        has_undefined: bool,
+        has_disabled: bool,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let theme = cx.theme();
+        let color = if has_undefined {
+            theme.danger
+        } else if has_disabled {
+            theme.warning
+        } else {
+            theme.muted_foreground
+        };
+        let mono_font = theme.mono_font_family.clone();
+        h_flex()
+            .id("resolved-url-preview")
+            .role(Role::Status)
+            .aria_label(format!("Resolved URL: {preview}"))
+            .w_full()
+            .px_3()
+            .pb_2()
+            .gap_1p5()
+            .items_center()
+            .text_xs()
+            .text_color(color)
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .font_family(mono_font.clone())
+                    .child("→"),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .font_family(mono_font)
+                    .child(preview),
+            )
+    }
+
+    fn render_variables_popover_row(
+        var: &pakpos::variables::ReferencedVariable,
+        mono_font: &SharedString,
+        muted_fg: gpui_kit::Hsla,
+        cx: &gpui_kit::App,
+    ) -> impl IntoElement {
+        let (fg, _) = status_colors(var.status, cx);
+        let detail = match var.status {
+            VariableStatus::Resolved => var.display_value.clone().unwrap_or_default(),
+            VariableStatus::Disabled => "Disabled".to_owned(),
+            VariableStatus::Undefined => "Undefined".to_owned(),
+        };
+        h_flex()
+            .w_full()
+            .min_w_0()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_xs()
+                    .font_family(mono_font.clone())
+                    .text_color(fg)
+                    .child(format!("{{{{{}}}}}", var.name)),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_xs()
+                    .text_color(if var.status == VariableStatus::Resolved {
+                        muted_fg
+                    } else {
+                        fg
+                    })
+                    .when(var.secret, gpui_kit::Styled::italic)
+                    .child(if detail.is_empty() {
+                        "empty".to_owned()
+                    } else {
+                        detail
+                    }),
+            )
+    }
+
+    fn render_variables_popover(
+        &self,
+        referenced: Vec<pakpos::variables::ReferencedVariable>,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let undefined_count = referenced
+            .iter()
+            .filter(|var| var.status == VariableStatus::Undefined)
+            .count();
+        let disabled_count = referenced
+            .iter()
+            .filter(|var| var.status == VariableStatus::Disabled)
+            .count();
+        let unresolved_count = undefined_count + disabled_count;
+        let total = referenced.len();
+        let label = if unresolved_count > 0 {
+            format!("{unresolved_count} unresolved")
+        } else if total == 1 {
+            "1 var".to_owned()
+        } else {
+            format!("{total} vars")
+        };
+        let theme = cx.theme();
+        let trigger_color = if undefined_count > 0 {
+            theme.danger
+        } else if disabled_count > 0 {
+            theme.warning
+        } else {
+            theme.muted_foreground
+        };
+        let mono_font = theme.mono_font_family.clone();
+        let weak = cx.entity().downgrade();
+        let open_weak = cx.entity().downgrade();
+        let is_open = self.variables_popover_open;
+
+        Popover::new("request-variables-popover")
+            .anchor(Anchor::BottomRight)
+            .open(is_open)
+            .on_open_change(move |open, _, cx| {
+                let _ = open_weak.update(cx, |this, cx| {
+                    this.variables_popover_open = *open;
+                    cx.notify();
+                });
+            })
+            .trigger(
+                Button::new("request-variables-summary")
+                    .ghost()
+                    .xsmall()
+                    .text_color(trigger_color)
+                    .icon(LucideIcon::Braces)
+                    .label(label)
+                    .accessibility_label("Request variables status"),
+            )
+            .content(move |_, _, cx| {
+                let theme = cx.theme();
+                let muted_fg = theme.muted_foreground;
+                let border = theme.border;
+                let manage_weak = weak.clone();
+
+                v_flex()
+                    .w(rems(20.0))
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted_fg)
+                            .child("Variables used in this request"),
+                    )
+                    .child(v_flex().gap_1p5().children(referenced.iter().map(|var| {
+                        Self::render_variables_popover_row(var, &mono_font, muted_fg, cx)
+                    })))
+                    .child(
+                        h_flex().pt_2().border_t_1().border_color(border).child(
+                            Button::new("popover-manage-variables")
+                                .outline()
+                                .small()
+                                .icon(LucideIcon::Braces)
+                                .label("Manage variables")
+                                .on_click(move |_, _, cx| {
+                                    let _ = manage_weak.update(cx, |this, cx| {
+                                        this.variables_popover_open = false;
+                                        cx.emit(RequestPaneEvent::OpenVariables);
+                                        cx.notify();
+                                    });
+                                }),
+                        ),
+                    )
+            })
+    }
+
+    fn render_tab_bar(
+        &self,
+        referenced_vars: Vec<pakpos::variables::ReferencedVariable>,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let border = cx.theme().border;
+        let selected_tab = match self.active_tab {
+            RequestTab::Params => 0,
+            RequestTab::Headers => 1,
+            RequestTab::Body => 2,
+        };
+        h_flex()
+            .w_full()
+            .px_3()
+            .items_center()
+            .justify_between()
+            .border_b_1()
+            .border_color(border)
+            .child(
+                TabBar::new("request-tabs")
+                    .underline()
+                    .selected_index(selected_tab)
+                    .on_click(cx.listener(|this, index, _, cx| {
+                        let next_tab = match *index {
+                            1 => RequestTab::Headers,
+                            2 => RequestTab::Body,
+                            _ => RequestTab::Params,
+                        };
+                        if next_tab != this.active_tab {
+                            this.active_tab = next_tab;
+                            cx.emit(RequestPaneEvent::AutosaveRequested);
+                            cx.notify();
+                        }
+                    }))
+                    .child(Tab::new().label("Params"))
+                    .child(Tab::new().label("Headers"))
+                    .child(Tab::new().label("Body")),
+            )
+            .when(!referenced_vars.is_empty(), |this| {
+                this.child(self.render_variables_popover(referenced_vars, cx))
+            })
+    }
 }
 
 impl Render for RequestPaneView {
@@ -1406,64 +1804,71 @@ impl Render for RequestPaneView {
             self.body_folds
                 .schedule_post_render_if_needed(Self::body_folds_mut, window, cx);
         }
-        let border = cx.theme().border;
-        let selected_tab = match self.active_tab {
-            RequestTab::Params => 0,
-            RequestTab::Headers => 1,
-            RequestTab::Body => 2,
+        let variables = self.store.read(cx).shared_active_variables();
+        let hover_card = self.hover_card.downgrade();
+        let current_request = self.collect_request(cx);
+        let url_preview = preview_resolved_url(&current_request, &variables);
+        let url_vars = if url_preview.is_some() {
+            let url_only = Request {
+                url: current_request.url.clone(),
+                params: current_request.params.clone(),
+                ..Request::default()
+            };
+            inspect_request_variables(&url_only, &variables)
+        } else {
+            Vec::new()
         };
+        let referenced_vars = inspect_request_variables(&current_request, &variables);
+        let preview_has_undefined = url_vars
+            .iter()
+            .any(|v| v.status == VariableStatus::Undefined);
+        let preview_has_disabled = url_vars
+            .iter()
+            .any(|v| v.status == VariableStatus::Disabled);
 
         v_flex()
             .size_full()
             .min_h_0()
-            .child(self.render_url_bar(cx))
-            .child(
-                div()
-                    .w_full()
-                    .px_3()
-                    .border_b_1()
-                    .border_color(border)
-                    .child(
-                        TabBar::new("request-tabs")
-                            .underline()
-                            .selected_index(selected_tab)
-                            .on_click(cx.listener(|this, index, _, cx| {
-                                let next_tab = match *index {
-                                    1 => RequestTab::Headers,
-                                    2 => RequestTab::Body,
-                                    _ => RequestTab::Params,
-                                };
-                                if next_tab != this.active_tab {
-                                    this.active_tab = next_tab;
-                                    cx.emit(RequestPaneEvent::AutosaveRequested);
-                                    cx.notify();
-                                }
-                            }))
-                            .child(Tab::new().label("Params"))
-                            .child(Tab::new().label("Headers"))
-                            .child(Tab::new().label("Body")),
-                    ),
-            )
+            .child(self.render_url_bar(&variables, &hover_card, cx))
+            .when_some(url_preview, |this, preview| {
+                this.child(Self::render_resolved_url_preview(
+                    preview,
+                    preview_has_undefined,
+                    preview_has_disabled,
+                    cx,
+                ))
+            })
+            .child(self.render_tab_bar(referenced_vars, cx))
             .child(
                 v_flex()
                     .flex_1()
                     .min_h_0()
                     .w_full()
                     .child(match self.active_tab {
-                        RequestTab::Params => {
-                            Self::render_key_value_tab(Self::params_mut, &self.params, None, cx)
-                                .into_any_element()
-                        }
+                        RequestTab::Params => Self::render_key_value_tab(
+                            Self::params_mut,
+                            &self.params,
+                            None,
+                            &variables,
+                            &hover_card,
+                            cx,
+                        )
+                        .into_any_element(),
                         RequestTab::Headers => Self::render_key_value_tab(
                             Self::headers_mut,
                             &self.headers,
                             Some(self.render_default_headers_section(cx)),
+                            &variables,
+                            &hover_card,
                             cx,
                         )
                         .into_any_element(),
-                        RequestTab::Body => self.render_body_tab(cx).into_any_element(),
+                        RequestTab::Body => self
+                            .render_body_tab(&variables, &hover_card, cx)
+                            .into_any_element(),
                     }),
             )
+            .child(self.hover_card.clone())
     }
 }
 

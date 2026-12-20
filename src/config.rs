@@ -56,3 +56,8 @@ pub const XML_FORMAT_MAX_DEPTH: usize = 128;
 pub const HTML_FORMAT_MAX_DEPTH: usize = 128;
 /// Spaces per indentation level when indenting single-line HTML responses.
 pub const HTML_RESPONSE_INDENT_WIDTH: usize = 2;
+
+/// Maximum recursive expansion depth when one collection variable references another.
+pub const VARIABLE_MAX_EXPANSION_DEPTH: usize = 10;
+/// Display mask substituted for secret collection variable values in UI previews and hovers.
+pub const SECRET_VALUE_MASK: &str = "••••••••";

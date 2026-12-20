@@ -26,6 +26,7 @@ use crate::{
         ServerChoice,
     },
     postman::{self, ImportedCollection, PostmanError},
+    variables::CollectionVariable,
 };
 
 /// Detected specification format of an imported collection or API spec.
@@ -204,12 +205,25 @@ pub struct ImportPreview {
     pub request_count: usize,
     /// Number of requests skipped due to unsupported HTTP methods.
     pub skipped_method_count: usize,
+    /// Number of collection variables that will be imported.
+    pub variable_count: usize,
     /// Resolved server base URL options discovered in OpenAPI/Swagger specs.
     pub servers: Vec<ServerChoice>,
     /// Default base URL prefilled for OpenAPI/Swagger imports.
     pub default_base_url: String,
     /// Non-fatal notices collected during inspection.
     pub warnings: Vec<String>,
+}
+
+/// Options controlling collection export behavior.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ExportOptions {
+    /// Target export specification format.
+    pub format: ExportFormat,
+    /// Requested output encoding (Postman exports coerce this to JSON).
+    pub encoding: TextEncoding,
+    /// Whether secret collection variable values should be included in exported output.
+    pub include_secrets: bool,
 }
 
 /// User-editable overrides chosen in the Import Collection dialog.
@@ -345,6 +359,7 @@ pub fn inspect_spec(
             folder_count: inspection.folder_count,
             request_count: inspection.request_count,
             skipped_method_count: inspection.skipped_method_count,
+            variable_count: inspection.variable_count,
             servers: inspection.servers,
             default_base_url: inspection.default_base_url,
             warnings: inspection.warnings,
@@ -371,6 +386,17 @@ pub fn inspect_spec(
                 inspection.skipped_method_count
             ));
         }
+        if inspection.ignored_scoped_variable_count > 0 {
+            let noun = if inspection.ignored_scoped_variable_count == 1 {
+                "variable was"
+            } else {
+                "variables were"
+            };
+            warnings.push(format!(
+                "Ignored {} folder- or request-scoped {noun}; Pakpos supports collection-level variables only.",
+                inspection.ignored_scoped_variable_count
+            ));
+        }
         let preview = ImportPreview {
             format: SpecFormat::PostmanV21,
             encoding,
@@ -379,6 +405,7 @@ pub fn inspect_spec(
             folder_count: inspection.folder_count,
             request_count: inspection.request_count,
             skipped_method_count: inspection.skipped_method_count,
+            variable_count: inspection.variable_count,
             servers: Vec::new(),
             default_base_url: String::new(),
             warnings,
@@ -453,8 +480,8 @@ pub fn import_spec(
     convert_parsed_spec(&parsed, options)
 }
 
-/// Exports a Pakpos collection, its folders, and its requests in the selected
-/// format and encoding.
+/// Exports a Pakpos collection, its folders, its requests, and its variables
+/// in the selected format and encoding.
 ///
 /// # Errors
 ///
@@ -464,26 +491,51 @@ pub fn export_collection(
     collection: &CollectionSummary,
     folders: &[FolderSummary],
     requests: &[CollectionRequest],
-    format: ExportFormat,
-    encoding: TextEncoding,
+    variables: &[CollectionVariable],
+    options: ExportOptions,
     destination_directory: &Path,
 ) -> Result<ExportOutcome, InterchangeError> {
-    let effective_encoding = format.effective_encoding(encoding);
-    let openapi_target = match format {
+    let effective_encoding = options.format.effective_encoding(options.encoding);
+    let openapi_target = match options.format {
         ExportFormat::PostmanV21 => {
-            let content =
-                postman::export_collection(collection, folders, requests, destination_directory)?;
+            let exported = postman::export_collection(
+                collection,
+                folders,
+                requests,
+                variables,
+                options.include_secrets,
+                destination_directory,
+            )?;
+            let mut warnings = Vec::new();
+            if exported.redacted_secret_count > 0 {
+                let noun = if exported.redacted_secret_count == 1 {
+                    "value was"
+                } else {
+                    "values were"
+                };
+                warnings.push(format!(
+                    "{} secret variable {noun} redacted in the Postman export.",
+                    exported.redacted_secret_count
+                ));
+            }
             return Ok(ExportOutcome {
-                content,
-                format,
+                content: exported.json,
+                format: options.format,
                 encoding: TextEncoding::Json,
-                warnings: Vec::new(),
+                warnings,
             });
         }
         ExportFormat::OpenApi30 => OpenApiExportVersion::V30,
         ExportFormat::OpenApi31 => OpenApiExportVersion::V31,
     };
-    let exported = openapi::export_document(collection, folders, requests, openapi_target);
+    let exported = openapi::export_document(
+        collection,
+        folders,
+        requests,
+        variables,
+        options.include_secrets,
+        openapi_target,
+    );
     let content = match effective_encoding {
         TextEncoding::Json => serde_json::to_string_pretty(&exported.value)
             .map_err(|error| InterchangeError::new(format!("Could not create JSON: {error}")))?,
@@ -492,7 +544,7 @@ pub fn export_collection(
     };
     Ok(ExportOutcome {
         content,
-        format,
+        format: options.format,
         encoding: effective_encoding,
         warnings: exported.warnings,
     })
@@ -861,8 +913,12 @@ paths:
             &collection,
             &[items_folder],
             &requests,
-            ExportFormat::OpenApi31,
-            TextEncoding::Yaml,
+            &[],
+            ExportOptions {
+                format: ExportFormat::OpenApi31,
+                encoding: TextEncoding::Yaml,
+                include_secrets: false,
+            },
             Path::new("/tmp"),
         )
         .unwrap();

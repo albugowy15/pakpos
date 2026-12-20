@@ -10,6 +10,7 @@
 //! server & base-URL selection, and non-fatal warnings before saving to SQLite.
 
 use std::{
+    fmt::Write as _,
     fs,
     path::{Path, PathBuf},
     sync::Arc,
@@ -740,7 +741,7 @@ impl ImportCollectionDialogView {
         } else {
             "requests"
         };
-        let request_summary = if preview.folder_count > 0 {
+        let mut request_summary = if preview.folder_count > 0 {
             let folder_noun = if preview.folder_count == 1 {
                 "folder"
             } else {
@@ -753,6 +754,14 @@ impl ImportCollectionDialogView {
         } else {
             format!("{} {req_noun}", preview.request_count)
         };
+        if preview.variable_count > 0 {
+            let var_noun = if preview.variable_count == 1 {
+                "variable"
+            } else {
+                "variables"
+            };
+            let _ = write!(request_summary, " · {} {var_noun}", preview.variable_count);
+        }
         let is_openapi = preview.format.is_openapi_family();
         let has_multiple_servers = preview.servers.len() > 1;
 

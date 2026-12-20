@@ -126,10 +126,12 @@ fn exported_fixture_validates_against_the_official_v21_schema_and_round_trips() 
         &imported.summary,
         &imported.folders,
         &imported.requests,
+        &imported.variables,
+        true,
         &fixture_directory(),
     )
     .expect("fixture should export");
-    let document: Value = serde_json::from_str(&exported).expect("export should be JSON");
+    let document: Value = serde_json::from_str(&exported.json).expect("export should be JSON");
     assert_eq!(document["item"][0]["name"], "Nested folder");
     assert_eq!(document["item"][0]["item"][0]["name"], "Send JSON");
     assert_eq!(document["item"][0]["item"][1]["name"], "Upload multipart");
@@ -160,7 +162,7 @@ fn exported_fixture_validates_against_the_official_v21_schema_and_round_trips() 
         .remove("info");
     assert!(!validator.is_valid(&invalid_document));
 
-    let round_tripped = postman::import_collection(&exported, &fixture_directory())
+    let round_tripped = postman::import_collection(&exported.json, &fixture_directory())
         .expect("export should import again");
     assert_eq!(
         round_tripped
@@ -297,10 +299,12 @@ async fn imported_and_round_tripped_requests_behave_equivalently_on_the_wire() {
         &imported.summary,
         &imported.folders,
         &imported.requests,
+        &imported.variables,
+        true,
         &fixture_directory(),
     )
     .expect("fixture should export");
-    let round_tripped = postman::import_collection(&exported, &fixture_directory())
+    let round_tripped = postman::import_collection(&exported.json, &fixture_directory())
         .expect("export should import again");
     let (address, requests, server) = start_server(4);
 
@@ -338,4 +342,121 @@ async fn imported_and_round_tripped_requests_behave_equivalently_on_the_wire() {
     assert_json_request(&captured[1]);
     assert_multipart_request(&captured[2]);
     assert_multipart_request(&captured[3]);
+}
+
+#[test]
+fn collection_variables_round_trip_redact_secrets_and_validate_against_draft4_schema() {
+    use pakpos::variables::CollectionVariable;
+
+    let source = format!(
+        r#"{{
+            "info": {{"name": "Vars Collection", "schema": "{POSTMAN_COLLECTION_SCHEMA}"}},
+            "variable": [
+                {{"key": "base_url", "value": "https://api.example.test"}},
+                {{"id": "fallback_id", "value": 42}},
+                {{"key": "enabled_flag", "value": true}},
+                {{"key": "api_key", "value": "super-secret", "type": "secret"}},
+                {{"key": "disabled_var", "value": "off", "disabled": true}}
+            ],
+            "item": [
+                {{
+                    "name": "Folder",
+                    "variable": [{{"key": "folder_var", "value": "ignored"}}],
+                    "item": [
+                        {{
+                            "name": "Get Item",
+                            "variable": [{{"key": "item_var", "value": "ignored"}}],
+                            "request": {{
+                                "method": "GET",
+                                "url": "{{{{base_url}}}}/items?id={{{{fallback_id}}}}"
+                            }}
+                        }}
+                    ]
+                }}
+            ]
+        }}"#,
+        POSTMAN_COLLECTION_SCHEMA = pakpos::config::POSTMAN_COLLECTION_SCHEMA
+    );
+
+    let inspected = pakpos::interchange::inspect_spec(
+        &source,
+        pakpos::interchange::ImportSourceContext::Pasted,
+    )
+    .expect("should inspect Postman collection with variables");
+    assert_eq!(inspected.preview().variable_count, 5);
+    assert!(
+        inspected
+            .preview()
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("folder- or request-scoped")),
+        "expected scoped variable warning, got {:?}",
+        inspected.preview().warnings
+    );
+
+    let imported = postman::import_collection(&source, &fixture_directory())
+        .expect("should import Postman variables");
+    assert_eq!(
+        imported.variables,
+        vec![
+            CollectionVariable::enabled("base_url", "https://api.example.test"),
+            CollectionVariable::enabled("fallback_id", "42"),
+            CollectionVariable::enabled("enabled_flag", "true"),
+            CollectionVariable::secret("api_key", "super-secret"),
+            CollectionVariable {
+                enabled: false,
+                name: "disabled_var".to_owned(),
+                value: "off".to_owned(),
+                secret: false,
+            },
+        ]
+    );
+    assert_eq!(
+        imported.requests[0].request.params[0],
+        KeyValue::enabled("id", "{{fallback_id}}")
+    );
+
+    assert_postman_variables_schema_and_secrets(&imported);
+}
+
+fn assert_postman_variables_schema_and_secrets(imported: &postman::ImportedCollection) {
+    let schema: Value =
+        serde_json::from_str(&read_fixture(SCHEMA_NAME)).expect("schema fixture should be JSON");
+    let validator = jsonschema::draft4::options()
+        .offline()
+        .build(&schema)
+        .expect("official Postman schema should compile");
+
+    // Default export redacts secret values to "" while staying schema-valid.
+    let redacted = postman::export_collection(
+        &imported.summary,
+        &imported.folders,
+        &imported.requests,
+        &imported.variables,
+        false,
+        &fixture_directory(),
+    )
+    .expect("redacted export should succeed");
+    assert_eq!(redacted.redacted_secret_count, 1);
+    assert!(!redacted.json.contains("super-secret"));
+    let redacted_doc: Value = serde_json::from_str(&redacted.json).unwrap();
+    assert!(validator.is_valid(&redacted_doc));
+    assert_eq!(redacted_doc["variable"][3]["value"], "");
+    assert_eq!(redacted_doc["variable"][3]["type"], "string");
+    assert_eq!(redacted_doc["variable"][4]["disabled"], true);
+
+    // Opt-in export includes secret values verbatim and stays schema-valid.
+    let full = postman::export_collection(
+        &imported.summary,
+        &imported.folders,
+        &imported.requests,
+        &imported.variables,
+        true,
+        &fixture_directory(),
+    )
+    .expect("full export should succeed");
+    assert_eq!(full.redacted_secret_count, 0);
+    assert!(full.json.contains("super-secret"));
+    let full_doc: Value = serde_json::from_str(&full.json).unwrap();
+    assert!(validator.is_valid(&full_doc));
 }

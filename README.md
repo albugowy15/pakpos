@@ -70,6 +70,7 @@ Pakpos isn't trying to replace an entire enterprise API platform. It is built fo
 
 - **Embedded SQLite storage** at `$XDG_DATA_HOME/pakpos/pakpos.sqlite3` (defaults to `~/.local/share/pakpos/pakpos.sqlite3`) — transactional incremental writes, lazy request loading, and automatic restoration of each request's latest text response.
 - **Collapsible folders & drag-and-drop organization**: group related requests into single-level folders inside each collection, expand/collapse individually or all at once, rename/duplicate/cascade-delete folders, and drag requests directly into, between, or out of folders.
+- **Collection variables (`Ctrl+Shift+V`)**: define plain or secret `{{variable}}` placeholders per collection in a resizable right-hand sheet, with live highlighting across every request editor field and body mode, autocomplete, hover-to-edit cards, live resolved URL preview, and a request variable status popover.
 - **No Save button required**: text edits autosave on focus loss, while discrete actions (method, toggles, renames, duplicates, deletes, folder moves) persist immediately.
 - **Fast at scale**: opening a 1,000-request collection reads metadata in a single query (`~2–3.5 ms` in the [`storage_performance`](examples/storage_performance.rs) benchmark) without loading unrelated request bodies.
 - **cURL import & export**: copy any request as a shell-safe cURL command, or paste a cURL command to fill the editor (parsed strictly as data — never executed through a shell).
@@ -193,6 +194,7 @@ Want to explore the architecture in depth? Read [`ARCHITECTURE.md`](ARCHITECTURE
 | `Ctrl+N`                                       | Create a new collection                                                                  |
 | `Ctrl+Shift+N`                                 | Create a new HTTP request                                                                |
 | `Ctrl+Shift+F`                                 | Create a new folder                                                                      |
+| `Ctrl+Shift+V`                                 | Open or close the Collection Variables sheet                                             |
 | `F2` / `Ctrl+D` / `Delete`                     | Rename / duplicate / delete the selected sidebar folder or request                       |
 | `Ctrl+F`                                       | Search in response body or headers (`Enter` / `Shift+Enter` to navigate, `Esc` to close) |
 | `Ctrl+Alt+Left` / `Ctrl+Alt+Right`             | Collapse / expand the section at cursor                                                  |

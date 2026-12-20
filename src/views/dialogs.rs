@@ -332,17 +332,31 @@ pub(crate) fn open_import_collection_dialog(
     view
 }
 
-/// Opens the unified modal Export Collection dialog (format and JSON/YAML picker).
+/// Summary counts passed when opening the Export Collection modal dialog.
+pub(crate) struct ExportDialogMetadata {
+    pub(crate) collection_name: String,
+    pub(crate) request_count: usize,
+    pub(crate) folder_count: usize,
+    pub(crate) variable_count: usize,
+    pub(crate) secret_variable_count: usize,
+}
+
+/// Opens the unified modal Export Collection dialog (format, encoding, and secret policy picker).
 pub(crate) fn open_export_collection_dialog(
-    collection_name: String,
-    request_count: usize,
-    folder_count: usize,
+    meta: ExportDialogMetadata,
     window: &mut Window,
     cx: &mut App,
-    on_export: impl Fn(ExportFormat, TextEncoding, String, &mut Window, &mut App) + 'static,
+    on_export: impl Fn(ExportFormat, TextEncoding, bool, String, &mut Window, &mut App) + 'static,
 ) -> Entity<ExportCollectionDialogView> {
-    let view =
-        cx.new(|_| ExportCollectionDialogView::new(collection_name, request_count, folder_count));
+    let view = cx.new(|_| {
+        ExportCollectionDialogView::new(
+            meta.collection_name,
+            meta.request_count,
+            meta.folder_count,
+            meta.variable_count,
+            meta.secret_variable_count,
+        )
+    });
     let on_export = Rc::new(on_export);
     let view_for_dialog = view.clone();
 
@@ -368,16 +382,17 @@ pub(crate) fn open_export_collection_dialog(
                             .primary()
                             .label("Export…")
                             .on_click(move |_, window, cx| {
-                                let (format, encoding, suggested) = {
+                                let (format, encoding, include_secrets, suggested) = {
                                     let state = view_for_confirm.read(cx);
                                     (
                                         state.format(),
                                         state.effective_encoding(),
+                                        state.include_secrets(),
                                         state.suggested_filename(),
                                     )
                                 };
                                 window.close_dialog(cx);
-                                on_export(format, encoding, suggested, window, cx);
+                                on_export(format, encoding, include_secrets, suggested, window, cx);
                             }),
                     ),
             )

@@ -8,6 +8,8 @@ mod import_dialog;
 mod request_pane;
 mod response_pane;
 mod sidebar;
+mod variable_editor;
+mod variables_sheet;
 mod workspace;
 
 #[cfg(test)]
@@ -33,6 +35,7 @@ gpui_kit::actions!(
         NewCollection,
         NewRequest,
         NewFolder,
+        OpenVariables,
         ActivateSidebarItem,
         RenameSelectedSidebarItem,
         DuplicateSelectedSidebarItem,
@@ -51,6 +54,7 @@ pub fn register_keybindings(cx: &mut App) {
         KeyBinding::new("ctrl-n", NewCollection, Some(WORKSPACE_KEY_CONTEXT)),
         KeyBinding::new("ctrl-shift-n", NewRequest, Some(WORKSPACE_KEY_CONTEXT)),
         KeyBinding::new("ctrl-shift-f", NewFolder, Some(WORKSPACE_KEY_CONTEXT)),
+        KeyBinding::new("ctrl-shift-v", OpenVariables, Some(WORKSPACE_KEY_CONTEXT)),
         KeyBinding::new("ctrl-alt-left", FoldSection, Some(WORKSPACE_KEY_CONTEXT)),
         KeyBinding::new("ctrl-alt-right", UnfoldSection, Some(WORKSPACE_KEY_CONTEXT)),
         KeyBinding::new("ctrl-alt-shift-left", FoldAll, Some(WORKSPACE_KEY_CONTEXT)),

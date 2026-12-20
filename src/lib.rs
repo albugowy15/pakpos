@@ -42,6 +42,7 @@ pub mod postman;
 pub mod response;
 pub mod session;
 pub mod storage;
+pub mod variables;
 
 #[cfg(test)]
 mod error_tests {

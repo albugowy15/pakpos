@@ -166,12 +166,22 @@ fn imports_openapi_30_yaml_fixture_with_allof_variables_and_refs() {
     assert_eq!(parsed.preview().request_count, 2);
     assert_eq!(parsed.preview().skipped_method_count, 1);
     assert_eq!(parsed.preview().servers.len(), 2);
-    assert_eq!(parsed.preview().default_base_url, "http://127.0.0.1:1/v1");
+    assert_eq!(
+        parsed.preview().default_base_url,
+        "http://127.0.0.1:1/{{stage}}"
+    );
+    assert_eq!(parsed.preview().variable_count, 1);
 
     let imported = interchange::convert_parsed_spec(&parsed, &ImportOptions::default())
         .expect("OpenAPI 3.0 YAML should import");
+    assert_eq!(
+        imported.collection.variables,
+        vec![pakpos::variables::CollectionVariable::enabled(
+            "stage", "v1"
+        )]
+    );
     let create = &imported.collection.requests[0];
-    assert_eq!(create.request.url, "http://127.0.0.1:1/v1/orders");
+    assert_eq!(create.request.url, "http://127.0.0.1:1/{{stage}}/orders");
     assert_eq!(
         create.request.headers,
         vec![
@@ -215,12 +225,17 @@ fn exported_openapi_30_and_31_validate_against_official_schemas_in_json_and_yaml
         (ExportFormat::OpenApi31, TextEncoding::Json),
         (ExportFormat::OpenApi31, TextEncoding::Yaml),
     ] {
+        let opts = interchange::ExportOptions {
+            format,
+            encoding,
+            include_secrets: false,
+        };
         let exported = interchange::export_collection(
             &imported.collection.summary,
             &imported.collection.folders,
             &imported.collection.requests,
-            format,
-            encoding,
+            &imported.collection.variables,
+            opts,
             &fixture_directory(),
         )
         .expect("export should succeed");
@@ -339,8 +354,12 @@ fn duplicate_operations_warn_and_still_satisfy_official_openapi_schemas() {
             &collection,
             &[],
             &requests,
-            format,
-            TextEncoding::Json,
+            &[],
+            interchange::ExportOptions {
+                format,
+                encoding: TextEncoding::Json,
+                include_secrets: false,
+            },
             &fixture_directory(),
         )
         .expect("export should succeed");
@@ -445,8 +464,12 @@ async fn openapi_imported_and_round_tripped_requests_match_on_the_wire() {
         &imported.collection.summary,
         &imported.collection.folders,
         &imported.collection.requests,
-        ExportFormat::OpenApi31,
-        TextEncoding::Yaml,
+        &imported.collection.variables,
+        interchange::ExportOptions {
+            format: ExportFormat::OpenApi31,
+            encoding: TextEncoding::Yaml,
+            include_secrets: false,
+        },
         &fixture_directory(),
     )
     .expect("export to OpenAPI 3.1 YAML should succeed");
@@ -573,48 +596,140 @@ paths:
         (ExportFormat::OpenApi31, TextEncoding::Json),
         (ExportFormat::OpenApi31, TextEncoding::Yaml),
     ] {
-        let exported = interchange::export_collection(
-            &imported.collection.summary,
-            &imported.collection.folders,
-            &imported.collection.requests,
-            format,
-            encoding,
+        assert_tagged_export_round_trip(&imported, format, encoding);
+    }
+}
+
+fn assert_tagged_export_round_trip(
+    imported: &interchange::ImportOutcome,
+    format: ExportFormat,
+    encoding: TextEncoding,
+) {
+    let opts = interchange::ExportOptions {
+        format,
+        encoding,
+        include_secrets: false,
+    };
+    let exported = interchange::export_collection(
+        &imported.collection.summary,
+        &imported.collection.folders,
+        &imported.collection.requests,
+        &imported.collection.variables,
+        opts,
+        &fixture_directory(),
+    )
+    .expect("tagged export should succeed");
+    let (doc, _) =
+        interchange::parse_document(&exported.content).expect("exported doc should parse");
+    match format {
+        ExportFormat::OpenApi30 => assert_valid_openapi_30_schema(&doc),
+        ExportFormat::OpenApi31 => assert_valid_openapi_31_schema(&doc),
+        ExportFormat::PostmanV21 => unreachable!(),
+    }
+
+    let round_tripped = interchange::import_spec(
+        &exported.content,
+        ImportSourceContext::Pasted,
+        &ImportOptions::default(),
+    )
+    .expect("exported tagged spec should re-import");
+    assert_eq!(
+        round_tripped
+            .collection
+            .folders
+            .iter()
+            .map(|folder| folder.name.as_str())
+            .collect::<Vec<_>>(),
+        ["Users", "Pets"]
+    );
+    let users_id = round_tripped.collection.folders[0].id;
+    let pets_id = round_tripped.collection.folders[1].id;
+    let by_name: std::collections::HashMap<&str, Option<uuid::Uuid>> = round_tripped
+        .collection
+        .requests
+        .iter()
+        .map(|req| (req.summary.name.as_str(), req.summary.folder_id))
+        .collect();
+    assert_eq!(by_name["List Users"], Some(users_id));
+    assert_eq!(by_name["List Pets"], Some(pets_id));
+    assert_eq!(by_name["Health Check"], None);
+}
+
+#[test]
+fn exports_openapi_30_and_31_resolving_variables_and_preserving_secrets_by_default() {
+    use pakpos::{
+        collections::{CollectionRequest, CollectionSummary},
+        models::RequestBody,
+        variables::CollectionVariable,
+    };
+
+    let collection = CollectionSummary::new("Var Export API");
+    let vars = vec![
+        CollectionVariable::enabled("host", "api.example.test"),
+        CollectionVariable::secret("token", "top-secret"),
+    ];
+    let requests = vec![CollectionRequest::new(
+        collection.id,
+        "Fetch",
+        0,
+        std::sync::Arc::new(pakpos::models::Request {
+            method: Method::GET,
+            url: "https://{{host}}/items".to_owned(),
+            params: Vec::new(),
+            headers: vec![KeyValue::enabled("Authorization", "Bearer {{token}}")],
+            body: RequestBody::None,
+        }),
+    )];
+
+    for format in [ExportFormat::OpenApi30, ExportFormat::OpenApi31] {
+        let redacted = interchange::export_collection(
+            &collection,
+            &[],
+            &requests,
+            &vars,
+            interchange::ExportOptions {
+                format,
+                encoding: TextEncoding::Json,
+                include_secrets: false,
+            },
             &fixture_directory(),
         )
-        .expect("tagged export should succeed");
-        let (doc, _) =
-            interchange::parse_document(&exported.content).expect("exported doc should parse");
+        .expect("redacted OpenAPI export should succeed");
+        assert!(redacted.content.contains("https://api.example.test"));
+        assert!(redacted.content.contains("{{token}}"));
+        assert!(!redacted.content.contains("top-secret"));
+        assert!(
+            redacted
+                .warnings
+                .iter()
+                .any(|w| w.contains("OpenAPI does not store collection variables"))
+        );
+        let doc: Value = serde_json::from_str(&redacted.content).unwrap();
         match format {
             ExportFormat::OpenApi30 => assert_valid_openapi_30_schema(&doc),
             ExportFormat::OpenApi31 => assert_valid_openapi_31_schema(&doc),
             ExportFormat::PostmanV21 => unreachable!(),
         }
 
-        let round_tripped = interchange::import_spec(
-            &exported.content,
-            ImportSourceContext::Pasted,
-            &ImportOptions::default(),
+        let expanded = interchange::export_collection(
+            &collection,
+            &[],
+            &requests,
+            &vars,
+            interchange::ExportOptions {
+                format,
+                encoding: TextEncoding::Json,
+                include_secrets: true,
+            },
+            &fixture_directory(),
         )
-        .expect("exported tagged spec should re-import");
-        assert_eq!(
-            round_tripped
-                .collection
-                .folders
-                .iter()
-                .map(|folder| folder.name.as_str())
-                .collect::<Vec<_>>(),
-            ["Users", "Pets"]
-        );
-        let users_id = round_tripped.collection.folders[0].id;
-        let pets_id = round_tripped.collection.folders[1].id;
-        let by_name: std::collections::HashMap<&str, Option<uuid::Uuid>> = round_tripped
-            .collection
-            .requests
-            .iter()
-            .map(|req| (req.summary.name.as_str(), req.summary.folder_id))
-            .collect();
-        assert_eq!(by_name["List Users"], Some(users_id));
-        assert_eq!(by_name["List Pets"], Some(pets_id));
-        assert_eq!(by_name["Health Check"], None);
+        .expect("expanded OpenAPI export should succeed");
+        assert!(expanded.content.contains("top-secret"));
+        let doc: Value = serde_json::from_str(&expanded.content).unwrap();
+        match format {
+            ExportFormat::OpenApi30 => assert_valid_openapi_30_schema(&doc),
+            ExportFormat::OpenApi31 => assert_valid_openapi_31_schema(&doc),
+            ExportFormat::PostmanV21 => unreachable!(),
+        }
     }
 }

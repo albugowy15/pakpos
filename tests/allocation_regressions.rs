@@ -162,3 +162,31 @@ fn folder_duplication_and_moves_do_not_copy_large_request_payloads() {
     assert!(snapshot_allocations.bytes < 4096);
     drop(snapshot);
 }
+
+#[test]
+fn variable_resolution_does_not_copy_large_body_without_placeholders() {
+    use std::borrow::Cow;
+
+    use pakpos::variables::{
+        CollectionVariable, SecretResolutionMode, resolve_request_cloned, resolve_request_in_place,
+    };
+
+    const BODY_BYTES: usize = 2 * 1024 * 1024;
+    let variables = vec![CollectionVariable::enabled("host", "api.example.test")];
+    let request = Request {
+        url: "https://plain.example.test/upload".into(),
+        body: RequestBody::Json(format!("\"{}\"", "x".repeat(BODY_BYTES))),
+        ..Request::default()
+    };
+
+    let (cloned, cloned_allocs) =
+        measure(|| resolve_request_cloned(&request, &variables, SecretResolutionMode::Expand));
+    assert!(matches!(cloned, Cow::Borrowed(_)));
+    assert!(cloned_allocs.bytes < 4096);
+
+    let mut target = request;
+    let (changed, in_place_allocs) =
+        measure(|| resolve_request_in_place(&mut target, &variables, SecretResolutionMode::Expand));
+    assert!(!changed);
+    assert!(in_place_allocs.bytes < 4096);
+}

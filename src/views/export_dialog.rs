@@ -9,6 +9,7 @@ use gpui_kit::{
     Context, InteractiveElement as _, IntoElement, ParentElement as _, Render, Styled as _, Window,
     component::{
         ActiveTheme as _,
+        checkbox::Checkbox,
         form::{Field, Form},
         h_flex,
         radio::{Radio, RadioGroup},
@@ -16,6 +17,7 @@ use gpui_kit::{
         v_flex,
     },
     div,
+    prelude::FluentBuilder as _,
 };
 use pakpos::interchange::{ExportFormat, TextEncoding, suggested_export_filename};
 
@@ -31,6 +33,9 @@ pub(crate) struct ExportCollectionDialogView {
     collection_name: String,
     request_count: usize,
     folder_count: usize,
+    variable_count: usize,
+    secret_variable_count: usize,
+    include_secrets: bool,
     format: ExportFormat,
     encoding: TextEncoding,
 }
@@ -40,11 +45,16 @@ impl ExportCollectionDialogView {
         collection_name: String,
         request_count: usize,
         folder_count: usize,
+        variable_count: usize,
+        secret_variable_count: usize,
     ) -> Self {
         Self {
             collection_name,
             request_count,
             folder_count,
+            variable_count,
+            secret_variable_count,
+            include_secrets: false,
             format: ExportFormat::PostmanV21,
             encoding: TextEncoding::Json,
         }
@@ -56,6 +66,10 @@ impl ExportCollectionDialogView {
 
     pub(crate) const fn effective_encoding(&self) -> TextEncoding {
         self.format.effective_encoding(self.encoding)
+    }
+
+    pub(crate) const fn include_secrets(&self) -> bool {
+        self.include_secrets
     }
 
     pub(crate) fn suggested_filename(&self) -> String {
@@ -163,23 +177,37 @@ impl Render for ExportCollectionDialogView {
         } else {
             "requests"
         };
-        let summary = if self.folder_count > 0 {
+        let mut details = vec![format!("{} {req_noun}", self.request_count)];
+        if self.folder_count > 0 {
             let folder_noun = if self.folder_count == 1 {
                 "folder"
             } else {
                 "folders"
             };
-            format!(
-                "Exporting “{}” ({} {req_noun}, {} {folder_noun})",
-                self.collection_name, self.request_count, self.folder_count
-            )
-        } else {
-            format!(
-                "Exporting “{}” ({} {req_noun})",
-                self.collection_name, self.request_count
-            )
-        };
+            details.push(format!("{} {folder_noun}", self.folder_count));
+        }
+        if self.variable_count > 0 {
+            let var_noun = if self.variable_count == 1 {
+                "variable"
+            } else {
+                "variables"
+            };
+            details.push(format!("{} {var_noun}", self.variable_count));
+        }
+        let summary = format!(
+            "Exporting “{}” ({})",
+            self.collection_name,
+            details.join(", ")
+        );
         let suggested = self.suggested_filename();
+        let is_openapi = self.format.supports_yaml();
+        let has_secrets = self.secret_variable_count > 0;
+        let show_openapi_var_note = self.variable_count > 0 && is_openapi;
+        let secret_help = if is_openapi {
+            "When unchecked, secret variable placeholders stay unexpanded as {{name}}."
+        } else {
+            "When unchecked, secret variable values are exported as empty strings."
+        };
 
         v_flex()
             .w_full()
@@ -190,6 +218,30 @@ impl Render for ExportCollectionDialogView {
                     .child(self.format_field(cx))
                     .child(self.encoding_field(cx)),
             )
+            .when(show_openapi_var_note, |this| {
+                this.child(
+                    div()
+                        .text_xs()
+                        .text_color(muted_fg)
+                        .child("OpenAPI does not store collection variables; enabled values will be resolved on export."),
+                )
+            })
+            .when(has_secrets, |this| {
+                this.child(
+                    v_flex()
+                        .gap_1()
+                        .child(
+                            Checkbox::new("export-include-secrets")
+                                .checked(self.include_secrets)
+                                .label("Include secret variable values")
+                                .on_change(cx.listener(|this, checked, _, cx| {
+                                    this.include_secrets = *checked;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(div().text_xs().text_color(muted_fg).child(secret_help)),
+                )
+            })
             .child(
                 h_flex()
                     .w_full()

@@ -96,7 +96,7 @@ The most important separation is:
 
 These rules are intentional. Treat a change that violates one of them as an architecture change, not a local implementation detail.
 
-1. `src/lib.rs` and every module it contains (`models`, `collections`, `session`, `storage`, `net`, `response`, `curl`, `postman`, `openapi`, `interchange`, `body_format`, `html_format`, `config`) must remain completely independent of GPUI.
+1. `src/lib.rs` and every module it contains (`models`, `collections`, `variables`, `session`, `storage`, `net`, `response`, `curl`, `postman`, `openapi`, `interchange`, `body_format`, `html_format`, `config`) must remain completely independent of GPUI.
 2. Pakpos targets Linux Wayland only. Never enable `gpui-kit`'s `x11` feature or link X11 libraries.
 3. All SQLite, filesystem, specification import/export, and HTTP work runs off the GPUI foreground thread (SQLite and file/interchange I/O on `cx.background_executor().spawn(...)`, HTTP requests on `"pakpos-http"` and remote spec URL fetches on `"pakpos-spec-fetch"` dedicated worker threads). Views must never open SQLite or invoke `net::execute` / `net::fetch_spec_text` synchronously on the UI thread.
 4. No `rusqlite::Connection` crosses threads; every storage task opens its own short-lived `CollectionStore` on its worker thread.
@@ -133,6 +133,7 @@ postman
 response
 session
 storage
+variables
 ```
 
 `src/lib.rs` also contains the private `html_format` helper module used by `response`. Binary-only modules import core behavior via `pakpos::...` rather than duplicating domain code.
@@ -183,14 +184,17 @@ Declares the two GPUI binary modules:
 │   ├── postman.rs                    Postman v2.1 import/export conversion
 │   ├── openapi.rs                    Swagger 2.0 & OpenAPI 3.0/3.1 import and OpenAPI 3.0/3.1 export
 │   ├── interchange.rs                JSON/YAML parsing, format auto-detection, preview & unified dispatch
+│   ├── variables.rs                  collection variable model, placeholder scanner, resolver & editor helpers
 │   ├── store.rs                      WorkspaceStore GPUI model entity and async workflows
 │   └── views/
 │       ├── mod.rs                    actions, keybindings, toasts, MIME->syntect language mapping
 │       ├── workspace.rs              WorkspaceView root layout, rem-scaled splits, focus recovery, shortcuts, theme sync, close flush
-│       ├── header.rs                 HeaderBarView (TitleBar, collection menu, picker, layout toggle)
+│       ├── header.rs                 HeaderBarView (TitleBar, collection menu, picker, Variables button, layout toggle)
 │       ├── sidebar.rs                SidebarView (search, +/⋮ menus, virtualized Tree, drag-and-drop, shortcuts, context menus)
-│       ├── request_pane.rs           RequestPaneView (method, URL, Send/Cancel, params, headers, 6 body modes)
+│       ├── request_pane.rs           RequestPaneView (method, URL + preview, Send/Cancel, variable popover, params, headers, 6 body modes)
 │       ├── response_pane.rs          ResponsePaneView (Response/Headers tabs, loading state, summary, search, copy, editors, collapsibles)
+│       ├── variable_editor.rs        inline variable tokens, completion delegates/provider, Body decorations & VariableHoverCard
+│       ├── variables_sheet.rs        right-hand resizable VariablesSheetView for managing collection variables
 │       ├── folding.rs                language-aware FoldRange extraction, FoldSync, fold actions & context menus
 │       ├── dialogs.rs                modal dialog launchers, AlertDialog, and XDG Desktop Portal file pickers
 │       ├── import_dialog.rs          unified ImportCollectionDialogView (File/URL/Paste + live spec preview)
@@ -258,7 +262,7 @@ Collections contain single-level folders (`FolderSummary`) and ordered requests 
 
 - **`src/net.rs`:** Races cancellation against a 30-second timeout with `tokio::select!`, validates once, applies default headers (`User-Agent: pakpos` and auto-generated multipart `Content-Type`, omitting manual `User-Agent` and multipart `Content-Type` header rows on send, plus overridable `Accept: */*` and static body-mode `Content-Type`), disables automatic redirects, uses Rustls TLS, streams multipart uploads, and feeds chunks into `ResponseBodyCollector`.
 - **`src/response.rs`:** Streams attachments, binary bodies, and text above the 5 MiB preview limit into collision-safe partial files inside XDG Downloads, cleans up abandoned partials on `Drop`, decodes supported text charsets with notices, pretty-prints valid complete JSON, and indents complete single-line HTML while preserving scripts/styles/`<pre>`.
-- **`src/storage/`:** Remains one transactional collection repository separating the public SQLite store (`mod.rs`), 7-table `STRICT` schema initialization and in-place upgrades (`schema.rs`: `collections`, `folders`, `requests` with nullable `folder_id REFERENCES folders(id) ON DELETE CASCADE`, `request_bodies`, `request_fields`, `responses`, `application_settings`), errors (`error.rs`), and tests (`tests.rs`). Uses embedded SQLite (`rusqlite` `bundled` feature) at `$XDG_DATA_HOME/pakpos/pakpos.sqlite3` (fallback `$HOME/.local/share/pakpos/pakpos.sqlite3`) with `0700`/`0600` permissions, foreign keys enabled, and a 2-second busy timeout. `save_collection` accepts a borrowed `CollectionWrite` batch as the atomic persistence boundary, validates same-collection folder ownership, and writes only the active body mode so inactive modes survive switches and restarts; `switch_request_body_mode` atomically updates `requests.body_mode` and loads the target mode's stored content. `responses` stores at most one eligible latest response per request UUID (empty or in-memory text only; never downloads or file-backed previews) with response/request headers and notices encoded as JSON columns alongside exchange info (`sent_at_ms`, `request_url`, `remote_addr`, `http_version`).
+- **`src/storage/`:** Remains one transactional collection repository separating the public SQLite store (`mod.rs`), 8-table `STRICT` schema initialization and in-place upgrades (`schema.rs`: `collections`, `folders`, `requests` with nullable `folder_id REFERENCES folders(id) ON DELETE CASCADE`, `request_bodies`, `request_fields`, `responses`, `application_settings`, `collection_variables`), errors (`error.rs`), and tests (`tests.rs`). Uses embedded SQLite (`rusqlite` `bundled` feature) at `$XDG_DATA_HOME/pakpos/pakpos.sqlite3` (fallback `$HOME/.local/share/pakpos/pakpos.sqlite3`) with `0700`/`0600` permissions, foreign keys enabled, and a 2-second busy timeout. `save_collection` accepts a borrowed `CollectionWrite` batch as the atomic persistence boundary, validates same-collection folder ownership, and writes only the active body mode so inactive modes survive switches and restarts; `switch_request_body_mode` atomically updates `requests.body_mode` and loads the target mode's stored content. `responses` stores at most one eligible latest response per request UUID (empty or in-memory text only; never downloads or file-backed previews) with response/request headers and notices encoded as JSON columns alongside exchange info (`sent_at_ms`, `request_url`, `remote_addr`, `http_version`).
 - **`src/curl.rs`, `src/postman.rs`, `src/openapi.rs`, & `src/interchange.rs`:** Shell-free `shell-words` cURL parsing/formatting, Postman Collection v2.1 import/export (single-level top-level folder preservation with nested subfolder flattening, folder `item` group export, relative multipart path resolution/rebasing), Swagger 2.0 & OpenAPI 3.0/3.1 import (JSON & YAML with local `$ref` resolution, schema skeleton synthesis, security schemes, server variable resolution, and operation `tags` mapped to ordered single-level folders), OpenAPI 3.0.3 & 3.1.0 export (emitting folder `tags`, JSON & YAML with `0o600` atomic writes), and offline official-schema verification in tests.
 
 ## 10. Crates and native dependencies

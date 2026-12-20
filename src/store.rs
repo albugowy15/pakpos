@@ -20,12 +20,18 @@ use std::{
 use gpui_kit::{Context, EventEmitter, SharedString, Task};
 use pakpos::{
     collections::{CollectionRequest, CollectionSummary, FolderSummary, RequestSummary},
-    curl::{from_command, to_command},
-    interchange::{self, ExportFormat, ImportOptions, ParsedSpec, SpecFormat, TextEncoding},
+    curl::{from_command, to_command_with_variables},
+    interchange::{
+        self, ExportFormat, ExportOptions, ImportOptions, ParsedSpec, SpecFormat, TextEncoding,
+    },
     models::{BodyMode, Request},
     net::{ResponseData, execute},
     session::CollectionSession,
     storage::{CollectionStore, CollectionWrite, StorageError},
+    variables::{
+        CollectionVariable, SecretResolutionMode, VariableEdit, apply_variable_edit,
+        resolve_request_in_place,
+    },
 };
 #[cfg(test)]
 use pakpos::{config::SPEC_IMPORT_MAX_BYTES, interchange::ImportSourceContext};
@@ -56,6 +62,7 @@ impl StoreTarget {
 pub enum WorkspaceEvent {
     CollectionsUpdated,
     CollectionOpened,
+    VariablesUpdated,
     FolderCreated(Uuid),
     LayoutChanged,
     RequestActivated(Option<Arc<Request>>),
@@ -89,6 +96,7 @@ pub struct ExportCollectionRequest {
     pub destination: PathBuf,
     pub format: ExportFormat,
     pub encoding: TextEncoding,
+    pub include_secrets: bool,
 }
 
 /// A transition deferred until pending dirty collection edits finish saving.
@@ -160,6 +168,7 @@ struct ImportedCollectionData {
     collection: CollectionSummary,
     folders: Vec<FolderSummary>,
     summaries: Vec<RequestSummary>,
+    variables: Vec<CollectionVariable>,
     first_request: Option<CollectionRequest>,
     format: SpecFormat,
     warnings: Vec<String>,
@@ -606,6 +615,52 @@ impl WorkspaceStore {
         );
     }
 
+    pub fn active_variables(&self) -> &[CollectionVariable] {
+        self.session
+            .as_ref()
+            .map_or(&[], CollectionSession::variables)
+    }
+
+    pub fn shared_active_variables(&self) -> Arc<Vec<CollectionVariable>> {
+        self.session
+            .as_ref()
+            .map_or_else(|| Arc::new(Vec::new()), CollectionSession::shared_variables)
+    }
+
+    pub fn active_variable_count(&self) -> usize {
+        self.active_variables()
+            .iter()
+            .filter(|var| !var.is_blank())
+            .count()
+    }
+
+    pub fn active_secret_variable_count(&self) -> usize {
+        self.active_variables()
+            .iter()
+            .filter(|var| !var.is_blank() && var.secret)
+            .count()
+    }
+
+    pub fn update_variables(&mut self, variables: Vec<CollectionVariable>, cx: &mut Context<Self>) {
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        if !session.set_variables(variables) {
+            return;
+        }
+        cx.emit(WorkspaceEvent::VariablesUpdated);
+        cx.notify();
+        self.request_autosave(cx);
+    }
+
+    pub fn apply_variable_edit(&mut self, edit: VariableEdit, cx: &mut Context<Self>) {
+        let mut variables = self.active_variables().to_vec();
+        if !apply_variable_edit(&mut variables, edit) {
+            return;
+        }
+        self.update_variables(variables, cx);
+    }
+
     pub fn load_collection(&mut self, collection: CollectionSummary, cx: &mut Context<Self>) {
         if self.collection_op.is_some() {
             return;
@@ -624,14 +679,19 @@ impl WorkspaceStore {
                 let summaries = store
                     .list_requests(collection_id)
                     .map_err(|error| error.to_string())?;
+                let variables = store
+                    .list_variables(collection_id)
+                    .map_err(|error| error.to_string())?;
                 store
                     .mark_collection_opened(collection_id)
                     .map_err(|error| error.to_string())?;
-                Ok((folders, summaries))
+                Ok((folders, summaries, variables))
             },
             move |this, result, cx| match result {
-                Ok((folders, summaries)) => {
-                    let session = CollectionSession::from_items(collection, folders, summaries);
+                Ok((folders, summaries, variables)) => {
+                    let session = CollectionSession::from_items_with_variables(
+                        collection, folders, summaries, variables,
+                    );
                     let first_request = session.first_request();
                     this.session = Some(session);
                     this.bump_session_revision();
@@ -1234,13 +1294,14 @@ impl WorkspaceStore {
         self.execute_active_request(request, cx);
     }
 
-    fn execute_active_request(&mut self, request: Request, cx: &mut Context<Self>) {
+    fn execute_active_request(&mut self, mut request: Request, cx: &mut Context<Self>) {
         if self.in_flight.is_some() {
             return;
         }
         let Some(request_id) = self.active_request_id() else {
             return;
         };
+        let variables = self.shared_active_variables();
 
         let (cancel_tx, cancel_rx) = oneshot::channel();
         let (done_tx, done_rx) = oneshot::channel();
@@ -1249,6 +1310,7 @@ impl WorkspaceStore {
             .name("pakpos-http".to_owned())
             .spawn(move || {
                 let _ = replace_stored_response(&target, request_id, None);
+                resolve_request_in_place(&mut request, &variables, SecretResolutionMode::Expand);
                 let result = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
@@ -1334,10 +1396,11 @@ impl WorkspaceStore {
 
     fn emit_curl(
         request: impl std::borrow::Borrow<Request>,
+        variables: &[CollectionVariable],
         toast: &'static str,
         cx: &mut Context<Self>,
     ) {
-        match to_command(request) {
+        match to_command_with_variables(request.borrow(), variables) {
             Ok(command) => cx.emit(WorkspaceEvent::CopyToClipboard {
                 text: command,
                 toast: toast.into(),
@@ -1347,8 +1410,13 @@ impl WorkspaceStore {
         cx.notify();
     }
 
-    pub fn export_current_as_curl(request: &Request, cx: &mut Context<Self>) {
-        Self::emit_curl(request, "Copied the current request as cURL.", cx);
+    pub fn export_current_as_curl(&self, request: &Request, cx: &mut Context<Self>) {
+        Self::emit_curl(
+            request,
+            self.active_variables(),
+            "Copied the current request as cURL.",
+            cx,
+        );
     }
 
     pub fn copy_request_as_curl(
@@ -1362,7 +1430,8 @@ impl WorkspaceStore {
             active_editor_request,
             cx,
             |this, _, request, cx| {
-                Self::emit_curl(request, "Copied the request as cURL.", cx);
+                let variables = this.shared_active_variables();
+                Self::emit_curl(request, &variables, "Copied the request as cURL.", cx);
                 this.drain_pending_collection_work(cx);
             },
         );
@@ -1423,32 +1492,40 @@ impl WorkspaceStore {
                 Ok(imported) => {
                     let count = imported.summaries.len();
                     let folder_count = imported.folders.len();
+                    let variable_count = imported.variables.len();
                     let noun = if count == 1 { "request" } else { "requests" };
                     let format_label = imported.format.short_label();
-                    let mut toast = if folder_count > 0 {
+                    let mut details = vec![format!("{count} {noun}")];
+                    if folder_count > 0 {
                         let folder_noun = if folder_count == 1 {
                             "folder"
                         } else {
                             "folders"
                         };
-                        format!(
-                            "Imported ‘{}’ ({count} {noun}, {folder_count} {folder_noun}) from {format_label}.",
-                            imported.collection.name
-                        )
-                    } else {
-                        format!(
-                            "Imported ‘{}’ ({count} {noun}) from {format_label}.",
-                            imported.collection.name
-                        )
-                    };
+                        details.push(format!("{folder_count} {folder_noun}"));
+                    }
+                    if variable_count > 0 {
+                        let var_noun = if variable_count == 1 {
+                            "variable"
+                        } else {
+                            "variables"
+                        };
+                        details.push(format!("{variable_count} {var_noun}"));
+                    }
+                    let mut toast = format!(
+                        "Imported ‘{}’ ({}) from {format_label}.",
+                        imported.collection.name,
+                        details.join(", ")
+                    );
                     if let Some(first_warning) = imported.warnings.first() {
                         toast.push(' ');
                         toast.push_str(first_warning);
                     }
-                    let mut session = CollectionSession::from_items(
+                    let mut session = CollectionSession::from_items_with_variables(
                         imported.collection,
                         imported.folders,
                         imported.summaries,
+                        imported.variables,
                     );
                     let first_id = imported.first_request.as_ref().map(|req| req.summary.id);
                     if let Some(request) = imported.first_request {
@@ -1495,7 +1572,7 @@ impl WorkspaceStore {
             cx,
             move |target| {
                 let store = target.open().map_err(|error| error.to_string())?;
-                let (collection, folders, requests) = store
+                let snapshot = store
                     .load_collection_for_export(collection_id)
                     .map_err(|error| error.to_string())?;
                 let directory = request
@@ -1503,11 +1580,15 @@ impl WorkspaceStore {
                     .parent()
                     .unwrap_or_else(|| Path::new("."));
                 let outcome = interchange::export_collection(
-                    &collection,
-                    &folders,
-                    &requests,
-                    request.format,
-                    request.encoding,
+                    &snapshot.summary,
+                    &snapshot.folders,
+                    &snapshot.requests,
+                    &snapshot.variables,
+                    ExportOptions {
+                        format: request.format,
+                        encoding: request.encoding,
+                        include_secrets: request.include_secrets,
+                    },
                     directory,
                 )
                 .map_err(|error| error.to_string())?;
@@ -1531,14 +1612,8 @@ impl WorkspaceStore {
                                 reported_destination.display()
                             )
                         };
-                        if !warnings.is_empty() {
-                            let n = warnings.len();
-                            let noun = if n == 1 {
-                                "duplicate operation"
-                            } else {
-                                "duplicate operations"
-                            };
-                            let _ = write!(message, " Skipped {n} {noun}.");
+                        for warning in warnings {
+                            let _ = write!(message, " {warning}");
                         }
                         Self::emit_toast(message, false, cx);
                     }
@@ -1607,6 +1682,7 @@ fn import_collection_into_store(
             CollectionWrite {
                 changed_folders: &outcome.collection.folders,
                 changed_requests: &outcome.collection.requests,
+                variables: Some(&outcome.collection.variables),
                 ..CollectionWrite::default()
             },
         )
@@ -1627,6 +1703,7 @@ fn import_collection_into_store(
         collection: outcome.collection.summary,
         folders: outcome.collection.folders,
         summaries,
+        variables: outcome.collection.variables,
         first_request,
         format: outcome.format,
         warnings: outcome.warnings,

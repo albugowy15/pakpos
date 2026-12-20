@@ -19,6 +19,7 @@ use crate::{
     collections::{CollectionRequest, CollectionSummary, FolderSummary, RequestSummary},
     models::{Method, Request, RequestBody},
     storage::CollectionWrite,
+    variables::CollectionVariable,
 };
 
 #[derive(Debug, Clone)]
@@ -70,6 +71,8 @@ pub struct CollectionChanges {
     pub changed_requests: Vec<CollectionRequest>,
     /// Previously persisted request UUIDs removed from the collection.
     pub deleted_requests: Vec<Uuid>,
+    /// Updated collection variables when dirty, or `None` if unchanged since last save.
+    pub variables: Option<Arc<Vec<CollectionVariable>>>,
 }
 
 impl CollectionChanges {
@@ -82,6 +85,7 @@ impl CollectionChanges {
             changed_summaries: &self.changed_summaries,
             changed_requests: &self.changed_requests,
             deleted_requests: &self.deleted_requests,
+            variables: self.variables.as_deref().map(Vec::as_slice),
         }
     }
 }
@@ -150,12 +154,15 @@ pub struct CollectionSession {
     requests: Vec<SessionRequest>,
     deleted_requests: Vec<Uuid>,
     active_request: Option<Uuid>,
+    variables: Arc<Vec<CollectionVariable>>,
+    saved_variables: Arc<Vec<CollectionVariable>>,
 }
 
 impl CollectionSession {
     /// Creates an empty session for a newly created collection.
     #[must_use]
-    pub const fn empty(summary: CollectionSummary) -> Self {
+    pub fn empty(summary: CollectionSummary) -> Self {
+        let variables = Arc::new(Vec::new());
         Self {
             summary,
             folders: Vec::new(),
@@ -163,13 +170,15 @@ impl CollectionSession {
             requests: Vec::new(),
             deleted_requests: Vec::new(),
             active_request: None,
+            saved_variables: Arc::clone(&variables),
+            variables,
         }
     }
 
     /// Creates a session initialized from persisted request summaries, selecting the first request if any.
     #[must_use]
     pub fn from_requests(summary: CollectionSummary, summaries: Vec<RequestSummary>) -> Self {
-        Self::from_items(summary, Vec::new(), summaries)
+        Self::from_items_with_variables(summary, Vec::new(), summaries, Vec::new())
     }
 
     /// Creates a session initialized from persisted folder and request summaries,
@@ -195,8 +204,20 @@ impl CollectionSession {
     #[must_use]
     pub fn from_items(
         summary: CollectionSummary,
+        folders: Vec<FolderSummary>,
+        summaries: Vec<RequestSummary>,
+    ) -> Self {
+        Self::from_items_with_variables(summary, folders, summaries, Vec::new())
+    }
+
+    /// Creates a session initialized from persisted folder summaries, request summaries,
+    /// and collection variables, selecting the first request in visual tree order if any.
+    #[must_use]
+    pub fn from_items_with_variables(
+        summary: CollectionSummary,
         mut folders: Vec<FolderSummary>,
         summaries: Vec<RequestSummary>,
+        variables: Vec<CollectionVariable>,
     ) -> Self {
         folders.sort_unstable_by_key(|folder| (folder.position, folder.id));
         let folders = folders
@@ -215,6 +236,7 @@ impl CollectionSession {
                 saved_request: None,
             })
             .collect::<Vec<_>>();
+        let variables = Arc::new(variables);
         let mut session = Self {
             summary,
             folders,
@@ -222,9 +244,39 @@ impl CollectionSession {
             requests,
             deleted_requests: Vec::new(),
             active_request: None,
+            saved_variables: Arc::clone(&variables),
+            variables,
         };
         session.active_request = session.first_request();
         session
+    }
+
+    /// Returns the active collection's variables slice.
+    #[must_use]
+    pub fn variables(&self) -> &[CollectionVariable] {
+        &self.variables
+    }
+
+    /// Returns a cheap [`Arc`] clone of the active collection's variables.
+    #[must_use]
+    pub fn shared_variables(&self) -> Arc<Vec<CollectionVariable>> {
+        Arc::clone(&self.variables)
+    }
+
+    /// Replaces the active collection's variables, returning `true` when changed.
+    ///
+    /// Reuses the saved baseline allocation when an edit reverts back to the last
+    /// persisted state so the session becomes clean again without cloning.
+    pub fn set_variables(&mut self, variables: Vec<CollectionVariable>) -> bool {
+        if *self.variables == variables {
+            return false;
+        }
+        self.variables = if *self.saved_variables == variables {
+            Arc::clone(&self.saved_variables)
+        } else {
+            Arc::new(variables)
+        };
+        true
     }
 
     /// Returns the open collection's metadata summary.
@@ -381,11 +433,12 @@ impl CollectionSession {
         })
     }
 
-    /// Returns `true` when any folder, request summary, loaded detail, or deletion awaits persistence.
+    /// Returns `true` when any folder, request summary, loaded detail, variable, or deletion awaits persistence.
     #[must_use]
     pub fn is_dirty(&self) -> bool {
         !self.deleted_folders.is_empty()
             || !self.deleted_requests.is_empty()
+            || self.variables != self.saved_variables
             || self.folders.iter().any(SessionFolder::is_dirty)
             || self.requests.iter().any(SessionRequest::is_dirty)
     }
@@ -729,6 +782,8 @@ impl CollectionSession {
                 })
             })
             .collect();
+        let variables =
+            (self.variables != self.saved_variables).then(|| Arc::clone(&self.variables));
         Some(CollectionChanges {
             summary: self.summary.clone(),
             changed_folders,
@@ -736,6 +791,7 @@ impl CollectionSession {
             changed_summaries,
             changed_requests,
             deleted_requests: self.deleted_requests.clone(),
+            variables,
         })
     }
 
@@ -777,6 +833,9 @@ impl CollectionSession {
             if let Some(saved_request) = saved_requests.get(&request.summary.id) {
                 request.saved_request = Some(Arc::clone(saved_request));
             }
+        }
+        if let Some(saved_vars) = &saved.variables {
+            self.saved_variables = Arc::clone(saved_vars);
         }
         self.release_inactive_requests();
     }
@@ -1249,5 +1308,51 @@ mod tests {
         let dup_id = session.duplicate_request(&source_summary, Arc::new(Request::default()));
         assert_eq!(session.request_folder_id(dup_id), Some(folder_b.id));
         assert_eq!(session.folder_request_count(folder_b.id), 2);
+    }
+
+    #[test]
+    fn variable_edits_track_dirty_state_reconcile_concurrent_saves_and_reuse_baseline() {
+        use crate::variables::CollectionVariable;
+
+        let summary = CollectionSummary::new("Vars API");
+        let initial = vec![CollectionVariable::enabled("host", "api.example")];
+        let mut session = CollectionSession::from_items_with_variables(
+            summary,
+            Vec::new(),
+            Vec::new(),
+            initial.clone(),
+        );
+        assert!(!session.is_dirty());
+        let baseline_ptr = session.shared_variables();
+
+        assert!(!session.set_variables(initial.clone()));
+        assert!(!session.is_dirty());
+
+        let updated = vec![CollectionVariable::enabled("host", "staging.example")];
+        assert!(session.set_variables(updated.clone()));
+        assert!(session.is_dirty());
+
+        // Reverting to the saved baseline clears dirty state and reuses the baseline Arc.
+        assert!(session.set_variables(initial));
+        assert!(!session.is_dirty());
+        assert!(Arc::ptr_eq(&baseline_ptr, &session.shared_variables()));
+
+        // Edit -> capture snapshot -> make concurrent edit -> apply older snapshot stays dirty.
+        assert!(session.set_variables(updated.clone()));
+        let snapshot = session.pending_changes().unwrap();
+        assert_eq!(snapshot.variables.as_deref(), Some(&updated));
+
+        let concurrent = vec![
+            CollectionVariable::enabled("host", "prod.example"),
+            CollectionVariable::secret("token", "s3cr3t"),
+        ];
+        assert!(session.set_variables(concurrent.clone()));
+        session.apply_saved(&snapshot);
+        assert!(session.is_dirty());
+        assert_eq!(session.variables(), concurrent.as_slice());
+
+        let follow_up = session.pending_changes().unwrap();
+        session.apply_saved(&follow_up);
+        assert!(!session.is_dirty());
     }
 }

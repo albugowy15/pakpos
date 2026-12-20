@@ -29,6 +29,9 @@ use crate::{
         split_url_and_query_params,
     },
     postman::ImportedCollection,
+    variables::{
+        CollectionVariable, SecretResolutionMode, find_placeholders, resolve_request_cloned,
+    },
 };
 
 /// Characters percent-encoded when substituting a path parameter value into a
@@ -94,10 +97,12 @@ impl OpenApiExportVersion {
 /// A resolved server option discovered in an OpenAPI or Swagger specification.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerChoice {
-    /// Resolved server base URL (variables substituted and relative URLs resolved).
+    /// Server base URL (OpenAPI 3 server variables preserved as `{{name}}` and relative URLs resolved).
     pub url: String,
     /// Optional human-readable server description from the specification.
     pub description: Option<String>,
+    /// Collection variables extracted from this server's `variables` map.
+    pub variables: Vec<CollectionVariable>,
 }
 
 /// User-supplied overrides applied when converting a specification into a
@@ -125,6 +130,8 @@ pub struct OpenApiInspection {
     pub request_count: usize,
     /// Number of operations skipped due to unsupported HTTP methods.
     pub skipped_method_count: usize,
+    /// Number of collection variables that will be created from server variables on default import.
+    pub variable_count: usize,
     /// Resolved server choices declared in the specification.
     pub servers: Vec<ServerChoice>,
     /// Default base URL used if the user does not supply an override.
@@ -242,12 +249,26 @@ pub fn inspect_document(
     let mut used_tags: HashSet<&str> = HashSet::new();
     let mut skipped_methods: Vec<String> = Vec::new();
     let mut external_ref_count = 0usize;
+    let mut collected_variables: Vec<CollectionVariable> = Vec::new();
+    let mut seen_variable_names: HashSet<String> = HashSet::new();
+    if let Some(first_server) = servers.first() {
+        push_unique_variables(
+            &mut collected_variables,
+            &mut seen_variable_names,
+            &first_server.variables,
+        );
+    }
 
     if let Some(paths_map) = paths {
         for (_path_str, raw_path_item) in paths_map {
             let Some(path_item) = resolve_object_ref(root, raw_path_item, &mut external_ref_count)
             else {
                 continue;
+            };
+            let path_servers = if version == OpenApiVersion::Swagger20 {
+                Vec::new()
+            } else {
+                extract_oas3_servers(path_item.get("servers"), origin_url)
             };
             for (key, value) in path_item {
                 let Some(operation) = value.as_object() else {
@@ -258,6 +279,19 @@ pub fn inspect_document(
                         request_count += 1;
                         if let Some(tag) = extract_primary_tag(operation) {
                             used_tags.insert(tag);
+                        }
+                        if version != OpenApiVersion::Swagger20 {
+                            let op_servers =
+                                extract_oas3_servers(operation.get("servers"), origin_url);
+                            if let Some(server) =
+                                op_servers.first().or_else(|| path_servers.first())
+                            {
+                                push_unique_variables(
+                                    &mut collected_variables,
+                                    &mut seen_variable_names,
+                                    &server.variables,
+                                );
+                            }
                         }
                     }
                     PathMethodKind::Unsupported(upper) => skipped_methods.push(upper),
@@ -290,6 +324,7 @@ pub fn inspect_document(
         folder_count: used_tags.len(),
         request_count,
         skipped_method_count: skipped_methods.len(),
+        variable_count: collected_variables.len(),
         servers,
         default_base_url,
         warnings,
@@ -317,7 +352,7 @@ pub fn import_document(
         .ok_or_else(|| OpenApiError::new("An OpenAPI specification must be an object."))?;
     let default_title = extract_title(object)?;
     let paths = extract_paths(object, version)?;
-    let (_servers, default_base_url, missing_server) = extract_servers(object, version, origin_url);
+    let (servers, default_base_url, missing_server) = extract_servers(object, version, origin_url);
 
     let collection_name = options
         .collection_name
@@ -330,6 +365,9 @@ pub fn import_document(
         .as_deref()
         .map(str::trim)
         .filter(|url| !url.is_empty());
+
+    let (mut collected_variables, mut seen_variable_names) =
+        collect_initial_server_variables(&servers, user_base_url);
 
     let summary = CollectionSummary::new(collection_name);
     let mut imported_ops: Vec<(Option<&str>, CollectionRequest)> = Vec::new();
@@ -365,6 +403,8 @@ pub fn import_document(
                 &mut imported_ops,
                 &mut skipped_methods,
                 &mut external_ref_count,
+                &mut collected_variables,
+                &mut seen_variable_names,
             )?;
         }
     }
@@ -389,6 +429,7 @@ pub fn import_document(
             summary,
             folders,
             requests,
+            variables: collected_variables,
         },
         warnings,
     })
@@ -484,6 +525,10 @@ struct PathItemContext<'a> {
     servers: Vec<ServerChoice>,
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal path-item walker threads import context and variable deduplication buffers"
+)]
 fn import_path_item<'a>(
     ctx: &ImportContext<'a>,
     path_template: &'a str,
@@ -491,6 +536,8 @@ fn import_path_item<'a>(
     imported_ops: &mut Vec<(Option<&'a str>, CollectionRequest)>,
     skipped_methods: &mut Vec<String>,
     external_ref_count: &mut usize,
+    collected_variables: &mut Vec<CollectionVariable>,
+    seen_variable_names: &mut HashSet<String>,
 ) -> Result<(), OpenApiError> {
     let path_ctx = PathItemContext {
         template: path_template,
@@ -518,7 +565,15 @@ fn import_path_item<'a>(
         u32::try_from(imported_ops.len())
             .map_err(|_| OpenApiError::new("The specification contains too many operations."))?;
         let primary_tag = extract_primary_tag(operation);
-        let built = import_operation(ctx, &path_ctx, method, operation, external_ref_count);
+        let built = import_operation(
+            ctx,
+            &path_ctx,
+            method,
+            operation,
+            external_ref_count,
+            collected_variables,
+            seen_variable_names,
+        );
         imported_ops.push((primary_tag, built));
     }
     Ok(())
@@ -530,6 +585,8 @@ fn import_operation<'a>(
     method: Method,
     operation: &'a Map<String, Value>,
     external_ref_count: &mut usize,
+    collected_variables: &mut Vec<CollectionVariable>,
+    seen_variable_names: &mut HashSet<String>,
 ) -> CollectionRequest {
     let op_params = collect_parameters(ctx.root, operation.get("parameters"), external_ref_count);
     let merged_params = merge_parameters(&path.params, op_params);
@@ -539,6 +596,15 @@ fn import_operation<'a>(
     } else {
         extract_oas3_servers(operation.get("servers"), ctx.origin_url)
     };
+    if ctx.user_base_url.is_none()
+        && let Some(selected_server) = op_servers.first().or_else(|| path.servers.first())
+    {
+        push_unique_variables(
+            collected_variables,
+            seen_variable_names,
+            &selected_server.variables,
+        );
+    }
     let base_url = ctx
         .user_base_url
         .or_else(|| op_servers.first().map(|server| server.url.as_str()))
@@ -663,19 +729,29 @@ fn apply_operation_parameters<'a>(
     (rendered_path, params, headers)
 }
 
-/// Exports a Pakpos collection and its folders into a schema-valid OpenAPI
-/// 3.0.3 or 3.1.0 document (returned as an insertion-order-preserving
+/// Exports a Pakpos collection, its folders, and its requests into a schema-valid
+/// OpenAPI 3.0.3 or 3.1.0 document (returned as an insertion-order-preserving
 /// `serde_json::Value`).
+///
+/// Enabled collection variables are resolved before generating OpenAPI paths,
+/// parameters, and bodies. Secret variables are left as raw `{{name}}`
+/// placeholders unless `include_secrets` is `true`, and a non-fatal notice is
+/// emitted whenever the collection defines non-blank variables.
 #[must_use]
 pub fn export_document(
     collection: &CollectionSummary,
     folders: &[FolderSummary],
     requests: &[CollectionRequest],
+    variables: &[CollectionVariable],
+    include_secrets: bool,
     version: OpenApiExportVersion,
 ) -> OpenApiExportDocument {
     let mut warnings = Vec::new();
+    let resolved_requests =
+        resolve_requests_for_export(requests, variables, include_secrets, &mut warnings);
+
     let mut origins: Vec<String> = Vec::new();
-    let mut parsed_urls: Vec<ParsedExportUrl> = Vec::with_capacity(requests.len());
+    let mut parsed_urls: Vec<ParsedExportUrl> = Vec::with_capacity(resolved_requests.len());
 
     let folder_names: HashMap<Uuid, &str> = folders
         .iter()
@@ -683,7 +759,7 @@ pub fn export_document(
         .collect();
     let mut used_folder_ids: HashSet<Uuid> = HashSet::new();
 
-    for request in requests {
+    for request in &resolved_requests {
         let parsed = parse_url_for_export(&request.request.url);
         if let Some(origin) = &parsed.origin
             && !origins.contains(origin)
@@ -696,7 +772,7 @@ pub fn export_document(
     let primary_origin = origins.first().cloned();
     let mut paths = Map::new();
 
-    for (request, parsed_url) in requests.iter().zip(parsed_urls) {
+    for (request, parsed_url) in resolved_requests.iter().zip(parsed_urls) {
         let method_key = request.request.method.as_str().to_ascii_lowercase();
         let path_entry = paths
             .entry(parsed_url.path.clone())
@@ -937,6 +1013,7 @@ fn extract_servers(
                 servers.push(ServerChoice {
                     url: origin,
                     description: Some("Specification host".to_owned()),
+                    variables: Vec::new(),
                 });
             }
             if let Some(first) = servers.first() {
@@ -989,6 +1066,7 @@ fn extract_swagger2_servers(
             .map(|scheme| ServerChoice {
                 url: format!("{scheme}://{host}{normalized_base_path}"),
                 description: None,
+                variables: Vec::new(),
             })
             .collect();
         let default = servers[0].url.clone();
@@ -1000,6 +1078,7 @@ fn extract_swagger2_servers(
         let servers = vec![ServerChoice {
             url: url.clone(),
             description: Some("Specification host".to_owned()),
+            variables: Vec::new(),
         }];
         return (servers, url, false);
     }
@@ -1025,8 +1104,8 @@ fn extract_oas3_servers(
         else {
             continue;
         };
-        let substituted = substitute_server_variables(raw_url, server.get("variables"));
-        let final_url = resolve_relative_server(&substituted, origin_url);
+        let (templated, variables) = convert_server_variables(raw_url, server.get("variables"));
+        let final_url = resolve_relative_server(&templated, origin_url);
         let description = server
             .get("description")
             .and_then(Value::as_str)
@@ -1036,31 +1115,199 @@ fn extract_oas3_servers(
         resolved.push(ServerChoice {
             url: final_url,
             description,
+            variables,
         });
     }
     resolved
 }
 
-fn substitute_server_variables(template: &str, variables: Option<&Value>) -> String {
+fn convert_server_variables(
+    template: &str,
+    variables: Option<&Value>,
+) -> (String, Vec<CollectionVariable>) {
     let Some(vars) = variables.and_then(Value::as_object) else {
-        return template.to_owned();
+        return (template.to_owned(), Vec::new());
     };
     let mut output = template.to_owned();
+    let mut extracted = Vec::with_capacity(vars.len());
     for (name, spec) in vars {
+        let trimmed_name = name.trim();
+        if trimmed_name.is_empty() {
+            continue;
+        }
         let Some(spec) = spec.as_object() else {
             continue;
         };
-        let replacement = spec.get("default").and_then(Value::as_str).or_else(|| {
-            spec.get("enum")
-                .and_then(Value::as_array)
-                .and_then(|values| values.first())
-                .and_then(Value::as_str)
-        });
-        if let Some(value) = replacement {
-            output = output.replace(&format!("{{{name}}}"), value);
+        let default_value = spec
+            .get("default")
+            .and_then(Value::as_str)
+            .or_else(|| {
+                spec.get("enum")
+                    .and_then(Value::as_array)
+                    .and_then(|values| values.first())
+                    .and_then(Value::as_str)
+            })
+            .unwrap_or_default();
+        output = output.replace(&format!("{{{name}}}"), &format!("{{{{{trimmed_name}}}}}"));
+        extracted.push(CollectionVariable::enabled(trimmed_name, default_value));
+    }
+    (output, extracted)
+}
+
+fn collect_initial_server_variables(
+    servers: &[ServerChoice],
+    user_base_url: Option<&str>,
+) -> (Vec<CollectionVariable>, HashSet<String>) {
+    let mut collected_variables = Vec::new();
+    let mut seen_variable_names = HashSet::new();
+    if let Some(custom_url) = user_base_url {
+        if let Some(matched) = servers.iter().find(|server| server.url == custom_url) {
+            push_unique_variables(
+                &mut collected_variables,
+                &mut seen_variable_names,
+                &matched.variables,
+            );
+        } else {
+            let referenced: HashSet<String> = find_placeholders(custom_url)
+                .into_iter()
+                .map(|span| span.name)
+                .collect();
+            for server in servers {
+                for var in &server.variables {
+                    if referenced.contains(var.name.trim())
+                        && seen_variable_names.insert(var.name.trim().to_owned())
+                    {
+                        collected_variables.push(var.clone());
+                    }
+                }
+            }
+        }
+    } else if let Some(first_server) = servers.first() {
+        push_unique_variables(
+            &mut collected_variables,
+            &mut seen_variable_names,
+            &first_server.variables,
+        );
+    }
+    (collected_variables, seen_variable_names)
+}
+
+fn resolve_requests_for_export(
+    requests: &[CollectionRequest],
+    variables: &[CollectionVariable],
+    include_secrets: bool,
+    warnings: &mut Vec<String>,
+) -> Vec<CollectionRequest> {
+    let secret_mode = if include_secrets {
+        SecretResolutionMode::Expand
+    } else {
+        SecretResolutionMode::PreservePlaceholder
+    };
+    let non_blank_var_count = variables.iter().filter(|var| !var.is_blank()).count();
+    let secret_var_names: HashSet<&str> = variables
+        .iter()
+        .filter(|var| var.enabled && var.secret && !var.name.trim().is_empty())
+        .map(|var| var.name.trim())
+        .collect();
+    let mut preserved_secret_count = 0usize;
+    let mut resolved_requests: Vec<CollectionRequest> = Vec::with_capacity(requests.len());
+    for request in requests {
+        let resolved = resolve_request_cloned(&request.request, variables, secret_mode);
+        let effective = match resolved {
+            std::borrow::Cow::Borrowed(_) => request.clone(),
+            std::borrow::Cow::Owned(req) => CollectionRequest {
+                summary: request.summary.clone(),
+                request: std::sync::Arc::new(req),
+            },
+        };
+        if !include_secrets && !secret_var_names.is_empty() {
+            preserved_secret_count +=
+                count_referenced_secrets(&effective.request, &secret_var_names);
+        }
+        resolved_requests.push(effective);
+    }
+
+    if non_blank_var_count > 0 {
+        let noun = if non_blank_var_count == 1 {
+            "variable"
+        } else {
+            "variables"
+        };
+        if preserved_secret_count > 0 {
+            let secret_noun = if preserved_secret_count == 1 {
+                "placeholder was"
+            } else {
+                "placeholders were"
+            };
+            warnings.push(format!(
+                "OpenAPI does not store collection variables; enabled values were resolved across {non_blank_var_count} {noun}, and {preserved_secret_count} secret {secret_noun} left unexpanded."
+            ));
+        } else {
+            warnings.push(format!(
+                "OpenAPI does not store collection variables; enabled values were resolved across {non_blank_var_count} {noun}."
+            ));
         }
     }
-    output
+    resolved_requests
+}
+
+fn push_unique_variables(
+    target: &mut Vec<CollectionVariable>,
+    seen: &mut HashSet<String>,
+    incoming: &[CollectionVariable],
+) {
+    for variable in incoming {
+        let name = variable.name.trim();
+        if !name.is_empty() && seen.insert(name.to_owned()) {
+            target.push(variable.clone());
+        }
+    }
+}
+
+fn count_referenced_secrets(request: &Request, secret_names: &HashSet<&str>) -> usize {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut visit = |text: &str| {
+        if !text.contains("{{") {
+            return;
+        }
+        for span in find_placeholders(text) {
+            if secret_names.contains(span.name.as_str()) {
+                seen.insert(span.name);
+            }
+        }
+    };
+    visit(&request.url);
+    for row in request.params.iter().filter(|row| row.enabled) {
+        visit(&row.name);
+        visit(&row.value);
+    }
+    for row in request.headers.iter().filter(|row| row.enabled) {
+        visit(&row.name);
+        visit(&row.value);
+    }
+    match &request.body {
+        RequestBody::None => {}
+        RequestBody::Json(text) | RequestBody::Xml(text) | RequestBody::Text(text) => visit(text),
+        RequestBody::FormUrlEncoded(fields) => {
+            for row in fields.iter().filter(|row| row.enabled) {
+                visit(&row.name);
+                visit(&row.value);
+            }
+        }
+        RequestBody::Multipart(fields) => {
+            for row in fields.iter().filter(|row| row.enabled) {
+                visit(&row.name);
+                if let MultipartValue::Text(text) = &row.value {
+                    visit(text);
+                } else if let MultipartValue::File(path) = &row.value
+                    && let Some(text) = path.to_str()
+                {
+                    visit(text);
+                }
+            }
+        }
+    }
+    seen.len()
 }
 
 fn resolve_relative_server(server_url: &str, origin_url: Option<&Url>) -> String {
@@ -1068,6 +1315,20 @@ fn resolve_relative_server(server_url: &str, origin_url: Option<&Url>) -> String
         || starts_with_ignore_ascii_case(server_url, "https://")
     {
         return server_url.trim_end_matches('/').to_owned();
+    }
+    // Avoid `Url::join` when `server_url` contains `{{var}}` because it percent-encodes braces.
+    if server_url.contains("{{") {
+        let base = origin_url
+            .and_then(url_origin)
+            .unwrap_or_else(|| DEFAULT_FALLBACK_BASE_URL.to_owned());
+        let trimmed = server_url.trim_end_matches('/');
+        if trimmed.is_empty() || trimmed == "/" {
+            return base;
+        }
+        if trimmed.starts_with('/') {
+            return format!("{base}{trimmed}");
+        }
+        return format!("{base}/{trimmed}");
     }
     if let Some(origin) = origin_url
         && let Ok(joined) = origin.join(server_url)
@@ -2929,7 +3190,11 @@ mod tests {
             import_document(&doc, Some(&origin), &OpenApiImportOptions::default()).unwrap();
         assert_eq!(
             imported.collection.requests[0].request.url,
-            "https://api.acme.test/api/v3/nodes"
+            "https://api.acme.test/api/{{env}}/nodes"
+        );
+        assert_eq!(
+            imported.collection.variables,
+            vec![CollectionVariable::enabled("env", "v3")]
         );
         assert_eq!(
             imported.collection.requests[0].request.body,
@@ -2997,7 +3262,14 @@ mod tests {
         let collection = CollectionSummary::new("Orders API");
         let requests = sample_orders_requests(collection.id);
 
-        let exported = export_document(&collection, &[], &requests, OpenApiExportVersion::V31);
+        let exported = export_document(
+            &collection,
+            &[],
+            &requests,
+            &[],
+            false,
+            OpenApiExportVersion::V31,
+        );
         assert_eq!(exported.warnings.len(), 1);
         assert!(exported.warnings[0].contains("Duplicate Get Order"));
         let serialized = serde_json::to_string(&exported.value).unwrap();
@@ -3159,6 +3431,8 @@ mod tests {
                 &collection,
                 &[users.clone(), empty.clone(), auth.clone()],
                 &requests,
+                &[],
+                false,
                 version,
             );
             assert_eq!(

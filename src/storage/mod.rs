@@ -39,6 +39,7 @@ use crate::{
         parse_supported_method,
     },
     response::{ResponseBody, ResponseData, ResponseHeader, ResponseInfo, ResponseTextKind},
+    variables::CollectionVariable,
 };
 
 #[cfg(feature = "storage-profiling")]
@@ -90,7 +91,7 @@ impl rusqlite::ToSql for SqlId {
     }
 }
 
-/// Borrowed batch of folder and request changes committed atomically by
+/// Borrowed batch of folder, request, and variable changes committed atomically by
 /// [`CollectionStore::save_collection`].
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CollectionWrite<'a> {
@@ -104,6 +105,21 @@ pub struct CollectionWrite<'a> {
     pub changed_requests: &'a [CollectionRequest],
     /// Request UUIDs to delete.
     pub deleted_requests: &'a [Uuid],
+    /// Ordered collection variables to replace when `Some`; untouched when `None`.
+    pub variables: Option<&'a [CollectionVariable]>,
+}
+
+/// Consistent point-in-time snapshot of a collection loaded for interchange export.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CollectionExportSnapshot {
+    /// Collection metadata.
+    pub summary: CollectionSummary,
+    /// Ordered single-level folders belonging to the collection.
+    pub folders: Vec<FolderSummary>,
+    /// Ordered requests with full details loaded.
+    pub requests: Vec<CollectionRequest>,
+    /// Ordered collection variables.
+    pub variables: Vec<CollectionVariable>,
 }
 
 /// Transactional SQLite repository owning a single short-lived database connection.
@@ -297,6 +313,32 @@ impl CollectionStore {
             });
         }
         Ok(())
+    }
+
+    /// Lists ordered collection variables for `collection_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] if querying SQLite fails.
+    pub fn list_variables(
+        &self,
+        collection_id: Uuid,
+    ) -> Result<Vec<CollectionVariable>, StorageError> {
+        let mut statement = self.connection.prepare(
+            "SELECT enabled, name, value, secret
+             FROM collection_variables
+             WHERE collection_id = ?1
+             ORDER BY position",
+        )?;
+        let rows = statement.query_map([SqlId::new(collection_id)], |row| {
+            Ok(CollectionVariable {
+                enabled: row.get(0)?,
+                name: row.get(1)?,
+                value: row.get(2)?,
+                secret: row.get(3)?,
+            })
+        })?;
+        rows.map(|row| Ok(row?)).collect()
     }
 
     /// Lists lightweight folder summaries for `collection_id` in display order.
@@ -604,8 +646,8 @@ impl CollectionStore {
     }
 
     /// Loads a consistent, complete snapshot (collection metadata, ordered
-    /// folders, and full requests) for explicit interchange export. Normal
-    /// collection navigation continues to use the lazy list/load methods.
+    /// folders, full requests, and variables) for explicit interchange export.
+    /// Normal collection navigation continues to use the lazy list/load methods.
     ///
     /// # Errors
     ///
@@ -614,14 +656,7 @@ impl CollectionStore {
     pub fn load_collection_for_export(
         &self,
         collection_id: Uuid,
-    ) -> Result<
-        (
-            CollectionSummary,
-            Vec<FolderSummary>,
-            Vec<CollectionRequest>,
-        ),
-        StorageError,
-    > {
+    ) -> Result<CollectionExportSnapshot, StorageError> {
         // A read transaction gives export one point-in-time view even if another
         // Pakpos process writes between the metadata and detail queries.
         // `unchecked_transaction` is needed because these read helpers take
@@ -638,20 +673,22 @@ impl CollectionStore {
                 message: format!("collection {collection_id} was not found"),
             })?;
         let folders = self.list_folders(collection_id)?;
+        let variables = self.list_variables(collection_id)?;
         let summaries = self.list_requests(collection_id)?;
         let requests = summaries
             .into_iter()
             .map(|summary| self.load_request(summary.id))
             .collect::<Result<Vec<_>, _>>()?;
         transaction.commit()?;
-        Ok((
-            CollectionSummary {
+        Ok(CollectionExportSnapshot {
+            summary: CollectionSummary {
                 id: collection_id,
                 name,
             },
             folders,
             requests,
-        ))
+            variables,
+        })
     }
 
     /// Atomically persists collection metadata, folder updates/deletions,
@@ -744,6 +781,10 @@ impl CollectionStore {
                     return Err(StorageError::RequestNotFound(summary.id));
                 }
             }
+        }
+
+        if let Some(variables) = write.variables {
+            replace_variables(&transaction, collection.id, variables)?;
         }
 
         transaction.commit()?;
@@ -1249,6 +1290,38 @@ fn field_position_u32(position: usize) -> Result<u32, StorageError> {
     u32::try_from(position).map_err(|_| StorageError::InvalidData {
         message: "too many request fields to persist".to_owned(),
     })
+}
+
+fn replace_variables(
+    transaction: &Transaction<'_>,
+    collection_id: Uuid,
+    variables: &[CollectionVariable],
+) -> Result<(), StorageError> {
+    let collection_id = SqlId::new(collection_id);
+    transaction.execute(
+        "DELETE FROM collection_variables WHERE collection_id = ?1",
+        [&collection_id],
+    )?;
+    if variables.is_empty() {
+        return Ok(());
+    }
+    let mut insert = transaction.prepare(
+        "INSERT INTO collection_variables
+            (collection_id, position, enabled, name, value, secret)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+    )?;
+    for (position, variable) in variables.iter().enumerate() {
+        let position = field_position_u32(position)?;
+        insert.execute(params![
+            &collection_id,
+            position,
+            variable.enabled,
+            variable.name,
+            variable.value,
+            variable.secret,
+        ])?;
+    }
+    Ok(())
 }
 
 fn replace_key_values(

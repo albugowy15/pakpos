@@ -3,15 +3,16 @@
 //! The importer reads `serde_json::Value` because Pakpos intentionally supports
 //! only a narrow subset of Postman's much larger schema. Top-level folders are
 //! preserved as single-level folders while nested subfolders are flattened into
-//! their top-level ancestor folder, unsupported methods are skipped, unsupported
-//! body modes become empty bodies, and Postman-only scripts, variables,
+//! their top-level ancestor folder, collection-level `"variable"` entries are
+//! preserved as [`CollectionVariable`]s, unsupported methods are skipped,
+//! unsupported body modes become empty bodies, and Postman-only scripts,
 //! authentication, and saved responses are discarded.
 //!
 //! Export performs the inverse supported mapping—emitting folder `item` groups
-//! followed by root requests—and rebases multipart file paths relative to the
-//! destination when possible. Structural checks here keep production
-//! lightweight; the integration suite validates exports against the vendored
-//! official schema.
+//! followed by root requests and optional top-level `"variable"` entries—and
+//! rebases multipart file paths relative to the destination when possible.
+//! Structural checks here keep production lightweight; the integration suite
+//! validates exports against the vendored official schema.
 
 use std::{collections::HashMap, path::Path};
 
@@ -28,9 +29,11 @@ use crate::{
         KeyValue, MultipartField, MultipartValue, Request, RequestBody, parse_supported_method,
         split_url_and_query_params, validate_json,
     },
+    variables::CollectionVariable,
 };
 
-/// A Pakpos collection, its single-level folders, and its ordered requests produced by an importer.
+/// A Pakpos collection, its single-level folders, its variables, and its ordered
+/// requests produced by an importer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImportedCollection {
     /// Collection metadata.
@@ -39,6 +42,17 @@ pub struct ImportedCollection {
     pub folders: Vec<FolderSummary>,
     /// Ordered requests belonging to the collection (either at root or inside a folder).
     pub requests: Vec<CollectionRequest>,
+    /// Collection-level variables extracted during import.
+    pub variables: Vec<CollectionVariable>,
+}
+
+/// Serialized Postman Collection v2.1 JSON output along with secret redaction metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PostmanExportResult {
+    /// Pretty-printed Postman Collection v2.1 JSON document.
+    pub json: String,
+    /// Number of non-empty secret variable values redacted to `""`.
+    pub redacted_secret_count: usize,
 }
 
 /// Errors produced when importing or exporting Postman Collection v2.1 JSON.
@@ -58,6 +72,8 @@ pub(crate) struct PostmanInspection {
     pub folder_count: usize,
     pub request_count: usize,
     pub skipped_method_count: usize,
+    pub variable_count: usize,
+    pub ignored_scoped_variable_count: usize,
 }
 
 /// Converts a Postman v2.1 collection into Pakpos's single-level folder collection model.
@@ -82,18 +98,26 @@ pub fn import_collection(
 
 pub(crate) fn inspect_value(root: &Value) -> Result<PostmanInspection, PostmanError> {
     let (name, items) = parse_postman_header(root)?;
+    let variable_count = import_variables(root).len();
     let mut folder_count = 0usize;
     let mut request_count = 0usize;
     let mut skipped_method_count = 0usize;
+    let mut ignored_scoped_variable_count = 0usize;
     for item in items {
         let Some(item) = item.as_object() else {
             continue;
         };
+        ignored_scoped_variable_count += count_item_variables(item);
         if let Some(request) = item.get("request") {
             count_request_method(request, &mut request_count, &mut skipped_method_count);
         } else if let Some(children) = item.get("item").and_then(Value::as_array) {
             folder_count += 1;
-            count_nested_items(children, &mut request_count, &mut skipped_method_count);
+            count_nested_items(
+                children,
+                &mut request_count,
+                &mut skipped_method_count,
+                &mut ignored_scoped_variable_count,
+            );
         }
     }
     Ok(PostmanInspection {
@@ -101,6 +125,8 @@ pub(crate) fn inspect_value(root: &Value) -> Result<PostmanInspection, PostmanEr
         folder_count,
         request_count,
         skipped_method_count,
+        variable_count,
+        ignored_scoped_variable_count,
     })
 }
 
@@ -120,6 +146,7 @@ pub(crate) fn import_value(
         summary,
         folders: Vec::new(),
         requests: Vec::new(),
+        variables: import_variables(root),
     };
     let mut root_position = 0u32;
     for item in items {
@@ -214,26 +241,92 @@ fn count_nested_items(
     items: &[Value],
     request_count: &mut usize,
     skipped_method_count: &mut usize,
+    ignored_scoped_variable_count: &mut usize,
 ) {
     for item in items {
         let Some(item) = item.as_object() else {
             continue;
         };
+        *ignored_scoped_variable_count += count_item_variables(item);
         if let Some(request) = item.get("request") {
             count_request_method(request, request_count, skipped_method_count);
         } else if let Some(children) = item.get("item").and_then(Value::as_array) {
-            count_nested_items(children, request_count, skipped_method_count);
+            count_nested_items(
+                children,
+                request_count,
+                skipped_method_count,
+                ignored_scoped_variable_count,
+            );
         }
     }
 }
 
-/// Serializes a Pakpos collection, its single-level folders, and its requests as
-/// Postman Collection v2.1 JSON.
+fn count_item_variables(item: &Map<String, Value>) -> usize {
+    item.get("variable")
+        .and_then(Value::as_array)
+        .map_or(0, |vars| {
+            vars.iter().filter(|entry| entry.is_object()).count()
+        })
+}
+
+fn import_variables(root: &Value) -> Vec<CollectionVariable> {
+    let Some(entries) = root
+        .as_object()
+        .and_then(|obj| obj.get("variable"))
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    let mut variables = Vec::new();
+    for entry in entries {
+        let Some(object) = entry.as_object() else {
+            continue;
+        };
+        let raw_name = object
+            .get("key")
+            .and_then(Value::as_str)
+            .filter(|name| !name.trim().is_empty())
+            .or_else(|| {
+                object
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|name| !name.trim().is_empty())
+            });
+        let Some(name) = raw_name.map(str::trim) else {
+            continue;
+        };
+        let value = match object.get("value") {
+            Some(Value::String(text)) => text.clone(),
+            Some(Value::Bool(flag)) => flag.to_string(),
+            Some(Value::Number(num)) => num.to_string(),
+            Some(Value::Null) | None => String::new(),
+            Some(other) => serde_json::to_string(other).unwrap_or_default(),
+        };
+        let enabled = object.get("disabled").and_then(Value::as_bool) != Some(true);
+        let secret = object
+            .get("type")
+            .and_then(Value::as_str)
+            .is_some_and(|kind| kind.eq_ignore_ascii_case("secret"));
+        variables.push(CollectionVariable {
+            enabled,
+            name: name.to_owned(),
+            value,
+            secret,
+        });
+    }
+    variables
+}
+
+/// Serializes a Pakpos collection, its single-level folders, its variables, and
+/// its requests as Postman Collection v2.1 JSON.
 ///
 /// Folders are emitted first in `(position, id)` order as Postman `item` groups,
-/// followed by root requests in `(position, id)` order. Multipart file paths are
-/// rebased relative to `destination_directory` when possible so exported files
-/// remain portable across machines.
+/// followed by root requests in `(position, id)` order. Non-blank variables are
+/// emitted under the top-level `"variable"` array with `"type": "string"` for
+/// strict Postman v2.1 Draft 4 schema compliance; secret values are redacted to
+/// `""` unless `include_secrets` is `true`. Multipart file paths are rebased
+/// relative to `destination_directory` when possible so exported files remain
+/// portable across machines.
 ///
 /// # Errors
 ///
@@ -246,15 +339,17 @@ fn count_nested_items(
 /// use pakpos::{collections::CollectionSummary, postman::export_collection};
 ///
 /// let summary = CollectionSummary::new("Demo");
-/// let json = export_collection(&summary, &[], &[], Path::new(".")).unwrap();
-/// assert!(json.contains("\"name\": \"Demo\""));
+/// let result = export_collection(&summary, &[], &[], &[], false, Path::new(".")).unwrap();
+/// assert!(result.json.contains("\"name\": \"Demo\""));
 /// ```
 pub fn export_collection(
     collection: &CollectionSummary,
     folders: &[FolderSummary],
     requests: &[CollectionRequest],
+    variables: &[CollectionVariable],
+    include_secrets: bool,
     destination_directory: &Path,
-) -> Result<String, PostmanError> {
+) -> Result<PostmanExportResult, PostmanError> {
     let mut sorted_folders: Vec<&FolderSummary> = folders.iter().collect();
     sorted_folders.sort_unstable_by_key(|folder| (folder.position, folder.id));
 
@@ -293,14 +388,49 @@ pub fn export_collection(
         items.push(export_request(request, destination_directory));
     }
 
-    serde_json::to_string_pretty(&json!({
-        "info": {
+    let mut redacted_secret_count = 0usize;
+    let exported_variables: Vec<Value> = variables
+        .iter()
+        .filter(|variable| !variable.is_blank())
+        .map(|variable| {
+            let value = if variable.secret && !include_secrets {
+                if !variable.value.is_empty() {
+                    redacted_secret_count += 1;
+                }
+                ""
+            } else {
+                variable.value.as_str()
+            };
+            let mut object = Map::new();
+            object.insert("key".to_owned(), Value::String(variable.name.clone()));
+            object.insert("value".to_owned(), Value::String(value.to_owned()));
+            object.insert("type".to_owned(), Value::String("string".to_owned()));
+            if !variable.enabled {
+                object.insert("disabled".to_owned(), Value::Bool(true));
+            }
+            Value::Object(object)
+        })
+        .collect();
+
+    let mut root = Map::new();
+    root.insert(
+        "info".to_owned(),
+        json!({
             "name": collection.name,
             "schema": POSTMAN_COLLECTION_SCHEMA,
-        },
-        "item": items,
-    }))
-    .map_err(|error| PostmanError::new(format!("Could not create Postman JSON: {error}")))
+        }),
+    );
+    root.insert("item".to_owned(), Value::Array(items));
+    if !exported_variables.is_empty() {
+        root.insert("variable".to_owned(), Value::Array(exported_variables));
+    }
+
+    let json = serde_json::to_string_pretty(&Value::Object(root))
+        .map_err(|error| PostmanError::new(format!("Could not create Postman JSON: {error}")))?;
+    Ok(PostmanExportResult {
+        json,
+        redacted_secret_count,
+    })
 }
 
 fn is_v21_schema(schema: &str) -> bool {
@@ -856,10 +986,12 @@ mod tests {
             &imported.summary,
             &imported.folders,
             &imported.requests,
+            &imported.variables,
+            true,
             Path::new("/tmp/source"),
         )
         .unwrap();
-        let exported_value: Value = serde_json::from_str(&exported).unwrap();
+        let exported_value: Value = serde_json::from_str(&exported.json).unwrap();
         assert_eq!(exported_value["item"][0]["name"], "Auth");
         assert_eq!(exported_value["item"][0]["item"][0]["name"], "First");
         assert_eq!(exported_value["item"][0]["item"][1]["name"], "Second");
@@ -867,7 +999,7 @@ mod tests {
         assert_eq!(exported_value["item"][1]["item"], json!([]));
         assert_eq!(exported_value["item"][2]["name"], "Third");
 
-        let round_tripped = import_collection(&exported, Path::new("/tmp/source")).unwrap();
+        let round_tripped = import_collection(&exported.json, Path::new("/tmp/source")).unwrap();
         assert_eq!(
             round_tripped
                 .folders
@@ -1036,10 +1168,12 @@ mod tests {
             &imported.summary,
             &imported.folders,
             &imported.requests,
+            &imported.variables,
+            true,
             Path::new("/tmp"),
         )
         .unwrap();
-        let round_trip = import_collection(&exported, Path::new("/tmp")).unwrap();
+        let round_trip = import_collection(&exported.json, Path::new("/tmp")).unwrap();
         assert_eq!(round_trip.requests[0].request, imported.requests[0].request);
         assert_eq!(round_trip.requests[1].request, imported.requests[1].request);
         assert_eq!(round_trip.requests[2].request, imported.requests[2].request);
@@ -1076,9 +1210,16 @@ mod tests {
             }),
         )];
 
-        let exported =
-            export_collection(&collection, &[], &requests, Path::new("/exports")).unwrap();
-        let value: Value = serde_json::from_str(&exported).unwrap();
+        let exported = export_collection(
+            &collection,
+            &[],
+            &requests,
+            &[],
+            false,
+            Path::new("/exports"),
+        )
+        .unwrap();
+        let value: Value = serde_json::from_str(&exported.json).unwrap();
         assert!(value["item"][0].get("item").is_none());
         assert_eq!(
             value["item"][0]["request"]["url"]["raw"],
@@ -1093,7 +1234,7 @@ mod tests {
             "files/avatar.png"
         );
 
-        let imported = import_collection(&exported, Path::new("/exports")).unwrap();
+        let imported = import_collection(&exported.json, Path::new("/exports")).unwrap();
         assert_eq!(imported.requests[0].request, requests[0].request);
     }
 
