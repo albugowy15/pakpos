@@ -1224,7 +1224,7 @@ mod tests {
     use std::{fs, path::PathBuf, time::Duration};
 
     use gpui_kit::{
-        Bounds, ScrollDelta, TestAppContext, WindowBounds, WindowOptions, point, px, size,
+        ScrollDelta, TestAppContext, point, px, size,
         test::{TestAppContextExt as _, TestWindowExt as _},
     };
     use pakpos::{
@@ -1318,23 +1318,18 @@ mod tests {
         }
 
         let window_height = px(240.);
-        let (window, store) = cx.update(|cx| {
+        let store = cx.update(|cx| {
             gpui_kit::init(cx);
-            let bounds = Bounds::centered(None, size(px(300.), window_height), cx);
-            let options = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                ..Default::default()
-            };
-            let store = cx.new(|_| WorkspaceStore::new(StoreTarget::Path(db_path.clone())));
-            let store_for_view = store.clone();
-            let (window, _sidebar) = gpui_kit::open_window(options, cx, |window, cx| {
-                window.activate_window();
+            cx.new(|_| WorkspaceStore::new(StoreTarget::Path(db_path.clone())))
+        });
+        let store_for_view = store.clone();
+        let (window, _sidebar) =
+            crate::views::open_test_window(cx, size(px(300.), window_height), |window, cx| {
                 let focus = cx.focus_handle();
                 cx.new(|cx| SidebarView::new(store_for_view, focus, window, cx))
-            })
-            .expect("open headless sidebar window");
+            });
+        cx.update(|cx| {
             store.update(cx, WorkspaceStore::refresh_collections);
-            (window, store)
         });
 
         cx.wait_for(window, Duration::from_secs(5), {

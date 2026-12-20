@@ -33,6 +33,7 @@ pub(crate) fn format_html(text: &str) -> Option<String> {
             Token::EndTag(tag) => tag.span,
             Token::Comment(comment) => comment.span,
             Token::Doctype(doctype) => doctype.span,
+            Token::ProcessingInstruction(pi) => pi.span,
             Token::String(_) | Token::Error(_) => continue,
         };
         let gap = text.get(cursor..span.start)?;
@@ -84,7 +85,7 @@ pub(crate) fn format_html(text: &str) -> Option<String> {
                 }
                 output.push_str(raw);
             }
-            Token::Comment(_) | Token::Doctype(_) => {
+            Token::Comment(_) | Token::Doctype(_) | Token::ProcessingInstruction(_) => {
                 if !preserve && elements.last().is_none_or(|parent| !parent.inline_content) {
                     new_line(&mut output, elements.len());
                     if let Some(parent) = elements.last_mut() {
@@ -285,6 +286,15 @@ mod tests {
         let nested = format_html("<ul><li>outer<ul><li>inner</ul><li>next</ul>").unwrap();
         assert!(nested.contains("\n      <li>inner"));
         assert!(nested.contains("\n  <li>next"));
+    }
+
+    #[test]
+    fn formats_processing_instructions_preserving_raw_span() {
+        let source = r#"<?xml version="1.0"?><html><body><p>hi</p></body></html>"#;
+        let expected =
+            "<?xml version=\"1.0\"?>\n<html>\n  <body>\n    <p>hi</p>\n  </body>\n</html>";
+        assert_eq!(format_html(source).unwrap(), expected);
+        assert!(format_html(expected).is_none());
     }
 
     #[test]

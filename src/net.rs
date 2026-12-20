@@ -13,7 +13,6 @@
 
 use std::{
     path::PathBuf,
-    sync::Once,
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -113,19 +112,11 @@ pub async fn execute_with_download_directory(
     }
 }
 
-fn ensure_tls_crypto_provider() {
-    static INIT: Once = Once::new();
-    INIT.call_once(|| {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-    });
-}
-
 async fn execute_inner(
     request: Request,
     download_directory: Result<PathBuf, DownloadDirectoryError>,
 ) -> Result<ResponseData, RequestError> {
     let request = request.validated()?;
-    ensure_tls_crypto_provider();
     let client = Client::builder()
         .user_agent(DEFAULT_USER_AGENT)
         // Redirects are presented to the user as received. Following them would
@@ -433,7 +424,6 @@ async fn fetch_spec_text_inner(
         ));
     }
 
-    ensure_tls_crypto_provider();
     let client = Client::builder()
         .user_agent(DEFAULT_USER_AGENT)
         .redirect(Policy::custom(|attempt| {
@@ -873,13 +863,11 @@ mod tests {
     }
 
     #[test]
-    fn installs_ring_rustls_crypto_provider_for_reqwest_clients() {
-        ensure_tls_crypto_provider();
-        assert!(rustls::crypto::CryptoProvider::get_default().is_some());
+    fn builds_reqwest_client_with_default_rustls_provider() {
         Client::builder()
             .redirect(Policy::none())
             .build()
-            .expect("reqwest client should build with the installed ring provider");
+            .expect("reqwest client should build with the default rustls provider");
     }
 
     #[tokio::test]

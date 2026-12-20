@@ -161,3 +161,19 @@ pub(crate) fn response_language_for_content_type(content_type: Option<&str>) -> 
 pub(crate) fn matches_request_search(request_name: &str, applied_search: &str) -> bool {
     applied_search.is_empty() || request_name.to_lowercase().contains(applied_search)
 }
+
+#[cfg(test)]
+pub(crate) fn open_test_window<V: gpui_kit::Render>(
+    cx: &mut gpui_kit::TestAppContext,
+    window_size: gpui_kit::Size<gpui_kit::Pixels>,
+    build: impl FnOnce(&mut gpui_kit::Window, &mut gpui_kit::App) -> gpui_kit::Entity<V>,
+) -> (gpui_kit::AnyWindowHandle, gpui_kit::Entity<V>) {
+    let mut content = None;
+    let window = cx.open_window(window_size, |window, cx| {
+        window.activate_window();
+        let view = build(window, cx);
+        content = Some(view.clone());
+        gpui_kit::base::Root::new(view, window, cx)
+    });
+    (window.into(), content.expect("the window ran its builder"))
+}

@@ -18,8 +18,7 @@ use std::{
 };
 
 use gpui_kit::{
-    Action as _, AnyWindowHandle, AppContext as _, Bounds, Entity, Focusable as _, Role,
-    TestAppContext, WindowBounds, WindowOptions,
+    Action as _, AnyWindowHandle, AppContext as _, Entity, Focusable as _, Role, TestAppContext,
     component::{
         ActiveTheme as _, Theme, WindowExt as _,
         input::{EditorState, FoldRange, Position, Redo, RopeExt as _, Search, Undo},
@@ -96,21 +95,15 @@ fn open_test_workspace_with_seed(
     }
     let target = StoreTarget::Path(db_path.clone());
 
-    let (window, workspace) = cx.update(|cx| {
+    cx.update(|cx| {
         gpui_kit::init(cx);
         register_keybindings(cx);
-        let bounds = Bounds::centered(None, size(px(1000.), px(700.)), cx);
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            ..Default::default()
-        };
-        gpui_kit::open_window(options, cx, |window, cx| {
-            window.activate_window();
+    });
+    let (window, workspace) =
+        super::open_test_window(cx, size(px(1000.), px(700.)), |window, cx| {
             let store = cx.new(|_| WorkspaceStore::new(target));
             cx.new(|cx| WorkspaceView::new(store, window, cx))
-        })
-        .expect("open headless test window")
-    });
+        });
 
     cx.run_until_parked();
     (dir, db_path, window, workspace)
@@ -2849,11 +2842,16 @@ async fn workspace_export_dialog_switches_formats_encodings_and_filename_preview
         );
 
         // OpenAPI 3.1 allows YAML and updates suggested filename (clicked via RadioGroup).
-        window.within("export-format-group").click(1usize, cx);
+        window
+            .within("export-format-group")
+            .click("export-format-openapi-31", cx);
         window.render_frame(cx);
         assert_eq!(dialog_view.read(cx).format(), ExportFormat::OpenApi31);
         assert_eq!(
-            window.within("export-format-group").find(1usize).checked(),
+            window
+                .within("export-format-group")
+                .find("export-format-openapi-31")
+                .checked(),
             Some(true)
         );
         window.within("export-encoding-tabs").click(1usize, cx);
@@ -2868,7 +2866,9 @@ async fn workspace_export_dialog_switches_formats_encodings_and_filename_preview
         );
 
         // OpenAPI 3.0 JSON updates filename cleanly.
-        window.within("export-format-group").click(2usize, cx);
+        window
+            .within("export-format-group")
+            .click("export-format-openapi-30", cx);
         window.render_frame(cx);
         assert_eq!(dialog_view.read(cx).format(), ExportFormat::OpenApi30);
         window.within("export-encoding-tabs").click(0usize, cx);
@@ -2881,7 +2881,9 @@ async fn workspace_export_dialog_switches_formats_encodings_and_filename_preview
         // Switching back to Postman from OpenAPI YAML resets encoding to JSON.
         window.within("export-encoding-tabs").click(1usize, cx);
         window.render_frame(cx);
-        window.within("export-format-group").click(0usize, cx);
+        window
+            .within("export-format-group")
+            .click("export-format-postman-v21", cx);
         window.render_frame(cx);
         assert_eq!(dialog_view.read(cx).format(), ExportFormat::PostmanV21);
         assert_eq!(

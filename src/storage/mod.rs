@@ -84,10 +84,8 @@ impl SqlId {
 }
 
 impl rusqlite::ToSql for SqlId {
-    fn to_sql(&self) -> rusqlite::Result<rusqlite::types::ToSqlOutput<'_>> {
-        Ok(rusqlite::types::ToSqlOutput::Borrowed(
-            rusqlite::types::ValueRef::Text(&self.0),
-        ))
+    fn to_sql(&self, a: rusqlite::types::Assign<'_>) -> rusqlite::Result<()> {
+        ValueRef::Text(&self.0).to_sql(a)
     }
 }
 
@@ -226,20 +224,26 @@ impl CollectionStore {
         &mut self,
         operation: impl FnOnce(&mut Self) -> Result<T, StorageError>,
     ) -> Result<StorageProfile<T>, StorageError> {
-        PROFILED_STATEMENTS.with(|count| count.set(Some(0)));
         self.connection.trace_v2(
             TraceEventCodes::SQLITE_TRACE_STMT,
             Some(count_profiled_statement),
-        );
+        )?;
+        PROFILED_STATEMENTS.with(|count| count.set(Some(0)));
 
         let result = operation(self);
 
-        self.connection.trace_v2(TraceEventCodes::empty(), None);
+        let clear_result = self
+            .connection
+            .trace_v2(TraceEventCodes::empty(), None::<fn(TraceEvent<'_>)>);
         let statement_count = PROFILED_STATEMENTS.with(|count| count.take().unwrap_or_default());
-        result.map(|value| StorageProfile {
-            value,
-            statement_count,
-        })
+        match (result, clear_result) {
+            (Ok(value), Ok(())) => Ok(StorageProfile {
+                value,
+                statement_count,
+            }),
+            (Err(error), _) => Err(error),
+            (Ok(_), Err(error)) => Err(error.into()),
+        }
     }
 
     /// Lists all saved collections sorted case-insensitively by name.

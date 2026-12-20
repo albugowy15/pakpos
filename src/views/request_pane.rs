@@ -1875,31 +1875,22 @@ impl Render for RequestPaneView {
 #[cfg(test)]
 mod tests {
     use gpui_kit::{
-        AnyWindowHandle, Bounds, ElementId, ScrollDelta, TestAppContext, WindowBounds,
-        WindowOptions, point, px, size, test::TestWindowExt as _,
+        AnyWindowHandle, Bounds, ElementId, ScrollDelta, TestAppContext, point, px, size,
+        test::TestWindowExt as _,
     };
 
     use super::*;
     use crate::store::StoreTarget;
 
     fn open_request_pane(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<RequestPaneView>) {
-        cx.update(|cx| {
-            gpui_kit::init(cx);
-            let bounds = Bounds::centered(None, size(px(800.), px(600.)), cx);
-            let options = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                ..Default::default()
-            };
-            gpui_kit::open_window(options, cx, |window, cx| {
-                window.activate_window();
-                let store = cx.new(|_| {
-                    WorkspaceStore::new(StoreTarget::Path(PathBuf::from(
-                        "pakpos-request-pane-test.sqlite3",
-                    )))
-                });
-                cx.new(|cx| RequestPaneView::new(store, window, cx))
-            })
-            .expect("open headless request pane window")
+        cx.update(gpui_kit::init);
+        crate::views::open_test_window(cx, size(px(800.), px(600.)), |window, cx| {
+            let store = cx.new(|_| {
+                WorkspaceStore::new(StoreTarget::Path(PathBuf::from(
+                    "pakpos-request-pane-test.sqlite3",
+                )))
+            });
+            cx.new(|cx| RequestPaneView::new(store, window, cx))
         })
     }
 

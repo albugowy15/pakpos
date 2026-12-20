@@ -75,16 +75,19 @@ fn main() {
             ..TitleBar::window_options()
         };
 
-        if let Err(error) = gpui_kit::open_window(options, cx, |window, cx| {
+        let open_task = gpui_kit::open_window(options, cx, |window, cx| {
             Theme::sync_system_appearance(Some(window), cx);
             let store = cx.new(|_| store::WorkspaceStore::new(store::StoreTarget::Default));
             cx.new(|cx| views::WorkspaceView::new(store, window, cx))
-        }) {
-            eprintln!("Failed to open Pakpos window: {error}");
-            cx.quit();
-            return;
-        }
-
-        cx.activate(true);
+        });
+        cx.spawn(async move |cx| {
+            if let Err(error) = open_task.await {
+                eprintln!("Failed to open Pakpos window: {error}");
+                cx.update(|cx| cx.quit());
+                return;
+            }
+            cx.update(|cx| cx.activate(true));
+        })
+        .detach();
     });
 }

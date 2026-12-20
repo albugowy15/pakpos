@@ -763,8 +763,7 @@ mod tests {
     use std::{fs, path::PathBuf, time::Duration};
 
     use gpui_kit::{
-        Anchor, AnyWindowHandle, AppContext as _, Bounds, Entity, Role, TestAppContext,
-        WindowBounds, WindowOptions,
+        Anchor, AnyWindowHandle, AppContext as _, Entity, Role, TestAppContext,
         component::{ActiveTheme as _, Theme, ThemeMode, WindowExt as _},
         point, px, size,
         test::{TestQueryExt as _, TestWindowExt as _},
@@ -782,7 +781,7 @@ mod tests {
     };
     use crate::{
         store::{StoreTarget, WorkspaceStore},
-        views::{push_toast, register_keybindings},
+        views::{open_test_window, push_toast, register_keybindings},
     };
 
     struct TempDir(PathBuf);
@@ -821,20 +820,13 @@ mod tests {
         }
         let target = StoreTarget::Path(db_path);
 
-        let (window, workspace) = cx.update(|cx| {
+        cx.update(|cx| {
             gpui_kit::init(cx);
             register_keybindings(cx);
-            let bounds = Bounds::centered(None, size(width, height), cx);
-            let options = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                ..Default::default()
-            };
-            gpui_kit::open_window(options, cx, |window, cx| {
-                window.activate_window();
-                let store = cx.new(|_| WorkspaceStore::new(target));
-                cx.new(|cx| WorkspaceView::new(store, window, cx))
-            })
-            .expect("open headless test window")
+        });
+        let (window, workspace) = open_test_window(cx, size(width, height), |window, cx| {
+            let store = cx.new(|_| WorkspaceStore::new(target));
+            cx.new(|cx| WorkspaceView::new(store, window, cx))
         });
 
         cx.run_until_parked();
