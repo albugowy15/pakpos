@@ -5431,7 +5431,7 @@ dependencies = [
 
 [[package]]
 name = "pakpos"
-version = "0.5.5"
+version = "0.6.0"
 dependencies = [
  "chrono",
  "gpui-kit",
