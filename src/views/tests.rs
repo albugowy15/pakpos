@@ -21,7 +21,7 @@ use gpui_kit::{
     Action as _, AnyWindowHandle, AppContext as _, Bounds, Entity, Focusable as _, Role,
     TestAppContext, WindowBounds, WindowOptions,
     component::{
-        Theme, WindowExt as _,
+        ActiveTheme as _, Theme, WindowExt as _,
         input::{EditorState, FoldRange, Position, Redo, RopeExt as _, Search, Undo},
     },
     px, size,
@@ -42,7 +42,7 @@ use super::{
     matches_request_search, register_keybindings,
     request_pane::{RequestPaneEvent, RequestPaneView},
     response_language_for_content_type, response_mime_type,
-    response_pane::ResponsePaneView,
+    response_pane::{ResponsePaneView, response_status_color},
     sidebar::{folder_row_id, request_row_id},
 };
 use crate::store::{
@@ -5880,4 +5880,141 @@ async fn export_dialog_shows_include_secrets_checkbox_only_when_secrets_exist(
         window.close_dialog(cx);
     })
     .expect("secret checkbox visible when secret variables exist");
+}
+
+#[gpui_kit::test]
+fn response_status_color_maps_http_classes_to_theme_tokens(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(|cx| {
+        let theme = cx.theme();
+        let expected_muted = theme.muted_foreground;
+        let expected_success = theme.success;
+        let expected_warning = theme.warning;
+        let expected_danger = theme.danger;
+
+        for code in [0, 100, 101, 199, 600, 999] {
+            assert_eq!(
+                response_status_color(code, cx),
+                expected_muted,
+                "status {code} should use muted_foreground"
+            );
+        }
+        for code in [200, 204, 299] {
+            assert_eq!(
+                response_status_color(code, cx),
+                expected_success,
+                "status {code} should use success"
+            );
+        }
+        for code in [300, 301, 304, 399] {
+            assert_eq!(
+                response_status_color(code, cx),
+                expected_warning,
+                "status {code} should use warning"
+            );
+        }
+        for code in [400, 404, 499, 500, 503, 599] {
+            assert_eq!(
+                response_status_color(code, cx),
+                expected_danger,
+                "status {code} should use danger"
+            );
+        }
+    });
+}
+
+#[gpui_kit::test]
+async fn response_pane_colors_status_for_2xx_3xx_4xx_and_5xx(cx: &mut TestAppContext) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind status test server");
+    let addr = listener.local_addr().expect("status test server addr");
+    let server = thread::spawn(move || {
+        let responses = [
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+            "HTTP/1.1 304 Not Modified\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: 7\r\nConnection: close\r\n\r\nmissing",
+            "HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/plain\r\nContent-Length: 4\r\nConnection: close\r\n\r\nboom",
+        ];
+        for raw_response in responses {
+            let (mut stream, _) = listener.accept().expect("accept request");
+            let mut buffer = [0_u8; 4096];
+            let _ = stream.read(&mut buffer).expect("read request");
+            stream
+                .write_all(raw_response.as_bytes())
+                .expect("write response");
+            stream.flush().expect("flush response");
+        }
+    });
+
+    let (_dir, _db_path, window, workspace) = open_test_workspace(cx);
+    let store = workspace.read_with(cx, |view, _| view.store().clone());
+    let response_pane = workspace.read_with(cx, |view, _| view.response_pane().clone());
+
+    cx.wait_for(window, Duration::from_secs(5), {
+        let store = store.clone();
+        move |_, cx| {
+            let s = store.read(cx);
+            s.active_collection_name() == Some("Personal") && !s.is_collection_busy()
+        }
+    })
+    .await;
+
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("response-summary").is_none());
+        assert!(window.try_find("response-status").is_none());
+        assert!(response_pane.read(cx).status_color(cx).is_none());
+    })
+    .expect("no status badge before first request");
+
+    let cases = [
+        (200_u16, "200 OK"),
+        (304_u16, "304 Not Modified"),
+        (404_u16, "404 Not Found"),
+        (500_u16, "500 Internal Server Error"),
+    ];
+
+    for (expected_status, expected_label) in cases {
+        let request = Request {
+            method: Method::GET,
+            url: format!("http://{addr}/status/{expected_status}"),
+            params: Vec::new(),
+            headers: Vec::new(),
+            body: RequestBody::None,
+        };
+        cx.update(|cx| {
+            store.update(cx, |store, cx| store.send_request(request, cx));
+        });
+
+        wait_for_real(cx, window, Duration::from_secs(5), {
+            let store = store.clone();
+            move |_, cx| {
+                let s = store.read(cx);
+                !s.is_request_running()
+                    && s.active_response()
+                        .is_some_and(|r| r.status == expected_status)
+            }
+        });
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("response-summary").is_some());
+            assert!(window.try_find("response-status").is_some());
+            let theme = cx.theme();
+            let expected_color = match expected_status {
+                200..=299 => theme.success,
+                300..=399 => theme.warning,
+                400..=599 => theme.danger,
+                _ => theme.muted_foreground,
+            };
+            let pane = response_pane.read(cx);
+            assert_eq!(pane.status_color(cx), Some(expected_color));
+            assert!(
+                pane.metadata()
+                    .is_some_and(|summary| summary.contains(expected_label))
+            );
+        })
+        .expect("verify status color and summary");
+    }
+
+    server.join().expect("status test server exited cleanly");
 }

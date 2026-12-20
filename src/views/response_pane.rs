@@ -7,7 +7,7 @@ use std::ops::Range;
 
 use gpui_kit::{
     AnyElement, App, AppContext as _, ClickEvent, ClipboardItem, Context, ElementId, Entity,
-    FocusHandle, Focusable, InteractiveElement as _, IntoElement, ParentElement as _, Render,
+    FocusHandle, Focusable, Hsla, InteractiveElement as _, IntoElement, ParentElement as _, Render,
     RenderOnce, SharedString, Styled as _, Subscription, Window,
     base::{StyledExt as _, TestSupportExt as _},
     component::{
@@ -261,12 +261,41 @@ impl Default for HeaderSectionsExpanded {
     }
 }
 
+pub(crate) fn response_status_color(status: u16, cx: &App) -> Hsla {
+    let theme = cx.theme();
+    match status {
+        200..=299 => theme.success,
+        300..=399 => theme.warning,
+        400..=599 => theme.danger,
+        _ => theme.muted_foreground,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ResponseMetadata {
+    status: u16,
+    status_label: SharedString,
+    elapsed: SharedString,
+    body_size: SharedString,
+}
+
+impl ResponseMetadata {
+    fn from_response(response: &ResponseData) -> Self {
+        Self {
+            status: response.status,
+            status_label: SharedString::from(response.status_label()),
+            elapsed: SharedString::from(response.elapsed_label()),
+            body_size: SharedString::from(response.body_size_label()),
+        }
+    }
+}
+
 pub(crate) struct ResponsePaneView {
     store: Entity<WorkspaceStore>,
     focus_handle: FocusHandle,
     active_tab: ResponseTab,
     is_loading: bool,
-    metadata: Option<SharedString>,
+    metadata: Option<ResponseMetadata>,
     body_editor: Entity<EditorState>,
     body_folds: FoldSync,
     headers_snapshot: Option<HeadersSnapshot>,
@@ -357,7 +386,7 @@ impl ResponsePaneView {
             let store = self.store.read(cx);
             let snapshot = store.active_response().map(|response| {
                 (
-                    SharedString::from(response.summary()),
+                    ResponseMetadata::from_response(response),
                     response_language_for_content_type(response.content_type()),
                     response.display_body().into_owned(),
                     HeadersSnapshot::from_response(response),
@@ -776,8 +805,20 @@ impl ResponsePaneView {
     }
 
     #[cfg(test)]
-    pub(crate) fn metadata(&self) -> Option<&str> {
-        self.metadata.as_deref()
+    pub(crate) fn metadata(&self) -> Option<String> {
+        self.metadata.as_ref().map(|metadata| {
+            format!(
+                "{}  •  {}  •  {}",
+                metadata.status_label, metadata.elapsed, metadata.body_size
+            )
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn status_color(&self, cx: &App) -> Option<Hsla> {
+        self.metadata
+            .as_ref()
+            .map(|metadata| response_status_color(metadata.status, cx))
     }
 
     #[cfg(test)]
@@ -893,14 +934,31 @@ impl ResponsePaneView {
                         h_flex()
                             .items_center()
                             .gap_2()
-                            .when_some(metadata, |this, summary| {
+                            .when_some(metadata, |this, metadata| {
+                                let status_color = response_status_color(metadata.status, cx);
                                 this.child(
-                                    div()
+                                    h_flex()
+                                        .id("response-summary")
+                                        .items_center()
+                                        .gap_1p5()
                                         .pr_1()
                                         .font_family(mono_font)
                                         .text_xs()
-                                        .text_color(muted_fg)
-                                        .child(summary),
+                                        .test_support()
+                                        .child(
+                                            div()
+                                                .id("response-status")
+                                                .font_medium()
+                                                .text_color(status_color)
+                                                .test_support()
+                                                .child(metadata.status_label),
+                                        )
+                                        .child(div().text_color(muted_fg).child("•"))
+                                        .child(div().text_color(muted_fg).child(metadata.elapsed))
+                                        .child(div().text_color(muted_fg).child("•"))
+                                        .child(
+                                            div().text_color(muted_fg).child(metadata.body_size),
+                                        ),
                                 )
                             })
                             .child(

@@ -159,19 +159,36 @@ impl ResponseData {
         )
     }
 
-    /// Formats the compact status, elapsed time, and size summary badge string.
+    /// Formats the HTTP status code and optional reason phrase (e.g. `200 OK` or `204`).
     #[must_use]
-    pub fn summary(&self) -> String {
-        let status = if self.reason.trim().is_empty() {
+    pub fn status_label(&self) -> String {
+        if self.reason.trim().is_empty() {
             self.status.to_string()
         } else {
             format!("{} {}", self.status, self.reason)
-        };
+        }
+    }
+
+    /// Formats the exchange duration for display (e.g. `12 ms`, `1.4 s`).
+    #[must_use]
+    pub fn elapsed_label(&self) -> String {
+        format_elapsed(self.elapsed)
+    }
+
+    /// Formats the total wire body size for display (e.g. `0 B`, `1.5 KB`).
+    #[must_use]
+    pub fn body_size_label(&self) -> String {
+        format_byte_count(self.body_size)
+    }
+
+    /// Formats the compact status, elapsed time, and size summary badge string.
+    #[must_use]
+    pub fn summary(&self) -> String {
         format!(
             "{}  •  {}  •  {}",
-            status,
-            format_elapsed(self.elapsed),
-            format_byte_count(self.body_size)
+            self.status_label(),
+            self.elapsed_label(),
+            self.body_size_label(),
         )
     }
 
@@ -1719,5 +1736,35 @@ mod tests {
         };
         assert!(empty.info.is_empty());
         assert_eq!(empty.display_headers_summary(), "");
+    }
+
+    #[test]
+    fn formats_status_elapsed_body_size_and_summary_labels() {
+        let response = ResponseData {
+            status: 201,
+            reason: "Created".to_owned(),
+            elapsed: std::time::Duration::from_millis(1250),
+            body_size: 2048,
+            info: ResponseInfo::default(),
+            request_headers: Vec::new(),
+            headers: Vec::new(),
+            body: ResponseBody::Empty,
+        };
+        assert_eq!(response.status_label(), "201 Created");
+        assert_eq!(response.elapsed_label(), "1.2 s");
+        assert_eq!(response.body_size_label(), "2.0 KB");
+        assert_eq!(response.summary(), "201 Created  •  1.2 s  •  2.0 KB");
+
+        let without_reason = ResponseData {
+            status: 204,
+            reason: "   ".to_owned(),
+            elapsed: std::time::Duration::from_millis(42),
+            body_size: 0,
+            ..response
+        };
+        assert_eq!(without_reason.status_label(), "204");
+        assert_eq!(without_reason.elapsed_label(), "42 ms");
+        assert_eq!(without_reason.body_size_label(), "0 B");
+        assert_eq!(without_reason.summary(), "204  •  42 ms  •  0 B");
     }
 }
