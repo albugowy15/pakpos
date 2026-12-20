@@ -29,20 +29,18 @@
 #![deny(missing_docs)]
 #![deny(rustdoc::broken_intra_doc_links)]
 
-pub mod body_format;
-pub mod collections;
 pub mod config;
-pub mod curl;
-mod html_format;
+mod domain;
+mod format;
+mod http;
 pub mod interchange;
-pub mod models;
-pub mod net;
-pub mod openapi;
-pub mod postman;
-pub mod response;
-pub mod session;
 pub mod storage;
-pub mod variables;
+
+pub use domain::{collections, models, session, variables};
+pub use format::body as body_format;
+use format::html as html_format;
+pub use http::{net, response};
+pub use interchange::{curl, openapi, postman};
 
 #[cfg(test)]
 mod error_tests {

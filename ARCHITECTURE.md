@@ -166,40 +166,69 @@ Declares the two GPUI binary modules:
 │   └── storage_performance.rs        opt-in storage profiling harness (`--features storage-profiling`)
 ├── src/
 │   ├── main.rs                       GPUI Wayland application entry point and PakposAssets
-│   ├── lib.rs                        public headless library module surface
+│   ├── lib.rs                        public headless library module surface (re-exports grouped submodules)
 │   ├── config.rs                     shared compile-time defaults and constants
-│   ├── models.rs                     HTTP request domain model and validation
-│   ├── collections.rs                persisted collection domain types
-│   ├── session.rs                    CollectionSession aggregate (lazy load, dirty tracking, Arc sharing)
-│   ├── body_format.rs                lossless JSON/XML request body formatter
-│   ├── html_format.rs                single-line HTML response indenter
-│   ├── net.rs                        Reqwest HTTP execution adapter
-│   ├── response.rs                   response classification, decoding, downloads
+│   ├── domain/
+│   │   ├── mod.rs                    domain module declarations
+│   │   ├── models.rs                 HTTP request domain model, validation, shared media/header helpers
+│   │   ├── collections.rs            persisted collection domain types and `sort_key`
+│   │   ├── session.rs                CollectionSession aggregate (lazy load, dirty tracking, Arc sharing)
+│   │   └── variables.rs              collection variable model, placeholder scanner, resolver & editor helpers
+│   ├── format/
+│   │   ├── mod.rs                    formatter module declarations
+│   │   ├── body.rs                   lossless JSON/XML request body formatter (re-exported as `body_format`)
+│   │   └── html.rs                   private single-line HTML response indenter
+│   ├── http/
+│   │   ├── mod.rs                    HTTP module declarations
+│   │   ├── net.rs                    Reqwest HTTP execution adapter and spec URL fetcher
+│   │   └── response.rs               response classification, decoding, downloads
 │   ├── storage/
 │   │   ├── mod.rs                    public transactional SQLite CollectionStore
 │   │   ├── schema.rs                 schema initialization and pragmas
 │   │   ├── error.rs                  storage error types
 │   │   └── tests.rs                  isolated temporary-SQLite persistence tests
-│   ├── curl.rs                       cURL import/export conversion
-│   ├── postman.rs                    Postman v2.1 import/export conversion
-│   ├── openapi.rs                    Swagger 2.0 & OpenAPI 3.0/3.1 import and OpenAPI 3.0/3.1 export
-│   ├── interchange.rs                JSON/YAML parsing, format auto-detection, preview & unified dispatch
-│   ├── variables.rs                  collection variable model, placeholder scanner, resolver & editor helpers
-│   ├── store.rs                      WorkspaceStore GPUI model entity and async workflows
-│   └── views/
-│       ├── mod.rs                    actions, keybindings, toasts, MIME->syntect language mapping
-│       ├── workspace.rs              WorkspaceView root layout, rem-scaled splits, focus recovery, shortcuts, theme sync, close flush
-│       ├── header.rs                 HeaderBarView (TitleBar, collection menu, picker, Variables button, layout toggle)
-│       ├── sidebar.rs                SidebarView (search, +/⋮ menus, virtualized Tree, drag-and-drop, shortcuts, context menus)
-│       ├── request_pane.rs           RequestPaneView (method, URL + preview, Send/Cancel, variable popover, params, headers, 6 body modes)
-│       ├── response_pane.rs          ResponsePaneView (Response/Headers tabs, loading state, summary, search, copy, editors, collapsibles)
-│       ├── variable_editor.rs        inline variable tokens, completion delegates/provider, Body decorations & VariableHoverCard
-│       ├── variables_sheet.rs        right-hand resizable VariablesSheetView for managing collection variables
-│       ├── folding.rs                language-aware FoldRange extraction, FoldSync, fold actions & context menus
-│       ├── dialogs.rs                modal dialog launchers, AlertDialog, and XDG Desktop Portal file pickers
-│       ├── import_dialog.rs          unified ImportCollectionDialogView (File/URL/Paste + live spec preview)
-│       ├── export_dialog.rs          unified ExportCollectionDialogView (Postman/OpenAPI format & JSON/YAML)
-│       └── tests.rs                  helper unit tests and headless #[gpui_kit::test] UI tests
+│   ├── interchange/
+│   │   ├── mod.rs                    JSON/YAML parsing, format auto-detection, preview & unified dispatch
+│   │   ├── curl.rs                   cURL import/export conversion
+│   │   ├── postman.rs                Postman v2.1 import/export conversion
+│   │   └── openapi/
+│   │       ├── mod.rs                public Swagger 2.0 / OpenAPI 3.0 & 3.1 API and document header parsing
+│   │       ├── schema.rs             local `$ref` resolution, schema sample synthesis, body extraction
+│   │       ├── import.rs             Swagger/OpenAPI import, tag folders, servers, security, media types
+│   │       ├── export.rs             OpenAPI 3.0/3.1 export, parameter/schema builders
+│   │       └── tests.rs              OpenAPI/Swagger unit tests
+│   └── app/
+│       ├── mod.rs                    shared binary helpers (`CancelSignal`, Tokio worker, counts, `TestTempDir`)
+│       ├── store/
+│       │   ├── mod.rs                WorkspaceStore GPUI model entity and serialized SQLite workflows
+│       │   ├── transfer.rs           HTTP send/cancel worker, cURL & spec import/export, atomic writes
+│       │   └── tests.rs              WorkspaceStore unit tests
+│       └── views/
+│           ├── mod.rs                actions, keybindings, toasts, menu/box helpers, MIME->syntect mapping
+│           ├── workspace.rs          WorkspaceView root layout, rem-scaled splits, focus, shortcuts, close flush
+│           ├── header.rs             HeaderBarView (TitleBar, collection menu, picker, Variables button, layout)
+│           ├── sidebar.rs            SidebarView (search, +/⋮ menus, virtualized Tree, drag-and-drop, menus)
+│           ├── response_pane.rs      ResponsePaneView (Response/Headers tabs, loading, summary, search, copy)
+│           ├── request/
+│           │   ├── mod.rs            RequestPaneView (method, URL, Send/Cancel, popover, params/headers/body)
+│           │   ├── rows.rs           KeyValueRow, KeyValueList, MultipartRow, scrollable row container
+│           │   └── tests.rs          RequestPaneView unit and layout tests
+│           ├── editor/
+│           │   ├── mod.rs            shared editor module declarations
+│           │   ├── folding.rs        language-aware FoldRange extraction, FoldSync, actions & context menus
+│           │   └── variables.rs      inline variable tokens, completion delegate, Body decorations & hover card
+│           ├── dialogs/
+│           │   ├── mod.rs            modal dialog launchers, AlertDialog, XDG Desktop Portal file pickers
+│           │   ├── import.rs         unified ImportCollectionDialogView (File/URL/Paste + live spec preview)
+│           │   ├── export.rs         unified ExportCollectionDialogView (Postman/OpenAPI format & JSON/YAML)
+│           │   └── variables_sheet.rs right-hand resizable VariablesSheetView for collection variables
+│           └── tests/
+│               ├── mod.rs            shared workspace harness, `wait_idle`, `wait_for_real`, helper unit tests
+│               ├── workspace.rs      workspace CRUD, shortcuts, dialogs, layout, focus, close flush, HTTP send
+│               ├── sidebar.rs        sidebar search, folders, drag-and-drop, virtualization, keyboard shortcuts
+│               ├── request_response.rs request rows/formatting/folding, response viewer/headers/status colors
+│               ├── interchange.rs    cURL, Postman, OpenAPI/Swagger import/export dialog & store flows
+│               └── variables.rs      variables sheet, tokens, popover, hover card, wire resolution, secrets
 ├── tests/
 │   ├── allocation_regressions.rs     allocation-count regression test
 │   ├── postman_interoperability.rs   Postman fixture/schema/wire interoperability tests

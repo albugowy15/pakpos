@@ -1,13 +1,12 @@
 //! Pakpos desktop executable and GPUI composition root.
 //!
 //! Launches a Wayland-native GPUI application via `gpui-kit`, mounts the
-//! [`store::WorkspaceStore`] model entity and [`views::WorkspaceView`] root
+//! [`app::store::WorkspaceStore`] model entity and [`app::views::WorkspaceView`] root
 //! view, and syncs the UI theme with the Linux system appearance.
 
 #![forbid(unsafe_code)]
 
-mod store;
-mod views;
+mod app;
 
 use std::borrow::Cow;
 
@@ -55,7 +54,7 @@ fn main() {
     gpui_kit::application().with_assets(PakposAssets).run(|cx| {
         gpui_kit::init(cx);
         cx.set_app_identity(APPLICATION_ID, "Pakpos");
-        views::register_keybindings(cx);
+        app::views::register_keybindings(cx);
 
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
@@ -77,8 +76,9 @@ fn main() {
 
         let open_task = gpui_kit::open_window(options, cx, |window, cx| {
             Theme::sync_system_appearance(Some(window), cx);
-            let store = cx.new(|_| store::WorkspaceStore::new(store::StoreTarget::Default));
-            cx.new(|cx| views::WorkspaceView::new(store, window, cx))
+            let store =
+                cx.new(|_| app::store::WorkspaceStore::new(app::store::StoreTarget::Default));
+            cx.new(|cx| app::views::WorkspaceView::new(store, window, cx))
         });
         cx.spawn(async move |cx| {
             if let Err(error) = open_task.await {

@@ -189,12 +189,9 @@ impl CollectionStore {
     ///
     /// Returns [`StorageError::Database`] if SQLite cannot open or initialize `path`.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StorageError> {
-        let path = path.as_ref();
-        let mut connection = Connection::open(path)?;
+        let mut connection = Connection::open(path.as_ref())?;
         connection.busy_timeout(STORAGE_BUSY_TIMEOUT)?;
-        connection.pragma_update(None, "foreign_keys", "ON")?;
-
-        initialize(&mut connection)?;
+        init_connection(&mut connection)?;
         Ok(Self { connection })
     }
 
@@ -205,8 +202,7 @@ impl CollectionStore {
     /// Returns [`StorageError::Database`] if SQLite cannot initialize the database.
     pub fn open_in_memory() -> Result<Self, StorageError> {
         let mut connection = Connection::open_in_memory()?;
-        connection.pragma_update(None, "foreign_keys", "ON")?;
-        initialize(&mut connection)?;
+        init_connection(&mut connection)?;
         Ok(Self { connection })
     }
 
@@ -261,10 +257,7 @@ impl CollectionStore {
 
         rows.map(|row| {
             let (id, name) = row?;
-            Ok(CollectionSummary {
-                id: parse_uuid(&id)?,
-                name,
-            })
+            collection_summary_from_row(&id, name)
         })
         .collect()
     }
@@ -287,12 +280,7 @@ impl CollectionStore {
                 |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
             )
             .optional()?
-            .map(|(id, name)| {
-                Ok(CollectionSummary {
-                    id: parse_uuid(&id)?,
-                    name,
-                })
-            })
+            .map(|(id, name)| collection_summary_from_row(&id, name))
             .transpose()
     }
 
@@ -720,22 +708,18 @@ impl CollectionStore {
             params![SqlId::new(collection.id), collection.name],
         )?;
 
-        if !write.deleted_requests.is_empty() {
-            let mut delete_stmt =
-                transaction.prepare("DELETE FROM requests WHERE id = ?1 AND collection_id = ?2")?;
-            for request_id in write.deleted_requests {
-                delete_stmt.execute(params![SqlId::new(*request_id), SqlId::new(collection.id)])?;
-            }
-        }
-
-        if !write.deleted_folders.is_empty() {
-            let mut delete_folder_stmt =
-                transaction.prepare("DELETE FROM folders WHERE id = ?1 AND collection_id = ?2")?;
-            for folder_id in write.deleted_folders {
-                delete_folder_stmt
-                    .execute(params![SqlId::new(*folder_id), SqlId::new(collection.id)])?;
-            }
-        }
+        delete_collection_items(
+            &transaction,
+            "DELETE FROM requests WHERE id = ?1 AND collection_id = ?2",
+            collection.id,
+            write.deleted_requests,
+        )?;
+        delete_collection_items(
+            &transaction,
+            "DELETE FROM folders WHERE id = ?1 AND collection_id = ?2",
+            collection.id,
+            write.deleted_folders,
+        )?;
 
         if !write.changed_folders.is_empty() {
             let mut upsert_folder_stmt = transaction.prepare(
@@ -856,18 +840,16 @@ fn decode_stored_response_body(
     truncated: bool,
     notices_json: &str,
 ) -> Result<ResponseBody, StorageError> {
-    let kind = match body_kind {
-        "empty" => return Ok(ResponseBody::Empty),
-        "json" => ResponseTextKind::Json,
-        "plain" => ResponseTextKind::Plain,
-        "html" => ResponseTextKind::Html,
-        value => {
-            return Err(StorageError::InvalidData {
-                message: format!(
-                    "response for request {request_id} has unknown body kind {value:?}"
-                ),
-            });
-        }
+    let kind = if body_kind == "empty" {
+        return Ok(ResponseBody::Empty);
+    } else if let Some(parsed) = ResponseTextKind::parse(body_kind) {
+        parsed
+    } else {
+        return Err(StorageError::InvalidData {
+            message: format!(
+                "response for request {request_id} has unknown body kind {body_kind:?}"
+            ),
+        });
     };
     let notices = serde_json::from_str::<Vec<String>>(notices_json).map_err(|error| {
         StorageError::InvalidData {
@@ -911,20 +893,13 @@ const fn extract_persistable_response_body(
             truncated,
             saved_path: None,
             notices,
-        } => {
-            let body_kind = match kind {
-                ResponseTextKind::Json => "json",
-                ResponseTextKind::Plain => "plain",
-                ResponseTextKind::Html => "html",
-            };
-            Some(PersistableResponse {
-                response,
-                body_kind,
-                body_text: Some(text.as_str()),
-                truncated: *truncated,
-                notices: notices.as_slice(),
-            })
-        }
+        } => Some(PersistableResponse {
+            response,
+            body_kind: kind.as_str(),
+            body_text: Some(text.as_str()),
+            truncated: *truncated,
+            notices: notices.as_slice(),
+        }),
         ResponseBody::Text {
             saved_path: Some(_),
             ..
@@ -1290,9 +1265,38 @@ fn save_text_body(
     Ok(())
 }
 
-fn field_position_u32(position: usize) -> Result<u32, StorageError> {
+fn init_connection(connection: &mut Connection) -> Result<(), StorageError> {
+    connection.pragma_update(None, "foreign_keys", "ON")?;
+    initialize(connection)
+}
+
+fn collection_summary_from_row(id: &str, name: String) -> Result<CollectionSummary, StorageError> {
+    Ok(CollectionSummary {
+        id: parse_uuid(id)?,
+        name,
+    })
+}
+
+fn delete_collection_items(
+    transaction: &Transaction<'_>,
+    sql: &str,
+    collection_id: Uuid,
+    ids: &[Uuid],
+) -> Result<(), StorageError> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let mut statement = transaction.prepare(sql)?;
+    let collection_id = SqlId::new(collection_id);
+    for id in ids {
+        statement.execute(params![SqlId::new(*id), &collection_id])?;
+    }
+    Ok(())
+}
+
+fn field_position_u32(position: usize, item_label: &str) -> Result<u32, StorageError> {
     u32::try_from(position).map_err(|_| StorageError::InvalidData {
-        message: "too many request fields to persist".to_owned(),
+        message: format!("too many {item_label} to persist"),
     })
 }
 
@@ -1315,7 +1319,7 @@ fn replace_variables(
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
     )?;
     for (position, variable) in variables.iter().enumerate() {
-        let position = field_position_u32(position)?;
+        let position = field_position_u32(position, "collection variables")?;
         insert.execute(params![
             &collection_id,
             position,
@@ -1347,7 +1351,7 @@ fn replace_key_values(
          VALUES (?1, ?2, ?3, ?4, ?5, 'text', ?6)",
     )?;
     for (position, row) in rows.iter().enumerate() {
-        let position = field_position_u32(position)?;
+        let position = field_position_u32(position, "request fields")?;
         insert.execute(params![
             request_id,
             section,
@@ -1383,7 +1387,7 @@ fn replace_multipart_fields(
          VALUES (?1, 'multipart', ?2, ?3, ?4, 'file', ?5)",
     )?;
     for (position, field) in fields.iter().enumerate() {
-        let position = field_position_u32(position)?;
+        let position = field_position_u32(position, "request fields")?;
         match &field.value {
             MultipartValue::Text(value) => {
                 insert_text.execute(params![
@@ -1428,8 +1432,8 @@ fn bytes_to_path(value: Vec<u8>) -> PathBuf {
     std::ffi::OsString::from_vec(value).into()
 }
 
-fn restrict_directory(path: &Path) -> Result<(), StorageError> {
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).map_err(|source| {
+fn set_permissions_mode(path: &Path, mode: u32) -> Result<(), StorageError> {
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).map_err(|source| {
         StorageError::Filesystem {
             path: path.to_path_buf(),
             source,
@@ -1437,13 +1441,12 @@ fn restrict_directory(path: &Path) -> Result<(), StorageError> {
     })
 }
 
+fn restrict_directory(path: &Path) -> Result<(), StorageError> {
+    set_permissions_mode(path, 0o700)
+}
+
 fn restrict_file(path: &Path) -> Result<(), StorageError> {
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|source| {
-        StorageError::Filesystem {
-            path: path.to_path_buf(),
-            source,
-        }
-    })
+    set_permissions_mode(path, 0o600)
 }
 
 mod error;

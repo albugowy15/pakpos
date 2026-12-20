@@ -3,17 +3,23 @@
 ## Skills
 
 - **`rust-best-practices`** (`.agents/skills/rust-best-practices/SKILL.md`): Always required. Apply to every Rust change across the entire codebase (library, binary shell, storage, examples, and tests).
-- **`gpui-kit`** (`.agents/skills/gpui-kit/SKILL.md`): Load only when changing GPUI-related code (`src/main.rs`, `src/store.rs`, `src/views/`, or `#[gpui_kit::test]` UI tests).
+- **`gpui-kit`** (`.agents/skills/gpui-kit/SKILL.md`): Load only when changing GPUI-related code (`src/main.rs`, `src/app/`, or `#[gpui_kit::test]` UI tests).
 
 ## Project Structure & Module Organization
 
-Pakpos is a native Linux Wayland HTTP client written in Rust 2024 with GPUI (`gpui-kit`). The executable starts in `src/main.rs`; reusable headless exports live in `src/lib.rs`. The executable starts in `src/main.rs`; reusable headless exports live in `src/lib.rs`. `src/models.rs`, `src/collections.rs`, `src/session.rs`, `src/net.rs`, `src/response.rs`, `src/curl.rs`, `src/postman.rs`, `src/body_format.rs`, and `src/html_format.rs`.
+Pakpos is a native Linux Wayland HTTP client written in Rust 2024 with GPUI (`gpui-kit`). The executable starts in `src/main.rs`; reusable headless exports live in `src/lib.rs` and re-export all public module paths (`models`, `collections`, `session`, `variables`, `net`, `response`, `curl`, `postman`, `openapi`, `interchange`, `body_format`, `storage`, `config`) from grouped subdirectories:
 
-The desktop binary layers follow GPUI / GPUI Kit Entity-Model-View conventions:
+- `src/domain/`: `models.rs`, `collections.rs`, `session.rs`, and `variables.rs`.
+- `src/format/`: `body.rs` (re-exported as `body_format`) and internal `html.rs`.
+- `src/http/`: `net.rs` and `response.rs`.
+- `src/interchange/`: `mod.rs`, `curl.rs`, `postman.rs`, and `openapi/{mod,schema,import,export,tests}.rs`.
+- `src/storage/`: transactional SQLite persistence (`mod.rs`, `schema.rs`, `error.rs`, `tests.rs`); keep schema initialization and collection saves transactional, and open short-lived `CollectionStore` connections inside background tasks.
 
-- `src/store.rs` owns the `Entity<WorkspaceStore>` application model (collections, `CollectionSession`, active response, serialized async `Task<()>` workflows on `cx.background_executor()`, and typed `EventEmitter<WorkspaceEvent>` events).
-- `src/views/` owns composable GPUI `Render` views (`WorkspaceView`, `HeaderBarView`, `SidebarView`, `RequestPaneView`, `ResponsePaneView`, `folding.rs`, and `dialogs.rs`).
-- Persistence belongs in `src/storage/`; keep schema initialization and collection saves transactional, and open short-lived `CollectionStore` connections inside background tasks.
+The desktop binary layers live under `src/app/` and follow GPUI / GPUI Kit Entity-Model-View conventions:
+
+- `src/app/mod.rs` holds shared binary helpers (`CancelSignal`, `spawn_cancellable_worker`, `run_on_current_thread_tokio`, `format_collection_counts`, `read_spec_file`, and `#[cfg(test)] TestTempDir`).
+- `src/app/store/` owns `Entity<WorkspaceStore>` (`mod.rs`), HTTP/cURL/spec transfer workflows (`transfer.rs`), and store tests (`tests.rs`).
+- `src/app/views/` owns composable GPUI `Render` views: `workspace.rs`, `header.rs`, `sidebar.rs`, `response_pane.rs`, `request/{mod,rows,tests}.rs`, `editor/{mod,folding,variables}.rs`, `dialogs/{mod,import,export,variables_sheet}.rs`, and themed headless UI tests under `tests/{mod,workspace,sidebar,request_response,interchange,variables}.rs`.
 
 See `ARCHITECTURE.md` before changing these boundaries.
 
